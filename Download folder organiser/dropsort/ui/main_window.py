@@ -1,0 +1,2900 @@
+"""Apple/Editorial-inspired main window with multi-folder management, batch History, and tray."""
+
+from __future__ import annotations
+
+from pathlib import Path
+import shutil
+from typing import Callable, Dict, List, Optional, Tuple
+
+from PySide6.QtCore import (
+    QEasingCurve,
+    QPoint,
+    QPropertyAnimation,
+    QSize,
+    Qt,
+    QThread,
+    QTimer,
+    Signal,
+)
+from PySide6.QtGui import QAction, QCloseEvent, QColor, QIcon, QKeySequence, QPalette, QShortcut
+from PySide6.QtWidgets import (
+    QApplication,
+    QComboBox,
+    QDialog,
+    QFileDialog,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QListView,
+    QListWidget,
+    QListWidgetItem,
+    QMainWindow,
+    QMenu,
+    QPlainTextEdit,
+    QPushButton,
+    QScrollArea,
+    QSizePolicy,
+    QStackedWidget,
+    QSystemTrayIcon,
+    QVBoxLayout,
+    QWidget,
+)
+
+from dropsort import __app_name__, __version__
+from dropsort.classifier import preview_filename_route, suggest_keyword_from_filename
+from dropsort.config import DropSortConfig
+from dropsort.organizer import MovePlan, Organizer
+from dropsort.pdf_analyzer import classify_pdf, test_ollama_connection
+from dropsort.platform_utils import (
+    create_latest_smart_folder,
+    ensure_autostart_registered,
+    get_autostart_status,
+    get_download_origin_domains,
+    get_os_name,
+    move_to_trash,
+    open_file,
+    preview_file,
+    reveal_in_file_manager,
+    set_autostart,
+)
+from dropsort.storage import HistoryStore, MoveRecord
+from dropsort.ui.analytics import AnalyticsPage
+from dropsort.ui.animations import AnimatedStackedWidget
+from dropsort.ui.avatars import AVATAR_SPECS, render_cartoon_avatar, render_cartoon_avatar_icon
+from dropsort.ui.coffee_studio import CoffeeSupportDialog
+from dropsort.ui.dialogs import ConfirmDialog
+from dropsort.ui.drop_overlay import DropOverlay
+from dropsort.ui.duplicate_radar import DuplicateRadarDialog
+from dropsort.ui.icons import render_svg_icon, render_svg_pixmap
+from dropsort.ui.list_views import (
+    HistoryEntry,
+    HistoryListView,
+    LatestListView,
+    PreviewListView,
+)
+from dropsort.ui.macos_native import (
+    activate_macos_app,
+    apply_native_macos_window,
+    sync_macos_appearance,
+)
+from dropsort.ui.onboarding import AnimatedLogoWidget, OnboardingView
+from dropsort.ui.pages import build_rules_page, build_settings_page
+from dropsort.ui.popup_widget import AvatarNotificationWidget
+from dropsort.ui.theme import build_stylesheet, get_palette
+from dropsort.ui.widgets import (
+    FlowLayout,
+    GoogleSearchBar,
+    MaterialSwitch,
+    ProgressStrip,
+    SettingRow,
+    StatTile,
+    StatusBadge,
+    ToastBanner,
+    format_bytes,
+    format_clock_time,
+    format_day_group,
+)
+from dropsort.ui.workers import (
+    ContentBackfillWorker,
+    DropOrganizeWorker,
+    OrganizeWorker,
+    ScanWorker,
+    UndoBatchWorker,
+)
+from dropsort.watcher import DownloadsWatcher
+
+
+class DropSortMainWindow(QMainWindow):
+    """Primary DropSort window paired with a persistent System Tray / Menu Bar icon."""
+
+    file_organized_signal = Signal(object)
+    watcher_error_signal = Signal(str)
+    watcher_stage_signal = Signal(str, str)
+
+    def __init__(
+        self,
+        config: DropSortConfig,
+        store: HistoryStore,
+        start_in_tray: bool = False,
+        skip_splash: bool = True,
+    ) -> None:
+        super().__init__()
+        self.config = config
+        self.store = store
+        self._start_in_tray = start_in_tray
+        self._first_show = True
+        self.organizer = Organizer(self.config, self.store)
+        self.palette = get_palette(self.config.theme)
+        self._quitting = False
+        self._tray_hint_shown = False
+        self._active_category = "All"
+        self._active_folder = "All"
+        self._history_status = "all"
+        self._switches: List[MaterialSwitch] = []
+        self._setting_rows: List[SettingRow] = []
+        self._combos: List[QComboBox] = []
+        self._all_plans: List[MovePlan] = []
+        self._latest_records: List[MoveRecord] = []
+        self._rule_mode = "pdf"
+        self._override_signal_counts: Dict[Tuple[str, str, str], int] = {}
+        self._sidebar_collapsed = bool(self.config.sidebar_collapsed)
+        self._latest_dirty = True
+        self._history_dirty = True
+        self._preview_dirty = True
+        self._analytics_dirty = True
+        self._onboarding_palette_dirty = False
+        self._last_stage_popup_ts = 0.0
+        self._last_stage_name = ""
+        self._scan_worker: Optional[ScanWorker] = None
+        self._org_worker: Optional[OrganizeWorker] = None
+        self._drop_worker: Optional[DropOrganizeWorker] = None
+        self._undo_batch_worker: Optional[UndoBatchWorker] = None
+        self._backfill_worker: Optional[ContentBackfillWorker] = None
+        self.setAcceptDrops(True)
+
+        self._snooze_remaining_secs = 0
+        self._snooze_timer = QTimer(self)
+        self._snooze_timer.setInterval(30_000)
+        self._snooze_timer.timeout.connect(self._on_snooze_tick)
+
+        self._search_timer = QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.setInterval(120)
+        self._search_timer.timeout.connect(self._refresh_active_data_view)
+
+        self.watcher = DownloadsWatcher(
+            organizer=self.organizer,
+            on_organized=lambda rec: self.file_organized_signal.emit(rec),
+            on_error=lambda msg: self.watcher_error_signal.emit(msg),
+            on_stage=lambda st, detail: self.watcher_stage_signal.emit(st, detail),
+        )
+        self.file_organized_signal.connect(self._on_file_organized)
+        self.watcher_error_signal.connect(self._on_watcher_error)
+        self.watcher_stage_signal.connect(self._on_organize_stage)
+
+        self.setWindowTitle(__app_name__)
+        self._mac_chrome_applied = False
+        self.popup_widget = AvatarNotificationWidget(self.palette)
+        self.popup_widget.open_app_requested.connect(self._show_window)
+        icon_file = Path(__file__).resolve().parent / "dropsort_icon.png"
+        if icon_file.exists():
+            self.setWindowIcon(QIcon(str(icon_file)))
+        self.resize(1140, 740)
+        self.setMinimumSize(920, 620)
+
+        self._build_ui()
+        self.drop_overlay = DropOverlay(self.palette, self)
+        self._build_macos_menubar()
+        self._setup_shortcuts()
+        self._build_tray()
+        self._apply_theme()
+        self._refresh_latest()
+        self._history_dirty = True
+
+        ensure_autostart_registered(self.config.start_at_login)
+        self._refresh_autostart_status()
+        self._refresh_system_health()
+
+        QTimer.singleShot(60, self._start_background_scan)
+        self._backfill_timer = QTimer(self)
+        self._backfill_timer.setSingleShot(True)
+        self._backfill_timer.setInterval(900)
+        self._backfill_timer.timeout.connect(self._start_content_backfill)
+        self._backfill_timer.start()
+
+        self._coffee_day_timer = QTimer(self)
+        self._coffee_day_timer.setInterval(60_000)
+        self._coffee_day_timer.timeout.connect(self._check_coffee_day_rollover)
+        self._coffee_day_timer.start()
+        if self.config.organize_on_startup:
+            QTimer.singleShot(300, self._organize_now)
+        if self.config.auto_clean_installers_days > 0:
+            QTimer.singleShot(1800, self._run_auto_installer_cleanup)
+
+        if self.config.auto_watch:
+            self.watcher.start()
+        self._sync_watch_state()
+
+    # ------------------------------------------------------------------ UI Setup
+    def _build_ui(self) -> None:
+        self.root_stack = AnimatedStackedWidget()
+        self.root_stack.setObjectName("CentralRoot")
+        self.setCentralWidget(self.root_stack)
+
+        self.onboarding_view = OnboardingView(
+            self.palette,
+            self.config.watch_dirs,
+            initial_name=self.config.user_name,
+            initial_avatar=self.config.user_avatar,
+        )
+        self.onboarding_view.profile_selected.connect(self._on_profile_updated)
+        self.onboarding_view.completed.connect(self._on_onboarding_completed)
+        self.onboarding_view.skipped.connect(self._on_onboarding_skipped)
+        self.root_stack.addWidget(self.onboarding_view)
+
+        workspace = QWidget()
+        workspace.setObjectName("CentralRoot")
+        shell = QHBoxLayout(workspace)
+        shell.setContentsMargins(0, 0, 0, 0)
+        shell.setSpacing(0)
+
+        # Left Collapsible Navigation Rail
+        self.sidebar = QWidget()
+        self.sidebar.setObjectName("Sidebar")
+        init_side_w = 68 if self._sidebar_collapsed else 236
+        self.sidebar.setMinimumWidth(init_side_w)
+        self.sidebar.setMaximumWidth(init_side_w)
+        side = QVBoxLayout(self.sidebar)
+        side_top = 42 if get_os_name() == "macos" else 18
+        side.setContentsMargins(14, side_top, 14, 16)
+        side.setSpacing(4)
+
+        self.brand_row = QHBoxLayout()
+        self.brand_row.setContentsMargins(2, 0, 0, 8)
+        self.brand_row.setSpacing(8)
+        self.logo_lbl = QLabel()
+        self.logo_lbl.setFixedSize(26, 26)
+        self.brand_row.addWidget(self.logo_lbl)
+
+        self.brand_title_lbl = QLabel(__app_name__)
+        self.brand_title_lbl.setObjectName("BrandTitle")
+        self.brand_row.addWidget(self.brand_title_lbl)
+        self.brand_spacer = QWidget()
+        self.brand_spacer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        self.brand_spacer.setStyleSheet("background: transparent;")
+        self.brand_row.addWidget(self.brand_spacer)
+
+        self.sidebar_toggle_btn = QPushButton()
+        self.sidebar_toggle_btn.setObjectName("SidebarToggleBtn")
+        self.sidebar_toggle_btn.setFixedSize(30, 30)
+        self.sidebar_toggle_btn.setIconSize(QSize(16, 16))
+        self.sidebar_toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.sidebar_toggle_btn.clicked.connect(self._toggle_sidebar)
+        self.brand_row.addWidget(self.sidebar_toggle_btn)
+        side.addLayout(self.brand_row)
+
+        self.fab_btn = QPushButton(" Organize now")
+        self.fab_btn.setObjectName("FabBtn")
+        self.fab_btn.setIconSize(QSize(16, 16))
+        self.fab_btn.setToolTip("Organize pending files across all watched folders")
+        self.fab_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.fab_btn.clicked.connect(self._organize_now)
+        side.addWidget(self.fab_btn)
+        side.addSpacing(10)
+
+        self.views_heading = QLabel("WORKSPACE")
+        self.views_heading.setObjectName("SidebarHeading")
+        side.addWidget(self.views_heading)
+
+        self.nav_buttons: List[QPushButton] = []
+        nav_specs = [
+            ("Latest", "latest", 0, "Latest — Newest organized files appear first"),
+            ("Preview", "preview", 1, "Preview — Review, select, or ignore pending files"),
+            ("History", "history", 2, "History — Chronological timeline & batch undo"),
+            ("Analytics", "analytics", 3, "Analytics — Storage sorted, trends, and category insights"),
+            ("Rules", "rules", 4, "Rules — Customize PDF topics, filename rules & extensions"),
+            ("Settings", "settings", 5, "Settings — Folders, safety, Trash policy & local AI"),
+        ]
+        for label, icon_name, idx, tip in nav_specs[:4]:
+            btn = QPushButton(f" {label}")
+            btn.setObjectName("NavBtn")
+            btn.setIconSize(QSize(17, 17))
+            btn.setProperty("icon_name", icon_name)
+            btn.setProperty("full_label", label)
+            btn.setToolTip(tip)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.clicked.connect(lambda checked=False, i=idx: self._switch_page(i))
+            if idx == 1:
+                badge_lay = QHBoxLayout(btn)
+                badge_lay.setContentsMargins(0, 0, 8, 0)
+                badge_lay.addStretch()
+                self.preview_count_badge = QLabel("")
+                self.preview_count_badge.setObjectName("NavCountBadge")
+                self.preview_count_badge.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+                self.preview_count_badge.setVisible(False)
+                badge_lay.addWidget(self.preview_count_badge)
+            side.addWidget(btn)
+            self.nav_buttons.append(btn)
+
+        side.addSpacing(8)
+        self.div_folders = QFrame()
+        self.div_folders.setObjectName("SidebarDivider")
+        side.addWidget(self.div_folders)
+        side.addSpacing(8)
+
+        folders_hdr_row = QHBoxLayout()
+        folders_hdr_row.setContentsMargins(0, 0, 0, 2)
+        folders_hdr_row.setSpacing(4)
+        self.folders_heading = QLabel("FOLDERS")
+        self.folders_heading.setObjectName("SidebarHeading")
+        folders_hdr_row.addWidget(self.folders_heading)
+        self.folders_spacer = QWidget()
+        self.folders_spacer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        self.folders_spacer.setStyleSheet("background: transparent;")
+        folders_hdr_row.addWidget(self.folders_spacer)
+        self.side_add_btn = QPushButton("+ Add")
+        self.side_add_btn.setObjectName("SidebarAddBtn")
+        self.side_add_btn.setToolTip("Add a new folder to watch and organize")
+        self.side_add_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.side_add_btn.clicked.connect(self._quick_add_folder)
+        folders_hdr_row.addWidget(self.side_add_btn)
+        side.addLayout(folders_hdr_row)
+
+        self.sidebar_folders_layout = QVBoxLayout()
+        self.sidebar_folders_layout.setContentsMargins(0, 0, 0, 0)
+        self.sidebar_folders_layout.setSpacing(3)
+        side.addLayout(self.sidebar_folders_layout)
+        side.addStretch()
+
+        self.div_footer = QFrame()
+        self.div_footer.setObjectName("SidebarDivider")
+        side.addWidget(self.div_footer)
+        side.addSpacing(6)
+
+        for label, icon_name, idx, tip in nav_specs[4:]:
+            btn = QPushButton(f" {label}")
+            btn.setObjectName("NavBtn")
+            btn.setIconSize(QSize(17, 17))
+            btn.setProperty("icon_name", icon_name)
+            btn.setProperty("full_label", label)
+            btn.setToolTip(tip)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.clicked.connect(lambda checked=False, i=idx: self._switch_page(i))
+            side.addWidget(btn)
+            self.nav_buttons.append(btn)
+
+        side.addSpacing(4)
+        self.coffee_btn = QPushButton(" Buy coffee")
+        self.coffee_btn.setObjectName("NavBtn")
+        self.coffee_btn.setIconSize(QSize(17, 17))
+        self.coffee_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.coffee_btn.clicked.connect(self._open_coffee_studio)
+        coffee_badge_lay = QHBoxLayout(self.coffee_btn)
+        coffee_badge_lay.setContentsMargins(0, 0, 8, 0)
+        coffee_badge_lay.addStretch()
+        self.coffee_count_badge = QLabel("")
+        self.coffee_count_badge.setObjectName("FolderCountBadge")
+        self.coffee_count_badge.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.coffee_count_badge.setVisible(False)
+        coffee_badge_lay.addWidget(self.coffee_count_badge)
+        side.addWidget(self.coffee_btn)
+
+        side.addSpacing(6)
+        self.profile_btn = QPushButton()
+        self.profile_btn.setObjectName("SidebarProfileBtn")
+        self.profile_btn.setIconSize(QSize(24, 24))
+        self.profile_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.profile_btn.clicked.connect(lambda: self._switch_page(5))
+        side.addWidget(self.profile_btn)
+
+        shell.addWidget(self.sidebar)
+
+        # Main Canvas
+        main_col = QWidget()
+        main_layout = QVBoxLayout(main_col)
+        main_layout.setContentsMargins(28, 22, 28, 18)
+        main_layout.setSpacing(16)
+
+        # Top Command Bar
+        top_bar = QHBoxLayout()
+        top_bar.setSpacing(10)
+
+        self.search_bar = GoogleSearchBar(
+            self.palette,
+            "Search filenames, PDF contents, receipts, or history… (⌘F)",
+        )
+        self.search_bar.textChanged.connect(self._on_search_changed)
+        top_bar.addWidget(self.search_bar, stretch=1)
+
+        self.status_badge = StatusBadge(self.palette)
+        top_bar.addWidget(self.status_badge)
+
+        self.toggle_watch_btn = QPushButton()
+        self.toggle_watch_btn.setObjectName("IconCircleBtn")
+        self.toggle_watch_btn.setFixedSize(34, 34)
+        self.toggle_watch_btn.setIconSize(QSize(18, 18))
+        self.toggle_watch_btn.setToolTip("Pause / Snooze or Resume watching")
+        self.toggle_watch_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.toggle_watch_btn.clicked.connect(self._on_pause_btn_clicked)
+        top_bar.addWidget(self.toggle_watch_btn)
+
+        self.undo_last_btn = QPushButton("Undo last")
+        self.undo_last_btn.setObjectName("TextBtn")
+        self.undo_last_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.undo_last_btn.clicked.connect(self._undo_last)
+        top_bar.addWidget(self.undo_last_btn)
+
+        self.theme_toggle_btn = QPushButton()
+        self.theme_toggle_btn.setObjectName("IconCircleBtn")
+        self.theme_toggle_btn.setFixedSize(34, 34)
+        self.theme_toggle_btn.setIconSize(QSize(18, 18))
+        self.theme_toggle_btn.setToolTip("Switch light / dark theme")
+        self.theme_toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.theme_toggle_btn.clicked.connect(self._toggle_theme_quick)
+        top_bar.addWidget(self.theme_toggle_btn)
+        main_layout.addLayout(top_bar)
+
+        # Animated Progress Strip
+        self.progress_strip = ProgressStrip(self.palette)
+        main_layout.addWidget(self.progress_strip)
+
+        # Page Header
+        hdr = QHBoxLayout()
+        hdr.setContentsMargins(0, 2, 0, 2)
+        hdr.setSpacing(12)
+
+        self.desk_avatar_btn = QPushButton()
+        self.desk_avatar_btn.setFixedSize(38, 38)
+        self.desk_avatar_btn.setIconSize(QSize(30, 30))
+        self.desk_avatar_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.desk_avatar_btn.setToolTip("Your DropSort avatar — click to customize")
+        self.desk_avatar_btn.clicked.connect(lambda: self._switch_page(5))
+        hdr.addWidget(self.desk_avatar_btn)
+
+        hdr_text = QVBoxLayout()
+        hdr_text.setSpacing(2)
+        self.page_title = QLabel("Latest")
+        self.page_title.setObjectName("SectionTitle")
+        self.page_subtitle = QLabel("Newest organized files across your folders appear first.")
+        self.page_subtitle.setObjectName("SectionSub")
+        hdr_text.addWidget(self.page_title)
+        hdr_text.addWidget(self.page_subtitle)
+        hdr.addLayout(hdr_text)
+        hdr.addStretch()
+
+        self.manage_folders_btn = QPushButton("Manage folders")
+        self.manage_folders_btn.setObjectName("OutlinedBtn")
+        self.manage_folders_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.manage_folders_btn.clicked.connect(self._reopen_folder_picker)
+        hdr.addWidget(self.manage_folders_btn)
+
+        self.open_dl_btn = QPushButton("Open folder")
+        self.open_dl_btn.setObjectName("OutlinedBtn")
+        self.open_dl_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.open_dl_btn.clicked.connect(self._open_active_folder)
+        hdr.addWidget(self.open_dl_btn)
+        main_layout.addLayout(hdr)
+
+        # Stacked Pages (animated)
+        self.pages = AnimatedStackedWidget()
+        self.pages.addWidget(self._build_latest_page())
+        self.pages.addWidget(self._build_dry_run_page())
+        self.pages.addWidget(self._build_history_page())
+        self.analytics_page = AnalyticsPage(
+            palette=self.palette,
+            on_reveal=reveal_in_file_manager,
+            on_export_notice=lambda m: self._show_toast(m),
+            on_open_duplicates=self._review_global_duplicates,
+        )
+        self.pages.addWidget(self.analytics_page)
+        self.pages.addWidget(build_rules_page(self))
+        self.pages.addWidget(build_settings_page(self))
+        main_layout.addWidget(self.pages, stretch=1)
+
+        # Floating Toast Banner (centered at bottom)
+        toast_row = QHBoxLayout()
+        toast_row.addStretch()
+        self.toast = ToastBanner(self.palette)
+        toast_row.addWidget(self.toast)
+        toast_row.addStretch()
+        main_layout.addLayout(toast_row)
+
+        shell.addWidget(main_col, stretch=1)
+        self.root_stack.addWidget(workspace)
+        self.root_stack.setCurrentIndex(1 if self.config.onboarding_completed else 0)
+        self._refresh_nav_styles()
+
+    def _build_latest_page(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(14)
+
+        # Summary Metric Tiles (scoped cleanly to Latest only)
+        tiles_row = QHBoxLayout()
+        tiles_row.setSpacing(14)
+        self.tile_organized = StatTile("ORGANIZED FILES", "#0B7A4B", self.palette, clickable=True)
+        self.tile_organized.clicked.connect(lambda: self._switch_page(2))
+        self.tile_pending = StatTile("PENDING TO SORT", "#1680FB", self.palette, clickable=True)
+        self.tile_pending.clicked.connect(lambda: self._switch_page(1))
+        self.tile_folders = StatTile("WATCHED FOLDERS", "#F24E1E", self.palette, clickable=True)
+        self.tile_folders.clicked.connect(self._reopen_folder_picker)
+        tiles_row.addWidget(self.tile_organized, stretch=1)
+        tiles_row.addWidget(self.tile_pending, stretch=1)
+        tiles_row.addWidget(self.tile_folders, stretch=1)
+        layout.addLayout(tiles_row)
+
+        chips_row = FlowLayout(spacing=7)
+        self.chip_buttons: Dict[str, QPushButton] = {}
+        categories = [
+            "All",
+            self.config.screenshots_folder,
+            "Images",
+            self.config.pdfs_folder,
+            "Music",
+            "Tools & Installers",
+            "Videos",
+            "Documents",
+            "Code & Data",
+        ]
+        for cat in categories:
+            btn = QPushButton(cat.replace("&", "&&"))
+            btn.setObjectName("ChipBtn")
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.clicked.connect(lambda checked=False, c=cat: self._select_category_filter(c))
+            chips_row.addWidget(btn)
+            self.chip_buttons[cat] = btn
+        layout.addLayout(chips_row)
+
+        self.latest_sheet = QFrame()
+        self.latest_sheet.setObjectName("SurfaceSheet")
+        sheet_layout = QVBoxLayout(self.latest_sheet)
+        sheet_layout.setContentsMargins(0, 0, 0, 0)
+        sheet_layout.setSpacing(0)
+
+        self.latest_tbl_hdr = QFrame()
+        self.latest_tbl_hdr.setObjectName("TableHeader")
+        th_lay = QHBoxLayout(self.latest_tbl_hdr)
+        th_lay.setContentsMargins(20, 11, 18, 11)
+        th_lay.setSpacing(14)
+
+        spacer_icon = QLabel()
+        spacer_icon.setFixedWidth(24)
+        th_lay.addWidget(spacer_icon)
+
+        for text, stretch, width, align in (
+            ("File", 3, 0, Qt.AlignmentFlag.AlignLeft),
+            ("Destination (click to change)", 2, 185, Qt.AlignmentFlag.AlignLeft),
+            ("Size", 0, 64, Qt.AlignmentFlag.AlignRight),
+            ("Sorted", 0, 68, Qt.AlignmentFlag.AlignRight),
+            ("", 0, 94, Qt.AlignmentFlag.AlignRight),
+        ):
+            lbl = QLabel(text)
+            lbl.setObjectName("ColHeader")
+            lbl.setAlignment(align | Qt.AlignmentFlag.AlignVCenter)
+            if width and not stretch:
+                lbl.setFixedWidth(width)
+            elif width:
+                lbl.setMinimumWidth(width)
+            if stretch:
+                th_lay.addWidget(lbl, stretch=stretch)
+            else:
+                th_lay.addWidget(lbl)
+        sheet_layout.addWidget(self.latest_tbl_hdr)
+
+        self.latest_body_stack = QStackedWidget()
+        self.latest_list_view = LatestListView(self.palette)
+        self.latest_list_view.open_requested.connect(open_file)
+        self.latest_list_view.reveal_requested.connect(reveal_in_file_manager)
+        self.latest_list_view.undo_requested.connect(self._undo_move)
+        self.latest_list_view.move_menu_requested.connect(self._open_move_menu_for_record)
+        self.latest_body_stack.addWidget(self.latest_list_view)
+
+        # Clean empty state
+        empty_clean = QWidget()
+        ec_lay = QVBoxLayout(empty_clean)
+        ec_lay.setContentsMargins(32, 42, 32, 42)
+        ec_lay.setSpacing(10)
+        ec_lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.latest_empty_logo = AnimatedLogoWidget(self.palette)
+        ec_lay.addWidget(self.latest_empty_logo, alignment=Qt.AlignmentFlag.AlignCenter)
+        self.latest_empty_title = QLabel("Everything is ready")
+        self.latest_empty_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.latest_empty_hint = QLabel(
+            "New files in watched folders sort automatically — or drag & drop files or folders anywhere onto DropSort."
+        )
+        self.latest_empty_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.latest_empty_hint.setWordWrap(True)
+        self.latest_empty_hint.setMaximumWidth(440)
+        cta = QPushButton("Organize folders now")
+        cta.setObjectName("PrimaryBtn")
+        cta.setCursor(Qt.CursorShape.PointingHandCursor)
+        cta.clicked.connect(self._organize_now)
+        ec_lay.addWidget(self.latest_empty_title)
+        ec_lay.addWidget(self.latest_empty_hint)
+        ec_lay.addSpacing(4)
+        ec_lay.addWidget(cta, alignment=Qt.AlignmentFlag.AlignCenter)
+        self.latest_body_stack.addWidget(empty_clean)
+
+        # No-search-match empty state
+        empty_nomatch = QWidget()
+        en_lay = QVBoxLayout(empty_nomatch)
+        en_lay.setContentsMargins(32, 52, 32, 52)
+        en_lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.latest_nomatch_title = QLabel("No matching files found")
+        self.latest_nomatch_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.latest_nomatch_hint = QLabel("Try clearing the search query, category chip, or folder filter.")
+        self.latest_nomatch_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        en_lay.addWidget(self.latest_nomatch_title)
+        en_lay.addWidget(self.latest_nomatch_hint)
+        self.latest_body_stack.addWidget(empty_nomatch)
+
+        sheet_layout.addWidget(self.latest_body_stack, stretch=1)
+
+        layout.addWidget(self.latest_sheet, stretch=1)
+        return page
+
+    def _build_dry_run_page(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(10)
+
+        top_bar = QHBoxLayout()
+        self.dry_run_summary = QLabel("Scanning folders...")
+        self.dry_run_summary.setObjectName("SectionSub")
+        top_bar.addWidget(self.dry_run_summary)
+        top_bar.addStretch()
+
+        self.select_all_btn = QPushButton("Select all")
+        self.select_all_btn.setObjectName("TextBtn")
+        self.select_all_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.select_all_btn.clicked.connect(self._toggle_select_all_preview)
+        top_bar.addWidget(self.select_all_btn)
+
+        self.trash_selected_btn = QPushButton("Trash selected")
+        self.trash_selected_btn.setObjectName("OutlinedBtn")
+        self.trash_selected_btn.setToolTip("Move checked files to OS Trash (asks confirmation first)")
+        self.trash_selected_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.trash_selected_btn.clicked.connect(self._trash_selected_preview)
+        top_bar.addWidget(self.trash_selected_btn)
+
+        rescan_btn = QPushButton("Rescan")
+        rescan_btn.setObjectName("OutlinedBtn")
+        rescan_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        rescan_btn.clicked.connect(self._start_background_scan)
+        top_bar.addWidget(rescan_btn)
+
+        self.apply_selected_btn = QPushButton("Organize selected")
+        self.apply_selected_btn.setObjectName("PrimaryBtn")
+        self.apply_selected_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.apply_selected_btn.clicked.connect(self._organize_selected_preview)
+        top_bar.addWidget(self.apply_selected_btn)
+        layout.addLayout(top_bar)
+
+        sheet = QFrame()
+        sheet.setObjectName("SurfaceSheet")
+        sheet_layout = QVBoxLayout(sheet)
+        sheet_layout.setContentsMargins(0, 0, 0, 0)
+        sheet_layout.setSpacing(0)
+
+        tbl_hdr = QFrame()
+        tbl_hdr.setObjectName("TableHeader")
+        th_lay = QHBoxLayout(tbl_hdr)
+        th_lay.setContentsMargins(20, 11, 18, 11)
+        th_lay.setSpacing(12)
+        sp_chk = QLabel()
+        sp_chk.setFixedWidth(20)
+        th_lay.addWidget(sp_chk)
+        sp_icon = QLabel()
+        sp_icon.setFixedWidth(22)
+        th_lay.addWidget(sp_icon)
+        for text, stretch, width, align in (
+            ("Pending file", 3, 0, Qt.AlignmentFlag.AlignLeft),
+            ("Planned destination", 2, 175, Qt.AlignmentFlag.AlignLeft),
+            ("Size", 0, 68, Qt.AlignmentFlag.AlignRight),
+            ("", 0, 56, Qt.AlignmentFlag.AlignRight),
+        ):
+            lbl = QLabel(text)
+            lbl.setObjectName("ColHeader")
+            lbl.setAlignment(align | Qt.AlignmentFlag.AlignVCenter)
+            if width and not stretch:
+                lbl.setFixedWidth(width)
+            elif width:
+                lbl.setMinimumWidth(width)
+            if stretch:
+                th_lay.addWidget(lbl, stretch=stretch)
+            else:
+                th_lay.addWidget(lbl)
+        sheet_layout.addWidget(tbl_hdr)
+
+        self.preview_body_stack = QStackedWidget()
+        self.preview_list_view = PreviewListView(self.palette)
+        self.preview_list_view.ignore_requested.connect(self._ignore_filename)
+        self.preview_list_view.selection_changed.connect(self._update_preview_selection_count)
+        self.preview_body_stack.addWidget(self.preview_list_view)
+
+        preview_empty = QWidget()
+        pe_lay = QVBoxLayout(preview_empty)
+        pe_lay.setContentsMargins(32, 56, 32, 56)
+        self.preview_empty_lbl = QLabel("No pending files — everything is clean.")
+        self.preview_empty_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        pe_lay.addWidget(self.preview_empty_lbl)
+        self.preview_body_stack.addWidget(preview_empty)
+
+        sheet_layout.addWidget(self.preview_body_stack, stretch=1)
+
+        layout.addWidget(sheet, stretch=1)
+        return page
+
+    def _build_history_page(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(10)
+
+        filter_row = QHBoxLayout()
+        filter_row.setSpacing(8)
+        self.history_status_btns: Dict[str, QPushButton] = {}
+        for key, label in (("all", "All activity"), ("sorted", "Sorted"), ("restored", "Restored")):
+            btn = QPushButton(label)
+            btn.setObjectName("ChipBtn")
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.clicked.connect(lambda checked=False, k=key: self._select_history_status(k))
+            filter_row.addWidget(btn)
+            self.history_status_btns[key] = btn
+        filter_row.addStretch()
+        self.history_summary_lbl = QLabel("")
+        self.history_summary_lbl.setObjectName("SectionSub")
+        filter_row.addWidget(self.history_summary_lbl)
+
+        self.undo_batch_btn = QPushButton("Undo last batch")
+        self.undo_batch_btn.setObjectName("OutlinedBtn")
+        self.undo_batch_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.undo_batch_btn.clicked.connect(self._undo_last_batch)
+        self.undo_batch_btn.hide()
+        filter_row.addWidget(self.undo_batch_btn)
+        layout.addLayout(filter_row)
+
+        sheet = QFrame()
+        sheet.setObjectName("SurfaceSheet")
+        sheet_layout = QVBoxLayout(sheet)
+        sheet_layout.setContentsMargins(0, 0, 0, 0)
+        sheet_layout.setSpacing(0)
+
+        self.history_body_stack = QStackedWidget()
+        self.history_list_view = HistoryListView(self.palette)
+        self.history_list_view.reveal_requested.connect(reveal_in_file_manager)
+        self.history_list_view.undo_requested.connect(self._undo_move)
+        self.history_list_view.undo_batch_requested.connect(self._undo_specific_batch)
+        self.history_body_stack.addWidget(self.history_list_view)
+
+        history_empty = QWidget()
+        he_lay = QVBoxLayout(history_empty)
+        he_lay.setContentsMargins(32, 56, 32, 56)
+        self.history_empty_lbl = QLabel(
+            "No organization history yet — sorted and restored moves will appear here with exact timestamps."
+        )
+        self.history_empty_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.history_empty_lbl.setWordWrap(True)
+        he_lay.addWidget(self.history_empty_lbl)
+        self.history_body_stack.addWidget(history_empty)
+
+        sheet_layout.addWidget(self.history_body_stack, stretch=1)
+
+        layout.addWidget(sheet, stretch=1)
+        return page
+
+    def _make_combo(self) -> QComboBox:
+        combo = QComboBox()
+        combo.setView(QListView())
+        self._combos.append(combo)
+        return combo
+
+    def _build_macos_menubar(self) -> None:
+        if get_os_name() != "macos":
+            return
+        menubar = self.menuBar()
+        menubar.setNativeMenuBar(True)
+
+        app_menu = menubar.addMenu(__app_name__)
+        about_act = QAction(f"About {__app_name__}", self)
+        about_act.setMenuRole(QAction.MenuRole.AboutRole)
+        about_act.triggered.connect(
+            lambda: ConfirmDialog.notify(
+                self,
+                self.palette,
+                f"About {__app_name__}",
+                f"{__app_name__} v{__version__}\nOpen-source smart folder organiser (MIT License).",
+                tone="info",
+            )
+        )
+        app_menu.addAction(about_act)
+
+        prefs_act = QAction("Settings…", self)
+        prefs_act.setMenuRole(QAction.MenuRole.PreferencesRole)
+        prefs_act.setShortcut(QKeySequence("Ctrl+,"))
+        prefs_act.triggered.connect(lambda: self._switch_page(5))
+        app_menu.addAction(prefs_act)
+
+        app_menu.addSeparator()
+        quit_act = QAction(f"Quit {__app_name__}", self)
+        quit_act.setMenuRole(QAction.MenuRole.QuitRole)
+        quit_act.triggered.connect(self._quit_app)
+        app_menu.addAction(quit_act)
+
+        file_menu = menubar.addMenu("File")
+        org_act = QAction("Organize All Folders Now", self)
+        org_act.setShortcut(QKeySequence("Ctrl+O"))
+        org_act.triggered.connect(self._organize_now)
+        file_menu.addAction(org_act)
+
+        scan_act = QAction("Check Folders Now", self)
+        scan_act.triggered.connect(self._start_background_scan)
+        file_menu.addAction(scan_act)
+
+        add_dir_act = QAction("Add Watched Folder…", self)
+        add_dir_act.triggered.connect(self._quick_add_folder)
+        file_menu.addAction(add_dir_act)
+
+        open_dir_act = QAction("Open Active Folder", self)
+        open_dir_act.setShortcut(QKeySequence("Ctrl+Shift+O"))
+        open_dir_act.triggered.connect(self._open_active_folder)
+        file_menu.addAction(open_dir_act)
+
+        smart_act = QAction("Create Latest Smart Folder", self)
+        smart_act.triggered.connect(self._create_smart_folder)
+        file_menu.addAction(smart_act)
+
+        file_menu.addSeparator()
+        close_act = QAction("Close Window", self)
+        close_act.setShortcut(QKeySequence("Ctrl+W"))
+        close_act.triggered.connect(self.close)
+        file_menu.addAction(close_act)
+
+        edit_menu = menubar.addMenu("Edit")
+        undo_act = QAction("Undo Last Move", self)
+        undo_act.triggered.connect(self._undo_last)
+        edit_menu.addAction(undo_act)
+
+        undo_batch_act = QAction("Undo Last Batch", self)
+        undo_batch_act.setShortcut(QKeySequence("Ctrl+Shift+Z"))
+        undo_batch_act.triggered.connect(self._undo_last_batch)
+        edit_menu.addAction(undo_batch_act)
+
+        edit_menu.addSeparator()
+        find_act = QAction("Find…", self)
+        find_act.triggered.connect(self._focus_search)
+        edit_menu.addAction(find_act)
+
+        view_menu = menubar.addMenu("View")
+        for idx, title in enumerate(("Latest", "Preview", "History", "Analytics", "Rules", "Settings"), start=1):
+            nav_act = QAction(title, self)
+            nav_act.setShortcut(QKeySequence(f"Ctrl+{idx}"))
+            nav_act.triggered.connect(lambda _c=False, p=idx - 1: self._switch_page(p))
+            view_menu.addAction(nav_act)
+
+        view_menu.addSeparator()
+        side_act = QAction("Toggle Sidebar", self)
+        side_act.setShortcut(QKeySequence("Ctrl+\\"))
+        side_act.triggered.connect(self._toggle_sidebar)
+        view_menu.addAction(side_act)
+
+        theme_act = QAction("Toggle Dark / Light Appearance", self)
+        theme_act.setShortcut(QKeySequence("Ctrl+Shift+D"))
+        theme_act.triggered.connect(self._toggle_theme_quick)
+        view_menu.addAction(theme_act)
+
+        win_menu = menubar.addMenu("Window")
+        min_act = QAction("Minimize", self)
+        min_act.setShortcut(QKeySequence("Ctrl+M"))
+        min_act.triggered.connect(self.showMinimized)
+        win_menu.addAction(min_act)
+
+        front_act = QAction("Show DropSort", self)
+        front_act.triggered.connect(self._show_window)
+        win_menu.addAction(front_act)
+
+    def _setup_shortcuts(self) -> None:
+        QShortcut(QKeySequence("Ctrl+F"), self).activated.connect(self._focus_search)
+        QShortcut(QKeySequence("Meta+F"), self).activated.connect(self._focus_search)
+        QShortcut(QKeySequence("Ctrl+Z"), self).activated.connect(self._undo_last)
+        QShortcut(QKeySequence("Meta+Z"), self).activated.connect(self._undo_last)
+        QShortcut(QKeySequence("Ctrl+R"), self).activated.connect(self._start_background_scan)
+        QShortcut(QKeySequence("Meta+R"), self).activated.connect(self._start_background_scan)
+        QShortcut(QKeySequence("Meta+Y"), self).activated.connect(self._preview_selected_latest)
+
+    def _focus_search(self) -> None:
+        self.search_bar.input.setFocus()
+        self.search_bar.input.selectAll()
+
+    # ------------------------------------------------------------------ Tray & Lifecycle
+    def _build_tray(self) -> None:
+        self.tray = QSystemTrayIcon(self)
+        self._update_tray_icon()
+
+        menu = QMenu()
+        show_act = QAction("Open DropSort", self)
+        show_act.triggered.connect(self._show_window)
+        menu.addAction(show_act)
+
+        self.tray_watch_act = QAction("Pause Auto-Sort", self)
+        self.tray_watch_act.triggered.connect(lambda: self._snooze_watching(0) if self.watcher.is_running else self._resume_watching())
+        menu.addAction(self.tray_watch_act)
+
+        snooze_menu = menu.addMenu("Pause for…")
+        snooze_menu.addAction("30 minutes").triggered.connect(lambda: self._snooze_watching(30 * 60))
+        snooze_menu.addAction("1 hour").triggered.connect(lambda: self._snooze_watching(60 * 60))
+
+        org_act = QAction("Organize All Folders Now", self)
+        org_act.triggered.connect(self._organize_now)
+        menu.addAction(org_act)
+
+        undo_act = QAction("Undo Last Move", self)
+        undo_act.triggered.connect(self._undo_last)
+        menu.addAction(undo_act)
+
+        undo_batch_act = QAction("Undo Last Batch", self)
+        undo_batch_act.triggered.connect(self._undo_last_batch)
+        menu.addAction(undo_batch_act)
+
+        open_dl_act = QAction("Open Primary Folder", self)
+        open_dl_act.triggered.connect(self._open_active_folder)
+        menu.addAction(open_dl_act)
+
+        menu.addSeparator()
+        quit_act = QAction("Quit DropSort", self)
+        quit_act.triggered.connect(self._quit_app)
+        menu.addAction(quit_act)
+
+        self.tray.setContextMenu(menu)
+        self.tray.activated.connect(self._on_tray_activated)
+        self.tray.show()
+
+    def _update_tray_icon(self) -> None:
+        if get_os_name() == "macos":
+            icon = render_svg_icon("tray", color="#000000", size=18)
+            icon.setIsMask(True)
+            self.tray.setIcon(icon)
+        else:
+            icon_color = "#FFFFFF" if self.palette.name == "dark" else "#1D1D1F"
+            self.tray.setIcon(render_svg_icon("tray", color=icon_color, size=20))
+        self.tray.setToolTip(f"{__app_name__} — {'Watching' if self.watcher.is_running else 'Paused'}")
+
+    def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
+        if reason in (
+            QSystemTrayIcon.ActivationReason.Trigger,
+            QSystemTrayIcon.ActivationReason.DoubleClick,
+        ):
+            if self.isVisible() and self.isActiveWindow():
+                self.hide()
+            else:
+                self._show_window()
+
+    def _show_window(self) -> None:
+        if self.isMinimized():
+            self.showNormal()
+        self.show()
+        self.raise_()
+        self.activateWindow()
+        if get_os_name() == "macos":
+            activate_macos_app()
+        self._refresh_active_data_view()
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        if not self._mac_chrome_applied and get_os_name() == "macos":
+            self._mac_chrome_applied = apply_native_macos_window(
+                int(self.winId()),
+                dark_mode=(self.palette.name == "dark"),
+            )
+        if self._first_show:
+            self._first_show = False
+            self.setWindowOpacity(0.0)
+            self._win_fade = QPropertyAnimation(self, b"windowOpacity", self)
+            self._win_fade.setDuration(200)
+            self._win_fade.setStartValue(0.0)
+            self._win_fade.setEndValue(1.0)
+            self._win_fade.setEasingCurve(QEasingCurve.Type.OutCubic)
+            self._win_fade.start()
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if (
+            get_os_name() == "macos"
+            and event.button() == Qt.MouseButton.LeftButton
+            and event.position().y() <= 68
+            and self.windowHandle() is not None
+        ):
+            if self.windowHandle().startSystemMove():
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
+    def _stop_workers(self) -> None:
+        self._snooze_timer.stop()
+        if hasattr(self, "_coffee_day_timer"):
+            self._coffee_day_timer.stop()
+        if hasattr(self, "_backfill_timer"):
+            self._backfill_timer.stop()
+        if hasattr(self, "popup_widget"):
+            self.popup_widget.shutdown()
+        if hasattr(self, "onboarding_view"):
+            self.onboarding_view.stop_background()
+        for worker in (
+            self._scan_worker,
+            self._org_worker,
+            self._drop_worker,
+            self._undo_batch_worker,
+            self._backfill_worker,
+        ):
+            if worker and worker.isRunning():
+                worker.requestInterruption()
+                worker.wait(1500)
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        if not self._quitting and QSystemTrayIcon.isSystemTrayAvailable():
+            event.ignore()
+            self.hide()
+            if not self._tray_hint_shown:
+                self._tray_hint_shown = True
+                self.tray.showMessage(
+                    __app_name__,
+                    "Running in your menu bar. Click the tray icon anytime to reopen DropSort.",
+                    QSystemTrayIcon.MessageIcon.Information,
+                    2800,
+                )
+            return
+        self._stop_workers()
+        self.watcher.stop()
+        self.store.close()
+        event.accept()
+
+    def _quit_app(self) -> None:
+        self._quitting = True
+        self._stop_workers()
+        self.watcher.stop()
+        self.tray.hide()
+        QApplication.quit()
+
+    # ------------------------------------------------------------------ Pause / Snooze
+    def _on_pause_btn_clicked(self) -> None:
+        if not self.watcher.is_running:
+            self._resume_watching()
+            return
+        menu = QMenu(self)
+        mpal = menu.palette()
+        mpal.setColor(QPalette.ColorRole.Window, QColor(self.palette.bg_surface))
+        mpal.setColor(QPalette.ColorRole.Base, QColor(self.palette.bg_surface))
+        mpal.setColor(QPalette.ColorRole.WindowText, QColor(self.palette.text_primary))
+        menu.setPalette(mpal)
+        menu.setAutoFillBackground(True)
+        menu.setStyleSheet(
+            f"QMenu {{ background-color: {self.palette.bg_surface}; color: {self.palette.text_primary}; "
+            f"border: 1px solid {self.palette.border}; padding: 5px; }} "
+            f"QMenu::item {{ background-color: {self.palette.bg_surface}; color: {self.palette.text_primary}; "
+            "padding: 7px 20px 7px 14px; border-radius: 6px; } "
+            f"QMenu::item:selected {{ background-color: {self.palette.bg_pill_active}; color: {self.palette.text_pill_active}; }}"
+        )
+        menu.addAction("Pause for 30 minutes").triggered.connect(lambda: self._snooze_watching(30 * 60))
+        menu.addAction("Pause for 1 hour").triggered.connect(lambda: self._snooze_watching(60 * 60))
+        menu.addAction("Pause until resumed").triggered.connect(lambda: self._snooze_watching(0))
+        menu.exec(self.toggle_watch_btn.mapToGlobal(self.toggle_watch_btn.rect().bottomLeft()))
+
+    def _snooze_watching(self, seconds: int) -> None:
+        self.watcher.stop()
+        self._snooze_remaining_secs = seconds
+        if seconds > 0:
+            self._snooze_timer.start()
+            mins = max(1, seconds // 60)
+            self._show_toast(f"Auto-sort paused for {mins} min", undo_cb=self._resume_watching)
+        else:
+            self._snooze_timer.stop()
+            self._show_toast("Auto-sort paused")
+        self._sync_watch_state()
+
+    def _resume_watching(self) -> None:
+        self._snooze_timer.stop()
+        self._snooze_remaining_secs = 0
+        self.watcher.start()
+        self._sync_watch_state()
+        self._show_toast("Auto-sort resumed")
+
+    def _on_snooze_tick(self) -> None:
+        if self._snooze_remaining_secs <= 0:
+            self._snooze_timer.stop()
+            return
+        self._snooze_remaining_secs = max(0, self._snooze_remaining_secs - 30)
+        if self._snooze_remaining_secs == 0:
+            self._resume_watching()
+        else:
+            self._sync_watch_state()
+
+    # ------------------------------------------------------------------ Multi-Folder Controls
+    def _format_watch_dirs_summary(self) -> str:
+        names = [Path(d).name or d for d in self.config.watch_dirs]
+        return ", ".join(names)
+
+    def _quick_add_folder(self) -> None:
+        chosen = QFileDialog.getExistingDirectory(self, "Add Folder to Organize", str(Path.home()))
+        if not chosen:
+            return
+        norm = str(Path(chosen).expanduser())
+        if norm not in self.config.watch_dirs:
+            self.config.watch_dirs.append(norm)
+            self.config.save()
+            self.watch_dirs_summary.setText(self._format_watch_dirs_summary())
+            if self.config.auto_watch:
+                self.watcher.restart()
+            self._show_toast(f"Added '{Path(norm).name}' to watched folders")
+        self._select_folder_filter(norm)
+        self._start_background_scan()
+
+    def _open_active_folder(self) -> None:
+        if self._active_folder != "All":
+            open_file(Path(self._active_folder))
+        else:
+            open_file(self.organizer.watch_dir)
+
+    def _reopen_folder_picker(self) -> None:
+        if self._onboarding_palette_dirty:
+            self.onboarding_view.apply_palette(self.palette)
+            self.onboarding_view.stack.set_transition_bg(self.palette.bg_canvas)
+            self._onboarding_palette_dirty = False
+        self._last_stage_popup_ts = 0.0
+        self._last_stage_name = ""
+        self.onboarding_view.initial_dirs = {str(Path(d).expanduser()) for d in self.config.watch_dirs}
+        self.root_stack.setCurrentIndexAnimated(0)
+        self.onboarding_view.open_folder_picker()
+
+    def _on_profile_updated(self, name: str, avatar: str) -> None:
+        self.config.user_name = name.strip()
+        self.config.user_avatar = avatar or "fox"
+        self.config.save()
+        if hasattr(self, "user_name_input"):
+            self.user_name_input.setText(self.config.user_name)
+        self._refresh_profile_ui()
+
+    def _set_profile_avatar(self, avatar_id: str) -> None:
+        self.config.user_avatar = avatar_id
+        self.config.save()
+        if hasattr(self, "onboarding_view"):
+            self.onboarding_view._select_avatar(avatar_id)
+        self._refresh_profile_ui()
+        self._show_toast("Cartoon avatar updated")
+
+    def _refresh_profile_ui(self) -> None:
+        display_name = self.config.user_name.strip() or "Personalize"
+        avatar_size = 24
+        self.profile_btn.setIcon(QIcon(render_cartoon_avatar(self.config.user_avatar, size=avatar_size)))
+        self.profile_btn.setIconSize(QSize(avatar_size, avatar_size))
+        self.profile_btn.setProperty("collapsed", "true" if self._sidebar_collapsed else "false")
+        self.profile_btn.setToolTip(f"{display_name} — Profile & Preferences")
+        self.profile_btn.style().unpolish(self.profile_btn)
+        self.profile_btn.style().polish(self.profile_btn)
+        if self._sidebar_collapsed:
+            self.profile_btn.setText("")
+            self.profile_btn.setFixedSize(40, 40)
+        else:
+            self.profile_btn.setMinimumSize(0, 40)
+            self.profile_btn.setMaximumSize(16777215, 40)
+            self.profile_btn.setText(f" {display_name}")
+
+        if hasattr(self, "_settings_avatar_btns"):
+            for aid, btn in self._settings_avatar_btns.items():
+                sel = aid == self.config.user_avatar
+                if sel:
+                    btn.setStyleSheet(
+                        f"QPushButton {{ background-color: {self.palette.bg_pill_active}; "
+                        "border: 2px solid #1680FB; border-radius: 17px; padding: 2px; }"
+                    )
+                else:
+                    btn.setStyleSheet(
+                        f"QPushButton {{ background-color: {self.palette.bg_surface_alt}; "
+                        f"border: 1px solid {self.palette.border}; border-radius: 17px; padding: 2px; }} "
+                        f"QPushButton:hover {{ border-color: #1680FB; }}"
+                    )
+
+        if hasattr(self, "desk_avatar_btn"):
+            self.desk_avatar_btn.setIcon(render_cartoon_avatar_icon(self.config.user_avatar, size=30))
+            self.desk_avatar_btn.setStyleSheet(
+                f"QPushButton {{ background-color: {self.palette.bg_surface}; "
+                f"border: 1px solid {self.palette.border}; border-radius: 19px; padding: 2px; }} "
+                f"QPushButton:hover {{ border-color: {self.palette.text_muted}; }}"
+            )
+
+        if self.pages.currentIndex() == 0:
+            self.page_subtitle.setText(self._latest_subtitle())
+
+    def _latest_subtitle(self) -> str:
+        name = self.config.user_name.strip()
+        if name:
+            return f"Welcome back, {name} — newest organized files appear first."
+        return "Newest organized files across your folders appear first."
+
+    def _on_onboarding_completed(self, selected_dirs: List[str]) -> None:
+        self.config.watch_dirs = selected_dirs
+        self.config.watch_dir = selected_dirs[0]
+        self.config.onboarding_completed = True
+        self.config.save()
+        self.watch_dirs_summary.setText(self._format_watch_dirs_summary())
+        self._active_folder = "All"
+
+        if self.config.auto_watch:
+            self.watcher.restart()
+            self._sync_watch_state()
+
+        self.setUpdatesEnabled(False)
+        try:
+            self._apply_theme()
+            self.root_stack.setCurrentIndexAnimated(1)
+        finally:
+            self.setUpdatesEnabled(True)
+        self._run_organize_worker()
+
+    def _on_onboarding_skipped(self) -> None:
+        self.config.onboarding_completed = True
+        self.config.save()
+        self.setUpdatesEnabled(False)
+        try:
+            self._apply_theme()
+            self._refresh_latest()
+            self.root_stack.setCurrentIndexAnimated(1)
+        finally:
+            self.setUpdatesEnabled(True)
+
+    def _select_folder_filter(self, folder_path: str) -> None:
+        self._active_folder = folder_path
+        self._refresh_folder_controls()
+        self._mark_views_dirty_and_refresh_active()
+
+    def _toggle_sidebar(self) -> None:
+        self._sidebar_collapsed = not self._sidebar_collapsed
+        self.config.sidebar_collapsed = self._sidebar_collapsed
+        self.config.save()
+
+        target_w = 68 if self._sidebar_collapsed else 236
+        self.setUpdatesEnabled(False)
+        try:
+            self.sidebar.setFixedWidth(target_w)
+            self._apply_sidebar_collapsed_content(self._sidebar_collapsed)
+        finally:
+            self.setUpdatesEnabled(True)
+
+    @staticmethod
+    def _folder_icon_name(key: str, label: str) -> str:
+        if key == "All":
+            return "layers"
+        low = label.lower()
+        if "download" in low:
+            return "downloads"
+        if "desktop" in low:
+            return "desktop"
+        if "document" in low:
+            return "Documents"
+        if "picture" in low or "photo" in low or "image" in low:
+            return "Images"
+        return "folder"
+
+    def _apply_sidebar_collapsed_content(self, collapsed: bool) -> None:
+        self.brand_title_lbl.setVisible(not collapsed)
+        self.logo_lbl.setVisible(not collapsed)
+        self.brand_spacer.setVisible(not collapsed)
+        self.views_heading.setVisible(not collapsed)
+        self.folders_heading.setVisible(not collapsed)
+        self.folders_spacer.setVisible(not collapsed)
+        self.sidebar_toggle_btn.setToolTip("Expand sidebar (⌘\\)" if collapsed else "Collapse sidebar (⌘\\)")
+        self.brand_row.setContentsMargins(0 if collapsed else 2, 0, 0, 8)
+        self.sidebar_toggle_btn.setFixedSize(40 if collapsed else 30, 34 if collapsed else 30)
+
+        self.fab_btn.setProperty("collapsed", "true" if collapsed else "false")
+        self.fab_btn.style().unpolish(self.fab_btn)
+        self.fab_btn.style().polish(self.fab_btn)
+        self.side_add_btn.setProperty("collapsed", "true" if collapsed else "false")
+        self.side_add_btn.style().unpolish(self.side_add_btn)
+        self.side_add_btn.style().polish(self.side_add_btn)
+
+        if collapsed:
+            self.fab_btn.setText("")
+            self.fab_btn.setFixedSize(40, 40)
+            self.fab_btn.setIconSize(QSize(18, 18))
+            self.side_add_btn.setText("")
+            self.side_add_btn.setIcon(render_svg_icon("plus", color=self.palette.text_secondary, size=15))
+            self.side_add_btn.setFixedSize(40, 30)
+        else:
+            self.fab_btn.setMinimumSize(0, 36)
+            self.fab_btn.setMaximumSize(16777215, 36)
+            self.fab_btn.setText(" Organize now")
+            self.fab_btn.setIconSize(QSize(16, 16))
+            self.side_add_btn.setMinimumSize(0, 24)
+            self.side_add_btn.setMaximumSize(16777215, 24)
+            self.side_add_btn.setText("+ Add")
+            self.side_add_btn.setIcon(QIcon())
+
+        for btn in self.nav_buttons:
+            label = btn.property("full_label")
+            btn.setProperty("collapsed", "true" if collapsed else "false")
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+            if collapsed:
+                btn.setText("")
+                btn.setFixedSize(40, 36)
+                btn.setIconSize(QSize(18, 18))
+            else:
+                btn.setMinimumSize(0, 36)
+                btn.setMaximumSize(16777215, 36)
+                btn.setText(f" {label}")
+                btn.setIconSize(QSize(17, 17))
+
+        self._refresh_folder_controls()
+        self._refresh_profile_ui()
+        self._update_preview_badge()
+        self._update_coffee_badge()
+
+    def _check_coffee_day_rollover(self) -> None:
+        if self.config.sync_daily_coffee():
+            self.config.save()
+            self._update_coffee_badge()
+
+    def _update_coffee_badge(self) -> None:
+        if not hasattr(self, "coffee_btn"):
+            return
+        if self.config.sync_daily_coffee():
+            self.config.save()
+        cnt = max(0, int(self.config.coffee_count))
+        noun = "coffee" if cnt == 1 else "coffees"
+        self.coffee_btn.setToolTip(f"Support DropSort — {cnt} {noun} brewed today (resets daily)")
+        self.coffee_btn.setIcon(
+            render_svg_icon("coffee", color=self.palette.text_secondary, size=17 if not self._sidebar_collapsed else 18)
+        )
+        self.coffee_btn.setProperty("collapsed", "true" if self._sidebar_collapsed else "false")
+        self.coffee_btn.style().unpolish(self.coffee_btn)
+        self.coffee_btn.style().polish(self.coffee_btn)
+        if self._sidebar_collapsed:
+            self.coffee_btn.setText("")
+            self.coffee_btn.setFixedSize(40, 36)
+            self.coffee_btn.setIconSize(QSize(18, 18))
+            self.coffee_count_badge.setVisible(False)
+        else:
+            self.coffee_btn.setMinimumSize(0, 36)
+            self.coffee_btn.setMaximumSize(16777215, 36)
+            self.coffee_btn.setText(" Buy coffee")
+            self.coffee_btn.setIconSize(QSize(17, 17))
+            if cnt > 0:
+                self.coffee_count_badge.setText(str(cnt))
+                self.coffee_count_badge.setVisible(True)
+            else:
+                self.coffee_count_badge.setVisible(False)
+        if hasattr(self, "settings_coffee_lbl"):
+            self.settings_coffee_lbl.setText(f"{cnt} brewed today")
+
+    def _handle_coffee_donation(self, cups: int = 1) -> int:
+        self.config.sync_daily_coffee()
+        self.config.coffee_count = max(0, int(self.config.coffee_count)) + max(1, int(cups))
+        self.config.save()
+        self._update_coffee_badge()
+        who = self.config.user_name.strip()
+        noun = "coffee" if cups == 1 else "coffees"
+        self._show_avatar_popup(
+            "coffee",
+            f"Thank you{', ' + who if who else ''} for {cups} {noun}",
+            f"Cup #{self.config.coffee_count} today brewed at the espresso bar — back to building DropSort.",
+            action_label="Open studio",
+            action_cb=self._open_coffee_studio,
+            stage_badge=f"Developer Support • #{self.config.coffee_count}",
+            force=True,
+        )
+        return self.config.coffee_count
+
+    def _open_coffee_studio(self) -> None:
+        if self.config.sync_daily_coffee():
+            self.config.save()
+            self._update_coffee_badge()
+        dlg = CoffeeSupportDialog(
+            palette=self.palette,
+            coffee_count=self.config.coffee_count,
+            coffee_url=self.config.coffee_url,
+            on_donate=self._handle_coffee_donation,
+            parent=self,
+        )
+        dlg.exec()
+
+    def _update_preview_badge(self) -> None:
+        if not hasattr(self, "preview_count_badge"):
+            return
+        pending = len(self._filtered_plans(self._all_plans))
+        nav_btn = self.nav_buttons[1]
+        if pending > 0:
+            nav_btn.setToolTip(f"Preview — {pending} pending file(s) awaiting review")
+        else:
+            nav_btn.setToolTip("Preview — Review, select, or ignore pending files")
+        if self._sidebar_collapsed or pending <= 0:
+            self.preview_count_badge.setVisible(False)
+        else:
+            self.preview_count_badge.setText(str(pending) if pending < 100 else "99+")
+            self.preview_count_badge.setVisible(True)
+            self.preview_count_badge.setProperty(
+                "active", "true" if self.pages.currentIndex() == 1 else "false"
+            )
+            self.preview_count_badge.style().unpolish(self.preview_count_badge)
+            self.preview_count_badge.style().polish(self.preview_count_badge)
+
+    def _refresh_folder_controls(self) -> None:
+        folder_counts = self.store.get_folder_counts()
+
+        while self.sidebar_folders_layout.count():
+            item = self.sidebar_folders_layout.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
+
+        entries: List[Tuple[str, str]] = [("All", "All folders")]
+        for raw in self.config.watch_dirs:
+            p = Path(raw).expanduser()
+            entries.append((str(p), p.name or str(p)))
+
+        for key, label in entries:
+            active = key == self._active_folder
+            cnt = sum(folder_counts.values()) if key == "All" else folder_counts.get(key, 0)
+            icon_name = self._folder_icon_name(key, label)
+            icon_col = self.palette.accent if active else self.palette.text_secondary
+
+            s_btn = QPushButton("")
+            s_btn.setObjectName("FolderNavBtn")
+            s_btn.setProperty("active", "true" if active else "false")
+            s_btn.setProperty("collapsed", "true" if self._sidebar_collapsed else "false")
+            s_btn.setToolTip(
+                f"{label} ({cnt} organized)" if key == "All" else f"{label} ({key}) — {cnt} organized"
+            )
+            s_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            s_btn.clicked.connect(lambda checked=False, k=key: self._select_folder_filter(k))
+
+            if self._sidebar_collapsed:
+                s_btn.setFixedSize(40, 34)
+                s_btn.setIcon(render_svg_icon(icon_name, color=icon_col, size=17))
+                s_btn.setIconSize(QSize(17, 17))
+            else:
+                s_btn.setMinimumSize(0, 34)
+                s_btn.setMaximumSize(16777215, 34)
+                row_lay = QHBoxLayout(s_btn)
+                row_lay.setContentsMargins(10, 0, 8, 0)
+                row_lay.setSpacing(9)
+
+                icon_lbl = QLabel()
+                icon_lbl.setFixedSize(16, 16)
+                icon_lbl.setPixmap(render_svg_pixmap(icon_name, color=icon_col, size=16))
+                icon_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+                icon_lbl.setStyleSheet("background: transparent;")
+                row_lay.addWidget(icon_lbl)
+
+                text_lbl = QLabel(label)
+                text_lbl.setObjectName("FolderNavLabel")
+                text_lbl.setProperty("active", "true" if active else "false")
+                text_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+                row_lay.addWidget(text_lbl, stretch=1)
+
+                if cnt > 0:
+                    badge_lbl = QLabel(str(cnt))
+                    badge_lbl.setObjectName("FolderCountBadge")
+                    badge_lbl.setProperty("active", "true" if active else "false")
+                    badge_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+                    row_lay.addWidget(badge_lbl)
+
+            self.sidebar_folders_layout.addWidget(s_btn)
+
+    # ------------------------------------------------------------------ Async Workers
+    def _start_content_backfill(self) -> None:
+        if self._backfill_worker and self._backfill_worker.isRunning():
+            return
+        self._backfill_worker = ContentBackfillWorker(self.store, limit=80)
+        self._backfill_worker.start()
+
+    def _start_background_scan(self) -> None:
+        if self._scan_worker and self._scan_worker.isRunning():
+            return
+        self.dry_run_summary.setText("Scanning your watched folders...")
+        self.progress_strip.update_progress("Scanning folders", 0, 0, "")
+        self._scan_worker = ScanWorker(self.organizer)
+        self._scan_worker.progress.connect(
+            lambda c, t, fn: self.progress_strip.update_progress("Scanning", c, t, fn)
+        )
+        self._scan_worker.finished_plans.connect(self._on_scan_finished)
+        self._scan_worker.start()
+
+    def _on_scan_finished(self, plans: List[MovePlan]) -> None:
+        self.progress_strip.finish()
+        self._all_plans = plans
+        if self.pages.currentIndex() == 1:
+            self._render_dry_run_plans(plans)
+        else:
+            self._preview_dirty = True
+            self.dry_run_summary.setText(f"{len(self._filtered_plans(plans))} pending file(s)")
+        self._update_summary_tiles()
+        self._update_preview_badge()
+
+    def _organize_now(self) -> None:
+        if self._org_worker and self._org_worker.isRunning():
+            return
+        pending = len(self._all_plans)
+        if pending >= self.config.confirm_large_batch_threshold:
+            folders = ", ".join(Path(d).name or d for d in self.config.watch_dirs)
+            ok = ConfirmDialog.ask(
+                parent=self,
+                palette=self.palette,
+                title=f"Organize {pending} pending files?",
+                message="Files will be sorted into clean subfolders inside each watched folder. You can undo the entire batch anytime.",
+                confirm_text=f"Organize {pending} files",
+                cancel_text="Cancel",
+                detail_pill=f"Folders: {folders}",
+                tone="info",
+            )
+            if not ok:
+                return
+        self._run_organize_worker()
+
+    def _organize_selected_preview(self) -> None:
+        selected = [row.plan for row in self._preview_rows if row.is_checked() and not row.plan.is_exact_duplicate]
+        if not selected:
+            ConfirmDialog.notify(
+                self,
+                self.palette,
+                "No files selected",
+                "Check one or more pending files in Preview to organize them.",
+                tone="info",
+            )
+            return
+        self._run_organize_worker(plans=selected)
+
+    def _run_organize_worker(self, plans: Optional[List[MovePlan]] = None) -> None:
+        if self._org_worker and self._org_worker.isRunning():
+            return
+        self.fab_btn.setEnabled(False)
+        self.apply_selected_btn.setEnabled(False)
+        self.progress_strip.update_progress("Organizing folders", 0, 0, "")
+        self._org_worker = OrganizeWorker(self.organizer, plans=plans)
+        self._org_worker.progress.connect(self._on_organize_worker_progress)
+        self._org_worker.stage.connect(self._on_organize_stage)
+        self._org_worker.finished_records.connect(self._on_organize_finished)
+        self._org_worker.start()
+
+    def _on_organize_worker_progress(self, c: int, t: int, fn: str) -> None:
+        self.progress_strip.update_progress("Organizing", c, t, fn)
+        self._on_organize_stage("organizing", f"({c}/{t}) {fn}" if t else fn)
+
+    def _on_organize_finished(self, records: List[MoveRecord]) -> None:
+        self.fab_btn.setEnabled(True)
+        self.apply_selected_btn.setEnabled(True)
+        self.progress_strip.finish()
+        errors = list(getattr(self.organizer, "last_errors", []))
+        who = self.config.user_name.strip()
+        if errors:
+            self._show_toast(f"Failed to organize {len(errors)} file(s)")
+            self._show_avatar_popup(
+                "sad",
+                f"Heads up{', ' + who if who else ''} — {len(errors)} failed",
+                errors[0],
+            )
+        elif records:
+            undo_cb = self._undo_last_batch_direct if len(records) > 1 else self._undo_last_direct
+            self._show_toast(
+                f"Organized {len(records)} file(s) • Latest shown first",
+                undo_cb=undo_cb,
+            )
+            self._show_avatar_popup(
+                "happy",
+                f"All sorted{', ' + who if who else ''}!",
+                f"Organized {len(records)} file(s) — newest files shown first.",
+                action_label="Undo",
+                action_cb=undo_cb,
+            )
+        else:
+            self._show_toast("Watched folders are already clean")
+            self._show_avatar_popup(
+                "happy",
+                f"Everything is clean{', ' + who if who else ''}!",
+                "No pending files left to organize right now.",
+            )
+        self._mark_views_dirty_and_refresh_active()
+        self._start_background_scan()
+
+    # ------------------------------------------------------------------ Preview Selection & Ignore
+    @property
+    def _preview_rows(self):
+        return self.preview_list_view.model_ref.proxies()
+
+    def _toggle_select_all_preview(self) -> None:
+        entries = self.preview_list_view.model_ref.entries
+        if not entries:
+            return
+        any_unchecked = any(not e.checked for e in entries)
+        self.preview_list_view.model_ref.set_all_checked(any_unchecked)
+
+    def _update_preview_selection_count(self) -> None:
+        entries = self.preview_list_view.model_ref.entries
+        selected = sum(1 for e in entries if e.checked and not e.plan.is_exact_duplicate)
+        checked_any = sum(1 for e in entries if e.checked)
+        self.apply_selected_btn.setText(f"Organize selected ({selected})" if selected else "Organize selected")
+        self.apply_selected_btn.setEnabled(selected > 0)
+        self.trash_selected_btn.setText(f"Trash selected ({checked_any})" if checked_any else "Trash selected")
+        self.trash_selected_btn.setEnabled(checked_any > 0)
+        all_checked = bool(entries) and all(e.checked for e in entries)
+        self.select_all_btn.setText("Select none" if all_checked else "Select all")
+
+    def _trash_selected_preview(self) -> None:
+        targets = [e.plan.source_path for e in self.preview_list_view.model_ref.entries if e.checked and e.plan.source_path.exists()]
+        if not targets:
+            return
+        total_b = sum(p.stat().st_size for p in targets if p.exists())
+        preview_names = ", ".join(p.name for p in targets[:4])
+        if len(targets) > 4:
+            preview_names += f", +{len(targets) - 4} more"
+        confirmed = ConfirmDialog.ask(
+            parent=self,
+            palette=self.palette,
+            title=f"Move {len(targets)} file(s) to OS Trash?",
+            message=f"Selected: {preview_names}\n\nNothing is permanently deleted — files are moved to your OS Trash and can be restored anytime.",
+            confirm_text="Move to Trash",
+            cancel_text="Keep files",
+            detail_pill=f"Recoverable space: {format_bytes(total_b)}",
+            tone="warning",
+        )
+        if not confirmed:
+            return
+        trashed = 0
+        for p in targets:
+            ok, _ = move_to_trash(p)
+            if ok:
+                trashed += 1
+        self._show_toast(f"Moved {trashed} file(s) to OS Trash")
+        self._start_background_scan()
+
+    def _ignore_filename(self, filename: str) -> None:
+        if filename not in self.config.ignore_filenames:
+            self.config.ignore_filenames.append(filename)
+            self.config.save()
+        self.ignored_lbl.setText(f"{len(self.config.ignore_filenames)} ignored")
+        self.ignore_patterns_input.setText(", ".join(self.config.ignore_filenames))
+        self._show_toast(f"Ignored '{filename}'", undo_cb=lambda: self._unignore_filename(filename))
+        self._start_background_scan()
+
+    def _unignore_filename(self, filename: str) -> None:
+        self.config.ignore_filenames = [f for f in self.config.ignore_filenames if f != filename]
+        self.config.save()
+        self.ignored_lbl.setText(f"{len(self.config.ignore_filenames)} ignored")
+        self.ignore_patterns_input.setText(", ".join(self.config.ignore_filenames))
+        self._start_background_scan()
+
+    def _clear_ignored_files(self) -> None:
+        self.config.ignore_filenames = []
+        self.config.save()
+        self.ignored_lbl.setText("0 ignored")
+        self.ignore_patterns_input.clear()
+        self._show_toast("Cleared all ignored files")
+        self._start_background_scan()
+
+    # ------------------------------------------------------------------ Move-to Reclassification
+    def _move_targets(self) -> List[Tuple[str, List[str]]]:
+        targets: List[Tuple[str, List[str]]] = [
+            (self.config.screenshots_folder, []),
+            ("Images", []),
+            (self.config.pdfs_folder, list(self.config.pdf_rules.keys()) + [self.config.pdf_fallback_folder]),
+        ]
+        for cat in self.config.category_extensions.keys():
+            if cat != "Images":
+                targets.append((cat, []))
+        return targets
+
+    def _open_move_menu_for_record(self, record_id: int, global_pos: QPoint) -> None:
+        menu = QMenu(self)
+        menu_pal = menu.palette()
+        menu_pal.setColor(QPalette.ColorRole.Window, QColor(self.palette.bg_surface))
+        menu_pal.setColor(QPalette.ColorRole.Base, QColor(self.palette.bg_surface))
+        menu_pal.setColor(QPalette.ColorRole.WindowText, QColor(self.palette.text_primary))
+        menu.setPalette(menu_pal)
+        menu.setAutoFillBackground(True)
+        menu_qss = (
+            f"QMenu {{ background-color: {self.palette.bg_surface}; color: {self.palette.text_primary}; "
+            f"border: 1px solid {self.palette.border}; padding: 5px; }} "
+            f"QMenu::item {{ background-color: {self.palette.bg_surface}; color: {self.palette.text_primary}; "
+            "padding: 7px 22px 7px 14px; border-radius: 6px; } "
+            f"QMenu::item:selected {{ background-color: {self.palette.bg_pill_active}; color: {self.palette.text_pill_active}; }}"
+        )
+        menu.setStyleSheet(menu_qss)
+        for cat_name, sub_list in self._move_targets():
+            safe_cat = cat_name.replace("&", "&&")
+            if sub_list:
+                sub_menu = menu.addMenu(safe_cat)
+                sub_menu.setPalette(menu_pal)
+                sub_menu.setAutoFillBackground(True)
+                sub_menu.setStyleSheet(menu_qss)
+                for sub_name in sub_list:
+                    act = sub_menu.addAction(sub_name.replace("&", "&&"))
+                    act.triggered.connect(
+                        lambda _c=False, c=cat_name, s=sub_name: self._reclassify_record(record_id, c, s)
+                    )
+            else:
+                act = menu.addAction(safe_cat)
+                act.triggered.connect(
+                    lambda _c=False, c=cat_name: self._reclassify_record(record_id, c, None)
+                )
+        menu.addSeparator()
+        trash_act = menu.addAction("Move to Trash…")
+        trash_act.triggered.connect(lambda _c=False: self._trash_organized_record(record_id))
+        menu.exec(global_pos)
+
+    def _trash_organized_record(self, record_id: int) -> None:
+        rec = self.store.get_record(record_id)
+        if not rec:
+            return
+        confirmed = ConfirmDialog.ask(
+            parent=self,
+            palette=self.palette,
+            title=f"Move '{rec.filename}' to OS Trash?",
+            message="DropSort never permanently deletes files. You can restore this file anytime from your OS Trash.",
+            confirm_text="Move to Trash",
+            cancel_text="Keep file",
+            detail_pill=f"Size: {format_bytes(rec.file_size)}",
+            tone="warning",
+        )
+        if not confirmed:
+            return
+        ok, msg = self.organizer.trash_organized_record(record_id)
+        if ok:
+            self._show_toast(msg)
+        else:
+            ConfirmDialog.notify(self, self.palette, "Trash Notice", msg, tone="warning")
+        self._mark_views_dirty_and_refresh_active()
+
+    def _reclassify_record(self, record_id: int, new_cat: str, new_sub: Optional[str]) -> None:
+        rec = self.store.get_record(record_id)
+        domains = get_download_origin_domains(Path(rec.dest_path)) if rec else []
+        ok, msg = self.organizer.reclassify_move(record_id, new_cat, new_sub)
+        if ok:
+            dest_spec = f"{new_cat}/{new_sub}" if new_sub else new_cat
+            learned_automatically = False
+
+            # Check if download origin domain is unlearned and repeat-corrected
+            new_domain = next(
+                (d for d in domains if d not in self.config.domain_rules),
+                None,
+            )
+            kw = suggest_keyword_from_filename(rec.filename) if rec else None
+            learned_target: Optional[List[str]] = None
+            if kw and new_cat == self.config.pdfs_folder and new_sub and new_sub != self.config.pdf_fallback_folder:
+                learned_target = self.config.pdf_rules.get(new_sub, [])
+            elif kw and new_cat != self.config.pdfs_folder:
+                learned_target = self.config.custom_keyword_rules.get(new_cat, [])
+            else:
+                kw = None
+
+            sig_kind, sig_val = (
+                ("domain", new_domain)
+                if new_domain
+                else (("keyword", kw) if (kw and learned_target is not None and kw not in [x.lower() for x in learned_target]) else ("", ""))
+            )
+            if sig_kind and sig_val:
+                ck = (sig_kind, sig_val, dest_spec)
+                self._override_signal_counts[ck] = self._override_signal_counts.get(ck, 0) + 1
+                if self._override_signal_counts[ck] >= 2:
+                    if sig_kind == "domain":
+                        self._learn_domain_rule(sig_val, dest_spec)
+                    else:
+                        self._learn_rule_keyword(new_cat, new_sub, sig_val)
+                    learned_automatically = True
+
+            if not learned_automatically and new_domain:
+                self._show_toast(
+                    msg,
+                    undo_cb=lambda d=new_domain, target=dest_spec: self._learn_domain_rule(d, target),
+                    action_label=f"Always {new_domain}",
+                )
+            elif not learned_automatically and kw and learned_target is not None and kw not in [x.lower() for x in learned_target]:
+                self._show_toast(
+                    msg,
+                    undo_cb=lambda c=new_cat, s=new_sub, k=kw: self._learn_rule_keyword(c, s, k),
+                    action_label=f"Remember '{kw}'",
+                )
+            elif not learned_automatically:
+                self._show_toast(msg)
+        else:
+            ConfirmDialog.notify(self, self.palette, "Move Failed", msg, tone="warning")
+        self._mark_views_dirty_and_refresh_active()
+
+    def _learn_domain_rule(self, domain: str, dest_spec: str) -> None:
+        clean_dom = domain.strip().lower().lstrip(".")
+        if not clean_dom or not dest_spec:
+            return
+        self.config.domain_rules[clean_dom] = dest_spec
+        self.config.save()
+        if self._rule_mode == "domains":
+            self._populate_rule_list(select_name=dest_spec)
+        self._show_toast(f"Learned source rule: {clean_dom} → {dest_spec}")
+        self._start_background_scan()
+
+    def _mark_views_dirty_and_refresh_active(self) -> None:
+        """Refresh only the visible tab now and defer hidden tabs until visited."""
+        self._latest_dirty = True
+        self._history_dirty = True
+        self._preview_dirty = True
+        self._analytics_dirty = True
+        cur = self.pages.currentIndex()
+        if cur == 0:
+            self._refresh_latest()
+        elif cur == 1:
+            self._render_dry_run_plans(self._all_plans)
+        elif cur == 2:
+            self._refresh_history()
+        elif cur == 3:
+            self._refresh_analytics()
+        else:
+            self._update_summary_tiles()
+
+    def _learn_rule_keyword(self, category: str, subcategory: Optional[str], keyword: str) -> None:
+        clean_kw = keyword.strip().lower()
+        if not clean_kw:
+            return
+        if category == self.config.pdfs_folder and subcategory:
+            target_list = self.config.pdf_rules.setdefault(subcategory, [])
+            if clean_kw not in [x.lower() for x in target_list]:
+                target_list.append(clean_kw)
+            self.config.save()
+            if self._rule_mode == "pdf":
+                self._populate_rule_list(select_name=subcategory)
+            self._show_toast(f"Learned '{clean_kw}' → PDFs / {subcategory}")
+        else:
+            target_list = self.config.custom_keyword_rules.setdefault(category, [])
+            if clean_kw not in [x.lower() for x in target_list]:
+                target_list.append(clean_kw)
+            self.config.save()
+            if self._rule_mode == "custom":
+                self._populate_rule_list(select_name=category)
+            self._show_toast(f"Learned '{clean_kw}' → {category}")
+        self._start_background_scan()
+
+    # ------------------------------------------------------------------ Theme & Views
+    def _apply_theme(self) -> None:
+        self.palette = get_palette(self.config.theme)
+        self.setUpdatesEnabled(False)
+        try:
+            app = QApplication.instance()
+            if app is not None:
+                app_pal = app.palette()
+                tip_bg = QColor("#1D1D1F") if self.palette.name == "light" else QColor("#2B303B")
+                app_pal.setColor(QPalette.ColorRole.ToolTipBase, tip_bg)
+                app_pal.setColor(QPalette.ColorRole.ToolTipText, QColor("#FFFFFF"))
+                app.setPalette(app_pal)
+            self.setStyleSheet(build_stylesheet(self.palette))
+            accent_badge = "#1680FB" if self.palette.name == "light" else self.palette.accent
+            self.logo_lbl.setPixmap(
+                render_svg_pixmap("logo", color=accent_badge, size=26, accent=accent_badge)
+            )
+            self.fab_btn.setIcon(render_svg_icon("organize", color=self.palette.accent_text_on, size=18))
+            self.sidebar_toggle_btn.setIcon(render_svg_icon("sidebar", color=self.palette.text_secondary, size=16))
+            self._apply_sidebar_collapsed_content(self._sidebar_collapsed)
+            theme_icon = "sun" if self.palette.name == "dark" else "moon"
+            self.theme_toggle_btn.setIcon(render_svg_icon(theme_icon, color=self.palette.text_secondary, size=18))
+            self.search_bar.apply_palette(self.palette)
+            self.progress_strip.apply_palette(self.palette)
+            self.toast.apply_palette(self.palette)
+            self.popup_widget.apply_palette(self.palette)
+            if hasattr(self, "drop_overlay"):
+                self.drop_overlay.apply_palette(self.palette)
+
+            for tile in (self.tile_organized, self.tile_pending, self.tile_folders):
+                tile.apply_palette(self.palette)
+            for sw in self._switches:
+                sw.set_palette(self.palette)
+            for row in self._setting_rows:
+                row.apply_palette(self.palette)
+            for combo in self._combos:
+                view = combo.view()
+                if view is not None:
+                    view.setStyleSheet(
+                        f"background-color: {self.palette.bg_surface}; color: {self.palette.text_primary}; "
+                        f"border: 1px solid {self.palette.border}; border-radius: {self.palette.radius_btn}px; "
+                        f"selection-background-color: {self.palette.bg_pill_active}; "
+                        f"selection-color: {self.palette.text_pill_active}; outline: none; padding: 4px;"
+                    )
+            self.root_stack.set_transition_bg(self.palette.bg_canvas)
+            self.pages.set_transition_bg(self.palette.bg_canvas)
+            if self._mac_chrome_applied and get_os_name() == "macos":
+                sync_macos_appearance(int(self.winId()), dark_mode=(self.palette.name == "dark"))
+            if hasattr(self, "onboarding_view"):
+                if self.root_stack.currentIndex() == 0:
+                    self.onboarding_view.apply_palette(self.palette)
+                    self.onboarding_view.stack.set_transition_bg(self.palette.bg_canvas)
+                    self._onboarding_palette_dirty = False
+                else:
+                    self._onboarding_palette_dirty = True
+
+            self.latest_list_view.apply_palette(self.palette)
+            self.preview_list_view.apply_palette(self.palette)
+            self.history_list_view.apply_palette(self.palette)
+            self.analytics_page.apply_palette(self.palette)
+            self.latest_empty_logo.apply_palette(self.palette)
+            self.latest_empty_title.setStyleSheet(
+                f"color: {self.palette.text_primary}; font-size: 16px; font-weight: 600;"
+            )
+            self.latest_empty_hint.setStyleSheet(f"color: {self.palette.text_muted}; font-size: 12.5px;")
+            self.latest_nomatch_title.setStyleSheet(
+                f"color: {self.palette.text_primary}; font-size: 15px; font-weight: 500;"
+            )
+            self.latest_nomatch_hint.setStyleSheet(f"color: {self.palette.text_muted}; font-size: 12.5px;")
+            self.preview_empty_lbl.setStyleSheet(f"color: {self.palette.text_muted}; font-size: 13px;")
+            self.history_empty_lbl.setStyleSheet(f"color: {self.palette.text_muted}; font-size: 13px;")
+
+            self._refresh_nav_styles()
+            self._refresh_chip_styles()
+            self._refresh_history_chips()
+            self._refresh_folder_controls()
+            self._refresh_profile_ui()
+            self._sync_watch_state()
+            self._update_tray_icon()
+        finally:
+            self.setUpdatesEnabled(True)
+
+    def _toggle_theme_quick(self) -> None:
+        self.config.theme = "dark" if self.config.theme == "light" else "light"
+        self.config.save()
+        idx = self.theme_combo.findData(self.config.theme)
+        if idx >= 0:
+            self.theme_combo.setCurrentIndex(idx)
+        self._apply_theme()
+
+    def _refresh_analytics(self) -> None:
+        self._analytics_dirty = False
+        folder_filter = "" if self._active_folder == "All" else self._active_folder
+        scope_name = (
+            "All watched folders"
+            if self._active_folder == "All"
+            else (Path(self._active_folder).name or self._active_folder)
+        )
+        summary = self.store.get_analytics_summary(source_root=folder_filter, days=14)
+        self.analytics_page.update_data(summary, scope_name=scope_name)
+
+    def _switch_page(self, index: int) -> None:
+        if index == 0 and self._latest_dirty:
+            self._refresh_latest()
+        elif index == 1 and self._preview_dirty:
+            self._render_dry_run_plans(self._all_plans)
+        elif index == 2 and self._history_dirty:
+            self._refresh_history()
+        elif index == 3 and self._analytics_dirty:
+            self._refresh_analytics()
+
+        self.pages.setCurrentIndexAnimated(index)
+        titles = [
+            ("Latest", self._latest_subtitle()),
+            ("Preview", "Select which pending files to sort, ignore, or move to Trash."),
+            ("History", "Chronological log of batches and files DropSort organized or restored."),
+            ("Analytics", "Detailed storage sorted, 14-day activity trends, PDF topics, and methods."),
+            ("Rules", "Customize PDF subfolders, filename keyword rules, and file extensions."),
+            ("Settings", "Customize watched folders, destination names, Trash safety, and local AI."),
+        ]
+        title, sub = titles[index]
+        self.page_title.setText(title)
+        self.page_subtitle.setText(sub)
+        self._refresh_nav_styles()
+        if index == 1 and not self._all_plans:
+            self._start_background_scan()
+        elif index == 5:
+            self._refresh_system_health()
+
+    def _on_search_changed(self, _text: str) -> None:
+        if self.pages.currentIndex() not in (0, 2):
+            self._switch_page(0)
+        self._search_timer.start()
+
+    def _refresh_active_data_view(self) -> None:
+        if self.pages.currentIndex() == 2:
+            self._refresh_history()
+        else:
+            self._refresh_latest()
+
+    def _refresh_nav_styles(self) -> None:
+        current = self.pages.currentIndex()
+        for idx, btn in enumerate(self.nav_buttons):
+            active = idx == current
+            btn.setProperty("active", "true" if active else "false")
+            icon_color = self.palette.text_pill_active if active else self.palette.text_secondary
+            btn.setIcon(render_svg_icon(btn.property("icon_name"), color=icon_color, size=18))
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+        self._update_preview_badge()
+
+    def _select_category_filter(self, category: str) -> None:
+        self._active_category = category
+        self._refresh_chip_styles()
+        self._refresh_latest()
+
+    def _refresh_chip_styles(self) -> None:
+        for cat, btn in self.chip_buttons.items():
+            active = cat == self._active_category
+            btn.setProperty("active", "true" if active else "false")
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+
+    def _select_history_status(self, status: str) -> None:
+        self._history_status = status
+        self._refresh_history_chips()
+        self._refresh_history()
+
+    def _refresh_history_chips(self) -> None:
+        for key, btn in self.history_status_btns.items():
+            active = key == self._history_status
+            btn.setProperty("active", "true" if active else "false")
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+
+    def _sync_watch_state(self) -> None:
+        running = self.watcher.is_running
+        snooze_note = ""
+        if not running and self._snooze_remaining_secs > 0:
+            mins = max(1, (self._snooze_remaining_secs + 59) // 60)
+            snooze_note = f"{mins}m left"
+        self.status_badge.set_watching(running, self.palette, snooze_note=snooze_note)
+        icon_name = "pause" if running else "play"
+        self.toggle_watch_btn.setIcon(render_svg_icon(icon_name, color=self.palette.text_secondary, size=18))
+        if hasattr(self, "tray_watch_act"):
+            self.tray_watch_act.setText("Pause Auto-Sort" if running else "Resume Auto-Sort")
+        self._update_tray_icon()
+
+    def _on_file_organized(self, record: MoveRecord) -> None:
+        dest = f"{record.category} / {record.subcategory}" if record.subcategory else record.category
+        undo_cb = lambda rid=record.id: self._undo_move_direct(rid)
+        self._show_toast(
+            f"Sorted '{record.filename}' → {dest}",
+            undo_cb=undo_cb,
+        )
+        self._show_avatar_popup(
+            "happy",
+            f"Sorted into {dest}",
+            f"'{record.filename}' was organized on your desk.",
+            action_label="Undo",
+            action_cb=undo_cb,
+        )
+        self._mark_views_dirty_and_refresh_active()
+        self._start_background_scan()
+
+    def _on_watcher_error(self, message: str) -> None:
+        self._show_toast(f"Watcher notice: {message}")
+        self._show_avatar_popup(
+            "sad",
+            "Organize failed",
+            message,
+        )
+
+    def _on_organize_stage(self, stage: str, detail: str) -> None:
+        import time as _time
+
+        if stage == "idle":
+            self._last_stage_name = ""
+            if self.popup_widget.isVisible() and self.popup_widget._persistent:
+                self.popup_widget.dismiss()
+            return
+
+        now = _time.monotonic()
+        if stage == self._last_stage_name and stage == "organizing" and (now - self._last_stage_popup_ts) < 0.08:
+            return
+        self._last_stage_name = stage
+        self._last_stage_popup_ts = now
+
+        who = self.config.user_name.strip()
+        stage_map = {
+            "starting": ("Starting…", f"Starting{', ' + who if who else ''}…", f"Preparing {detail}"),
+            "analyzing": ("Analyzing…", "Analyzing…", f"Inspecting {detail}"),
+            "organizing": ("Organizing…", "Organizing…", f"Moving {detail}"),
+            "cleaning": ("Cleaning up…", "Cleaning up…", f"Finishing up & updating Latest ({detail})"),
+        }
+        badge, title, msg = stage_map.get(stage, ("Working…", "Organizing…", detail))
+        self.progress_strip._label.setText(f"{badge} {detail}" if detail else badge)
+        self._show_avatar_popup(
+            "happy",
+            title,
+            msg,
+            stage_badge=badge,
+            persistent=True,
+        )
+
+    def _show_avatar_popup(
+        self,
+        mood: str,
+        title: str,
+        message: str,
+        action_label: str = "",
+        action_cb: Optional[Callable[[], None]] = None,
+        force: bool = False,
+        stage_badge: str = "",
+        persistent: bool = False,
+    ) -> None:
+        if not force and not self.config.show_popup_widget:
+            if not persistent and hasattr(self, "tray") and self.tray.isVisible():
+                icon = (
+                    QSystemTrayIcon.MessageIcon.Warning
+                    if mood == "sad"
+                    else QSystemTrayIcon.MessageIcon.Information
+                )
+                self.tray.showMessage(title, message, icon, 3500)
+            return
+        self.popup_widget.show_notification(
+            avatar_id=self.config.user_avatar,
+            mood=mood,
+            title=title,
+            message=message,
+            action_label=action_label,
+            action_cb=action_cb,
+            stage_badge=stage_badge,
+            persistent=persistent,
+        )
+
+    def _undo_move_direct(self, record_id: int) -> None:
+        rec = self.store.get_record(record_id)
+        if rec is not None:
+            self.watcher.suppress_path(Path(rec.original_path))
+            self.watcher.suppress_path(Path(rec.dest_path))
+        ok, msg = self.organizer.undo_move(record_id)
+        if ok:
+            self._show_toast(msg)
+            if not self.isVisible():
+                self._show_avatar_popup("happy", "Restored file", msg)
+        else:
+            if self.isVisible():
+                ConfirmDialog.notify(self, self.palette, "Undo Failed", msg, tone="warning")
+            else:
+                self._show_avatar_popup("sad", "Undo failed", msg)
+        self._mark_views_dirty_and_refresh_active()
+        self._start_background_scan()
+
+    def _undo_last_direct(self) -> None:
+        last = self.store.get_last_undoable()
+        if last is not None:
+            self.watcher.suppress_path(Path(last.original_path))
+            self.watcher.suppress_path(Path(last.dest_path))
+        ok, msg = self.organizer.undo_last()
+        self._show_toast(msg)
+        if ok and not self.isVisible():
+            self._show_avatar_popup("happy", "Restored file", msg)
+        self._mark_views_dirty_and_refresh_active()
+        self._start_background_scan()
+
+    def _undo_move(self, record_id: int) -> None:
+        rec = self.store.get_record(record_id)
+        if not rec:
+            return
+        confirmed = ConfirmDialog.ask(
+            parent=self,
+            palette=self.palette,
+            title=f"Restore '{rec.filename}'?",
+            message="This will move the file back to its original folder location.",
+            confirm_text="Restore file",
+            cancel_text="Keep organized",
+            detail_pill=f"From: {rec.category}" + (f" / {rec.subcategory}" if rec.subcategory else ""),
+            tone="warning",
+        )
+        if not confirmed:
+            return
+        self._undo_move_direct(record_id)
+
+    def _undo_last(self) -> None:
+        last = self.store.get_last_undoable()
+        if not last:
+            ConfirmDialog.notify(
+                self,
+                self.palette,
+                "Nothing to undo",
+                "No recent organized moves are available to restore.",
+                tone="info",
+            )
+            return
+        self._undo_move(last.id)
+
+    def _undo_last_batch_direct(self) -> None:
+        bid, _ = self.store.get_last_undoable_batch()
+        if bid:
+            self._run_undo_batch(bid)
+
+    def _undo_last_batch(self) -> None:
+        if self._undo_batch_worker and self._undo_batch_worker.isRunning():
+            return
+        batch_id, records = self.store.get_last_undoable_batch()
+        if not batch_id or not records:
+            ConfirmDialog.notify(
+                self,
+                self.palette,
+                "No batch to undo",
+                "There are no active batch organization runs available to restore.",
+                tone="info",
+            )
+            return
+        self._undo_specific_batch(batch_id)
+
+    def _undo_specific_batch(self, batch_id: str) -> None:
+        records = self.store.get_batch_records(batch_id)
+        if not records:
+            return
+        confirmed = ConfirmDialog.ask(
+            parent=self,
+            palette=self.palette,
+            title=f"Undo batch ({len(records)} file(s))?",
+            message="Every file from this batch run will be moved back to its original folder.",
+            confirm_text=f"Restore {len(records)} file(s)",
+            cancel_text="Cancel",
+            detail_pill=f"Batch ID: {batch_id}",
+            tone="warning",
+        )
+        if confirmed:
+            self._run_undo_batch(batch_id)
+
+    def _run_undo_batch(self, batch_id: str) -> None:
+        records = self.store.get_batch_records(batch_id)
+        if not records or (self._undo_batch_worker and self._undo_batch_worker.isRunning()):
+            return
+        for rec in records:
+            self.watcher.suppress_path(Path(rec.original_path))
+            self.watcher.suppress_path(Path(rec.dest_path))
+        self.undo_batch_btn.setEnabled(False)
+        self.progress_strip.update_progress("Restoring batch", 0, len(records), "")
+        self._undo_batch_worker = UndoBatchWorker(self.organizer, batch_id)
+        self._undo_batch_worker.progress.connect(
+            lambda c, t, fn: self.progress_strip.update_progress("Restoring", c, t, fn)
+        )
+        self._undo_batch_worker.finished_batch.connect(self._on_undo_batch_finished)
+        self._undo_batch_worker.start()
+
+    def _on_undo_batch_finished(self, restored: int, failed: int, msg: str) -> None:
+        self.undo_batch_btn.setEnabled(True)
+        self.progress_strip.finish()
+        self._show_toast(msg)
+        if failed > 0:
+            ConfirmDialog.notify(self, self.palette, "Batch Restore Completed", msg, tone="warning")
+        self._mark_views_dirty_and_refresh_active()
+        self._start_background_scan()
+
+    def _clear_layout(self, layout: QVBoxLayout) -> None:
+        while layout.count():
+            item = layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.hide()
+                widget.setParent(None)
+                widget.deleteLater()
+
+    def _filtered_plans(self, plans: List[MovePlan]) -> List[MovePlan]:
+        if self._active_folder == "All":
+            return plans
+        target_res = str(Path(self._active_folder).expanduser())
+        return [p for p in plans if str(p.source_path.parent) == target_res]
+
+    def _update_summary_tiles(self) -> None:
+        folder_filter = "" if self._active_folder == "All" else self._active_folder
+        cat_counts = self.store.get_category_counts(source_root=folder_filter)
+        total_sorted = sum(cat_counts.values())
+        top_cats = ", ".join(list(cat_counts.keys())[:2]) if cat_counts else "Ready to sort"
+        self.tile_organized.set_data(total_sorted, top_cats)
+
+        pending = len(self._filtered_plans(self._all_plans))
+        self.tile_pending.set_data(
+            pending,
+            "Click to preview moves" if pending > 0 else "Folders are clean",
+        )
+
+        folder_names = [Path(d).name or d for d in self.config.watch_dirs]
+        self.tile_folders.set_data(
+            len(folder_names),
+            ", ".join(folder_names[:3]) + ("…" if len(folder_names) > 3 else ""),
+        )
+
+    def _refresh_latest(self) -> None:
+        self._latest_dirty = False
+        search_q = self.search_bar.text().strip()
+        folder_filter = "" if self._active_folder == "All" else self._active_folder
+        records = self.store.get_latest(
+            limit=250,
+            search=search_q,
+            category=self._active_category,
+            source_root=folder_filter,
+            status="sorted",
+        )
+        self._latest_records = list(records)
+
+        if not records and not search_q and self._active_category == "All":
+            self.latest_tbl_hdr.hide()
+            scope_name = (
+                "your watched folders"
+                if self._active_folder == "All"
+                else Path(self._active_folder).name
+            )
+            self.latest_empty_title.setText(f"Everything in {scope_name} is ready")
+            self.latest_list_view.set_records([])
+            self.latest_body_stack.setCurrentIndex(1)
+        elif not records:
+            self.latest_tbl_hdr.show()
+            self.latest_list_view.set_records([])
+            self.latest_body_stack.setCurrentIndex(2)
+        else:
+            self.latest_tbl_hdr.show()
+            self.latest_list_view.set_records(records)
+            self.latest_body_stack.setCurrentIndex(0)
+
+        self._refresh_folder_controls()
+        self._update_summary_tiles()
+
+    def _refresh_history(self) -> None:
+        self._history_dirty = False
+        search_q = self.search_bar.text().strip()
+        folder_filter = "" if self._active_folder == "All" else self._active_folder
+        records = self.store.get_latest(
+            limit=300,
+            search=search_q,
+            source_root=folder_filter,
+            status=self._history_status,
+        )
+        self.history_summary_lbl.setText(f"{len(records)} recorded event(s)")
+        _, batch_records = self.store.get_last_undoable_batch()
+        if batch_records:
+            self.undo_batch_btn.setText(f"Undo last batch ({len(batch_records)})")
+            self.undo_batch_btn.show()
+        else:
+            self.undo_batch_btn.hide()
+
+        if not records:
+            self.history_list_view.set_entries([])
+            self.history_body_stack.setCurrentIndex(1)
+            return
+
+        last_day = ""
+        batch_counts: Dict[str, int] = {}
+        batch_has_active: Dict[str, bool] = {}
+        for r in records:
+            if r.batch_id:
+                batch_counts[r.batch_id] = batch_counts.get(r.batch_id, 0) + 1
+                if not r.undone:
+                    batch_has_active[r.batch_id] = True
+
+        seen_batches = set()
+        entries: List[HistoryEntry] = []
+        for rec in records:
+            day_label = format_day_group(rec.created_at)
+            if day_label != last_day:
+                last_day = day_label
+                entries.append(HistoryEntry(kind="day", day_label=day_label))
+
+            if rec.batch_id and batch_counts.get(rec.batch_id, 0) > 1 and rec.batch_id not in seen_batches:
+                seen_batches.add(rec.batch_id)
+                entries.append(
+                    HistoryEntry(
+                        kind="batch",
+                        batch_id=rec.batch_id,
+                        time_str=format_clock_time(rec.created_at),
+                        count=batch_counts[rec.batch_id],
+                        has_undoable=batch_has_active.get(rec.batch_id, False),
+                    )
+                )
+
+            src_folder_name = Path(rec.source_root).name or "Downloads"
+            dest_txt = f"{rec.category} / {rec.subcategory}" if rec.subcategory else rec.category
+            dest_path = Path(rec.dest_path)
+            orig_path = Path(rec.original_path)
+            reveal_target = orig_path if rec.undone else dest_path
+            route_base = f"{src_folder_name}  →  {dest_txt}  •  {rec.reason}"
+            if rec.content_snippet:
+                route_base = f'{src_folder_name}  →  {dest_txt}  •  "{rec.content_snippet}"'
+            entries.append(
+                HistoryEntry(
+                    kind="record",
+                    record=rec,
+                    time_str=format_clock_time(rec.created_at),
+                    route_text=route_base,
+                    reveal_exists=reveal_target.exists(),
+                    undo_exists=dest_path.exists(),
+                )
+            )
+
+        self.history_list_view.set_entries(entries)
+        self.history_body_stack.setCurrentIndex(0)
+
+    def _render_dry_run_plans(self, plans: List[MovePlan]) -> None:
+        self._preview_dirty = False
+        scoped = self._filtered_plans(plans)
+        scope_label = (
+            "all watched folders"
+            if self._active_folder == "All"
+            else Path(self._active_folder).name
+        )
+        self.dry_run_summary.setText(f"{len(scoped)} pending file(s) in {scope_label}")
+        if not scoped:
+            self.preview_empty_lbl.setText(f"No pending files in {scope_label} — everything is clean.")
+            self.preview_list_view.set_plans([])
+            self.preview_body_stack.setCurrentIndex(1)
+        else:
+            self.preview_list_view.set_plans(scoped)
+            self.preview_body_stack.setCurrentIndex(0)
+        self._update_preview_selection_count()
+
+    def _domains_by_destination(self) -> Dict[str, List[str]]:
+        grouped: Dict[str, List[str]] = {}
+        for dom, dest in self.config.domain_rules.items():
+            grouped.setdefault(dest, []).append(dom)
+        return grouped
+
+    def _active_rule_map(self) -> Dict[str, List[str]]:
+        if self._rule_mode == "pdf":
+            return self.config.pdf_rules
+        if self._rule_mode == "extensions":
+            return self.config.category_extensions
+        if self._rule_mode == "domains":
+            return self._domains_by_destination()
+        return self.config.custom_keyword_rules
+
+    def _switch_rule_mode(self, mode: str) -> None:
+        self._rule_mode = mode
+        btn_states = (
+            (self.rule_mode_pdf_btn, mode == "pdf"),
+            (self.rule_mode_custom_btn, mode == "custom"),
+            (self.rule_mode_ext_btn, mode == "extensions"),
+            (self.rule_mode_domains_btn, mode == "domains"),
+        )
+        for btn, active in btn_states:
+            btn.setProperty("active", "true" if active else "false")
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+
+        if mode == "pdf":
+            self.rule_list_hdr.setText("PDF SUBFOLDERS")
+            self.new_cat_input.setPlaceholderText("New subfolder...")
+            self.rule_kw_hint.setText("Keywords matched inside PDF text and filename (comma-separated):")
+        elif mode == "extensions":
+            self.rule_list_hdr.setText("FILE EXTENSION CATEGORIES")
+            self.new_cat_input.setPlaceholderText("New category...")
+            self.rule_kw_hint.setText("File extensions routed to this folder (comma-separated, e.g. .stl, .obj):")
+        elif mode == "domains":
+            self.rule_list_hdr.setText("DESTINATION FOLDERS")
+            self.new_cat_input.setPlaceholderText("e.g. PDFs/Research")
+            self.rule_kw_hint.setText("Website domains routed to this folder (comma-separated, e.g. stripe.com, github.com):")
+        else:
+            self.rule_list_hdr.setText("DESTINATION CATEGORIES")
+            self.new_cat_input.setPlaceholderText("New category...")
+            self.rule_kw_hint.setText("Filename keywords routed directly to this category (comma-separated):")
+        self._populate_rule_list()
+
+    def _populate_rule_list(self, select_name: Optional[str] = None) -> None:
+        self.rule_cat_list.blockSignals(True)
+        self.rule_cat_list.clear()
+        rules_map = self._active_rule_map()
+        if self._rule_mode == "custom" and not rules_map:
+            for cat in self.config.category_extensions.keys():
+                self.rule_cat_list.addItem(QListWidgetItem(cat))
+        else:
+            for cat in rules_map.keys():
+                self.rule_cat_list.addItem(QListWidgetItem(cat))
+        self.rule_cat_list.blockSignals(False)
+
+        if self.rule_cat_list.count() > 0:
+            if select_name:
+                matches = self.rule_cat_list.findItems(select_name, Qt.MatchFlag.MatchExactly)
+                if matches:
+                    self.rule_cat_list.setCurrentItem(matches[0])
+                    return
+            self.rule_cat_list.setCurrentRow(0)
+        else:
+            self.selected_rule_title.setText("No category selected")
+            self.rule_keywords_input.clear()
+
+    def _load_rule_keywords(self, category: str) -> None:
+        if not category:
+            return
+        self.selected_rule_title.setText(category)
+        kws = self._active_rule_map().get(category, [])
+        self.rule_keywords_input.setPlainText(", ".join(kws))
+
+    def _add_rule_category(self) -> None:
+        name = self.new_cat_input.text().strip()
+        if not name:
+            return
+        if self._rule_mode == "domains":
+            if not self.rule_cat_list.findItems(name, Qt.MatchFlag.MatchExactly):
+                self.rule_cat_list.addItem(QListWidgetItem(name))
+        else:
+            rules_map = self._active_rule_map()
+            if name not in rules_map:
+                rules_map[name] = []
+                if not self.rule_cat_list.findItems(name, Qt.MatchFlag.MatchExactly):
+                    self.rule_cat_list.addItem(QListWidgetItem(name))
+                self.config.save()
+        items = self.rule_cat_list.findItems(name, Qt.MatchFlag.MatchExactly)
+        if items:
+            self.rule_cat_list.setCurrentItem(items[0])
+        self.new_cat_input.clear()
+
+    def _remove_rule_category(self) -> None:
+        item = self.rule_cat_list.currentItem()
+        if not item:
+            return
+        cat = item.text()
+        rules_map = self._active_rule_map()
+        if cat not in rules_map:
+            return
+        confirmed = ConfirmDialog.ask(
+            parent=self,
+            palette=self.palette,
+            title=f"Remove '{cat}' rule?",
+            message="This removes the routing rule from DropSort settings. No existing files are modified.",
+            confirm_text="Remove rule",
+            cancel_text="Keep rule",
+            tone="warning",
+        )
+        if not confirmed:
+            return
+        if self._rule_mode == "domains":
+            for dom in [d for d, dest in self.config.domain_rules.items() if dest == cat]:
+                del self.config.domain_rules[dom]
+        else:
+            del rules_map[cat]
+        self.config.save()
+        self._populate_rule_list()
+        self._show_toast(f"Removed rule '{cat}'")
+        self._start_background_scan()
+
+    def _save_rule_keywords(self) -> None:
+        item = self.rule_cat_list.currentItem()
+        if not item:
+            return
+        cat = item.text()
+        raw_items = [k.strip() for k in self.rule_keywords_input.toPlainText().split(",") if k.strip()]
+        if self._rule_mode == "extensions":
+            keywords = [k if k.startswith(".") else f".{k}" for k in (x.lower() for x in raw_items)]
+        elif self._rule_mode == "domains":
+            keywords = [x.lower().lstrip(".") for x in raw_items]
+            for dom in [d for d, dest in self.config.domain_rules.items() if dest == cat]:
+                del self.config.domain_rules[dom]
+            for dom in keywords:
+                self.config.domain_rules[dom] = cat
+            self.config.save()
+            self._show_toast(f"Saved {len(keywords)} domain(s) for {cat}")
+            self._start_background_scan()
+            return
+        else:
+            keywords = raw_items
+        rules_map = self._active_rule_map()
+        if keywords or self._rule_mode in ("pdf", "extensions") or cat in rules_map:
+            rules_map[cat] = keywords
+        self.config.save()
+        prefix = "PDFs / " if self._rule_mode == "pdf" else ""
+        label_unit = "extension(s)" if self._rule_mode == "extensions" else "keyword(s)"
+        self._show_toast(f"Saved {len(keywords)} {label_unit} for {prefix}{cat}")
+        self._start_background_scan()
+
+    def _test_filename_rule(self, text: str) -> None:
+        clean = (text or "").strip()
+        if not clean:
+            self.pdf_test_label.setText(
+                "Type a filename above or choose a PDF to inspect its exact destination folder."
+            )
+            return
+        res = preview_filename_route(clean, self.config)
+        if res is None:
+            self.pdf_test_label.setText(
+                f"'{clean}' will be skipped or left untouched in root based on your current ignore/unmatched rules."
+            )
+            return
+        dest = str(res.relative_folder).replace("\\", "/")
+        self.pdf_test_label.setText(
+            f"Destination: {dest}  •  Confidence: {int(res.confidence * 100)}%  •  {res.reason}"
+        )
+
+    def _test_pdf_dialog(self) -> None:
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Select PDF to Test",
+            str(self.organizer.watch_dir),
+            "PDF Files (*.pdf)",
+        )
+        if not file_path:
+            return
+        res = classify_pdf(
+            path=Path(file_path),
+            rules=self.config.pdf_rules,
+            fallback_folder=self.config.pdf_fallback_folder,
+            use_ocr_fallback=self.config.use_ocr_fallback,
+            use_ollama_fallback=self.config.use_ollama_fallback,
+            ollama_url=self.config.ollama_url,
+            ollama_model=self.config.ollama_model,
+        )
+        signals = ", ".join(res.matched_signals) if res.matched_signals else (res.note or "none")
+        self.pdf_test_label.setText(
+            f"Destination: PDFs / {res.subcategory}  •  Confidence: {int(res.confidence * 100)}%  •  "
+            f"Method: {res.method}  •  Signals: {signals}"
+        )
+
+    def _test_ollama(self) -> None:
+        ok, msg = test_ollama_connection(
+            self.ollama_url_input.text().strip(),
+            self.ollama_model_input.text().strip(),
+        )
+        if ok:
+            ConfirmDialog.notify(self, self.palette, "Ollama Connected", msg, tone="success")
+        else:
+            ConfirmDialog.notify(self, self.palette, "Ollama Unreachable", msg, tone="warning")
+
+    def _refresh_system_health(self) -> None:
+        if not hasattr(self, "health_folders_lbl"):
+            return
+        dirs = [Path(d).expanduser() for d in self.config.watch_dirs]
+        ok_dirs = sum(1 for d in dirs if d.exists() and d.is_dir())
+        self.health_folders_lbl.setText(f"Folders: {ok_dirs}/{len(dirs)} ready")
+
+        if not self.config.start_at_login:
+            self.health_autostart_lbl.setText("Login: Off")
+        else:
+            active, _ = get_autostart_status()
+            self.health_autostart_lbl.setText("Login: Active" if active else "Login: Needs repair")
+
+        indexed = self.store.get_content_index_count()
+        self.health_search_lbl.setText(f"Memory: {indexed} indexed")
+
+        ocr_ready = bool(shutil.which("tesseract") and shutil.which("pdftoppm"))
+        self.health_ocr_lbl.setText("OCR: Ready" if ocr_ready else "OCR: Not installed")
+
+    def _refresh_autostart_status(self) -> None:
+        if not self.config.start_at_login:
+            self.autostart_status_lbl.setText("Off")
+            self.autostart_repair_btn.setVisible(False)
+            self._refresh_system_health()
+            return
+        active, status_msg = get_autostart_status()
+        self.autostart_status_lbl.setText(status_msg)
+        self.autostart_repair_btn.setVisible(not active)
+        self._refresh_system_health()
+
+    def _repair_autostart(self) -> None:
+        ok, msg = set_autostart(True)
+        self._refresh_autostart_status()
+        if ok:
+            self._show_toast("Login autostart repaired")
+        else:
+            ConfirmDialog.notify(self, self.palette, "Autostart Repair Failed", msg, tone="warning")
+
+    def _save_settings(self, toast_text: str = "Settings saved") -> None:
+        old_autostart = self.config.start_at_login
+        old_theme = self.config.theme
+
+        self.config.auto_watch = self.sw_auto_watch.isChecked()
+        self.config.safe_desktop_documents_mode = self.sw_safe_mode.isChecked()
+        self.config.smart_pdf_rename = self.sw_smart_rename.isChecked()
+        self.config.organize_on_startup = self.sw_startup_org.isChecked()
+        self.config.start_at_login = self.sw_autostart.isChecked()
+        self.config.use_ocr_fallback = self.sw_ocr.isChecked()
+        self.config.theme = str(self.theme_combo.currentData())
+        self.config.duplicate_policy = str(self.dup_combo.currentData())
+        self.config.auto_clean_installers_days = int(self.installer_clean_combo.currentData() or 0)
+        self.config.confirm_large_batch_threshold = int(self.confirm_thresh_combo.currentData() or 15)
+        self.config.user_name = self.user_name_input.text().strip()
+        if hasattr(self, "coffee_url_input"):
+            self.config.coffee_url = self.coffee_url_input.text().strip()
+        self.config.show_popup_widget = self.sw_popup_widget.isChecked()
+        self.config.screenshots_folder = self.screenshots_dir_input.text().strip() or "Screenshots"
+        self.config.pdfs_folder = self.pdfs_dir_input.text().strip() or "PDFs"
+        self.config.other_folder = self.other_dir_input.text().strip()
+        patterns = [p.strip() for p in self.ignore_patterns_input.text().split(",") if p.strip()]
+        self.config.ignore_filenames = patterns
+        self.ignored_lbl.setText(f"{len(patterns)} ignored")
+        self.config.use_ollama_fallback = self.sw_ollama.isChecked()
+        self.config.ollama_url = self.ollama_url_input.text().strip() or "http://localhost:11434"
+        self.config.ollama_model = self.ollama_model_input.text().strip() or "llama3.2"
+        self.config.save()
+
+        if self.config.start_at_login != old_autostart:
+            ok, msg = set_autostart(self.config.start_at_login)
+            self._refresh_autostart_status()
+            if not ok:
+                ConfirmDialog.notify(self, self.palette, "Autostart Notice", msg, tone="warning")
+
+        if self.config.auto_watch and not self.watcher.is_running:
+            self.watcher.start()
+        elif not self.config.auto_watch and self.watcher.is_running:
+            self.watcher.stop()
+
+        if self.config.theme != old_theme:
+            self._apply_theme()
+        self._refresh_profile_ui()
+        self._refresh_system_health()
+        self._mark_views_dirty_and_refresh_active()
+        if toast_text in (
+            "Safe mode updated",
+            "Smart PDF rename updated",
+            "Duplicate policy updated",
+            "OCR preference updated",
+            "Ollama fallback updated",
+            "Folder name updated",
+            "Unmatched folder updated",
+            "Ignore patterns saved",
+        ):
+            self._start_background_scan()
+        self._show_toast(toast_text)
+
+    def _create_smart_folder(self) -> None:
+        ok, res = create_latest_smart_folder(self.organizer.watch_dirs)
+        if not ok:
+            ConfirmDialog.notify(self, self.palette, "Smart Folder", res, tone="warning")
+            return
+        reveal_in_file_manager(Path(res))
+        self._show_toast(f"Created Smart Folder at {Path(res).name}")
+
+    def _prompt_installer_trash(self, max_age_days: int, notify_if_empty: bool = False) -> None:
+        """Scan for old installers read-only and ALWAYS ask confirmation before moving to OS Trash."""
+        candidates = self.organizer.find_old_installers(max_age_days=max_age_days)
+        if not candidates:
+            if notify_if_empty:
+                self._show_toast(f"No installers older than {max_age_days} days found")
+            return
+        total_b = sum(p.stat().st_size for p in candidates if p.exists())
+        sample_names = ", ".join(p.name for p in candidates[:4])
+        if len(candidates) > 4:
+            sample_names += f", +{len(candidates) - 4} more"
+        confirmed = ConfirmDialog.ask(
+            parent=self,
+            palette=self.palette,
+            title=f"Move {len(candidates)} old installer(s) to OS Trash?",
+            message=(
+                f"Files older than {max_age_days} days in Tools & Installers:\n{sample_names}\n\n"
+                "DropSort never permanently deletes data — everything moves safely to OS Trash."
+            ),
+            confirm_text="Move to Trash",
+            cancel_text="Keep installers",
+            detail_pill=f"Recoverable: {format_bytes(total_b)}",
+            tone="warning",
+        )
+        if not confirmed:
+            return
+        trashed, errs = self.organizer.cleanup_old_installers(max_age_days=max_age_days, paths=candidates)
+        if trashed > 0:
+            self._show_toast(f"Moved {trashed} installer(s) ({max_age_days}d+) to OS Trash")
+        elif errs:
+            ConfirmDialog.notify(self, self.palette, "Trash Notice", errs[0], tone="warning")
+
+    def _run_auto_installer_cleanup(self) -> None:
+        days = self.config.auto_clean_installers_days
+        if days <= 0:
+            return
+        self._prompt_installer_trash(max_age_days=days, notify_if_empty=False)
+
+    def _clean_installers_now(self) -> None:
+        self._prompt_installer_trash(max_age_days=30, notify_if_empty=True)
+
+    def _review_global_duplicates(self) -> None:
+        scope = "" if self._active_folder == "All" else self._active_folder
+        clusters = self.organizer.find_duplicate_clusters(source_root=scope)
+        if not clusters:
+            self._show_toast("No duplicates found — sorted folders are lean")
+            return
+        dlg = DuplicateRadarDialog(palette=self.palette, clusters=clusters, parent=self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        selected = dlg.selected_records()
+        if not selected:
+            return
+        trashed, errs = self.organizer.trash_duplicate_records(selected)
+        if trashed > 0:
+            self._show_toast(f"Moved {trashed} duplicate copy(s) safely to OS Trash")
+            self._mark_views_dirty_and_refresh_active()
+            self._refresh_system_health()
+        elif errs:
+            ConfirmDialog.notify(self, self.palette, "Trash Notice", errs[0], tone="warning")
+
+    def _preview_selected_latest(self) -> None:
+        rec = self.latest_list_view.target_record()
+        if rec is None:
+            return
+        cand = Path(rec.dest_path)
+        if cand.exists():
+            preview_file(cand)
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802
+        if (
+            event.key() == Qt.Key.Key_Space
+            and hasattr(self, "pages")
+            and self.pages.currentIndex() == 0
+        ):
+            focus = QApplication.focusWidget()
+            if not isinstance(focus, (QLineEdit, QPlainTextEdit, QPushButton, QComboBox)):
+                self._preview_selected_latest()
+                event.accept()
+                return
+        super().keyPressEvent(event)
+
+    def _show_toast(
+        self,
+        text: str,
+        undo_cb: Optional[Callable[[], None]] = None,
+        action_label: str = "Undo",
+    ) -> None:
+        self.toast.show_message(text, undo_cb=undo_cb, action_label=action_label)
+
+    # ------------------------------------------------------------------ Drag & Drop Sorting
+    def _default_drop_root(self) -> Path:
+        if self._active_folder != "All":
+            p = Path(self._active_folder).expanduser()
+            if p.exists():
+                return p
+        return self.organizer.watch_dir
+
+    def _organize_dropped_paths(self, paths: List[Path]) -> None:
+        if not paths or (self._drop_worker and self._drop_worker.isRunning()):
+            return
+        self.fab_btn.setEnabled(False)
+        self.progress_strip.update_progress("Sorting dropped files", 0, 0, "")
+        self._drop_worker = DropOrganizeWorker(
+            self.organizer,
+            paths=paths,
+            default_root=self._default_drop_root(),
+        )
+        self._drop_worker.progress.connect(
+            lambda c, t, fn: self.progress_strip.update_progress("Sorting dropped", c, t, fn)
+        )
+        self._drop_worker.stage.connect(self._on_organize_stage)
+        self._drop_worker.finished_records.connect(self._on_drop_organize_finished)
+        self._drop_worker.start()
+
+    def _on_drop_organize_finished(self, records: List[MoveRecord]) -> None:
+        self.fab_btn.setEnabled(True)
+        self.progress_strip.finish()
+        who = self.config.user_name.strip()
+        if records:
+            undo_cb = self._undo_last_batch_direct if len(records) > 1 else self._undo_last_direct
+            self._show_toast(
+                f"Organized {len(records)} dropped file(s) • Latest shown first",
+                undo_cb=undo_cb,
+            )
+            self._show_avatar_popup(
+                "happy",
+                f"Sorted {len(records)} dropped file(s){', ' + who if who else ''}!",
+                "Dragged items organized cleanly — click Undo anytime.",
+                action_label="Undo",
+                action_cb=undo_cb,
+            )
+            self._mark_views_dirty_and_refresh_active()
+            self._start_background_scan()
+        else:
+            self._show_toast("No sortable files found in drop")
+
+    def dragEnterEvent(self, event) -> None:  # noqa: N802
+        mime = event.mimeData()
+        if mime and mime.hasUrls():
+            local = [u for u in mime.urls() if u.isLocalFile()]
+            if local:
+                if hasattr(self, "drop_overlay"):
+                    self.drop_overlay.show_over(self.rect(), count=len(local))
+                event.acceptProposedAction()
+                return
+        super().dragEnterEvent(event)
+
+    def dragMoveEvent(self, event) -> None:  # noqa: N802
+        mime = event.mimeData()
+        if mime and mime.hasUrls() and any(u.isLocalFile() for u in mime.urls()):
+            event.acceptProposedAction()
+            return
+        super().dragMoveEvent(event)
+
+    def dragLeaveEvent(self, event) -> None:  # noqa: N802
+        if hasattr(self, "drop_overlay"):
+            self.drop_overlay.hide()
+        super().dragLeaveEvent(event)
+
+    def dropEvent(self, event) -> None:  # noqa: N802
+        if hasattr(self, "drop_overlay"):
+            self.drop_overlay.hide()
+        mime = event.mimeData()
+        if mime and mime.hasUrls():
+            paths = [Path(u.toLocalFile()) for u in mime.urls() if u.isLocalFile() and u.toLocalFile()]
+            if paths:
+                event.acceptProposedAction()
+                self._organize_dropped_paths(paths)
+                return
+        super().dropEvent(event)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        if hasattr(self, "drop_overlay") and self.drop_overlay.isVisible():
+            self.drop_overlay.setGeometry(self.rect())

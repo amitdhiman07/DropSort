@@ -1,0 +1,1066 @@
+"""Editorial Apple-inspired custom widgets: Animated Counters, Switches, Rows, Timeline."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Callable, Optional
+
+from PySide6.QtCore import (
+    QEasingCurve,
+    QPoint,
+    QPropertyAnimation,
+    QRect,
+    QRectF,
+    QSize,
+    Qt,
+    QTimer,
+    QVariantAnimation,
+    Signal,
+)
+from PySide6.QtGui import QColor, QMouseEvent, QPainter, QPainterPath, QPalette, QPen
+from PySide6.QtWidgets import (
+    QFrame,
+    QGraphicsDropShadowEffect,
+    QHBoxLayout,
+    QLayout,
+    QLayoutItem,
+    QLabel,
+    QLineEdit,
+    QMenu,
+    QProgressBar,
+    QPushButton,
+    QSizePolicy,
+    QVBoxLayout,
+    QWidget,
+)
+
+from dropsort.organizer import MovePlan
+from dropsort.storage import MoveRecord
+from dropsort.ui.icons import render_svg_icon, render_svg_pixmap
+from dropsort.ui.theme import Palette, category_color
+
+
+def format_bytes(size: int) -> str:
+    if size < 1024:
+        return f"{size} B"
+    val = float(size)
+    for unit in ("KB", "MB", "GB", "TB"):
+        val /= 1024.0
+        if val < 1024.0 or unit == "TB":
+            return f"{val:.1f} {unit}"
+    return f"{size} B"
+
+
+def format_relative_time(iso_str: str) -> str:
+    try:
+        dt = datetime.fromisoformat(iso_str)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        secs = max(0, int((datetime.now(timezone.utc) - dt).total_seconds()))
+        if secs < 45:
+            return "Just now"
+        if secs < 3600:
+            return f"{secs // 60}m ago"
+        if secs < 86400:
+            return f"{secs // 3600}h ago"
+        if secs < 7 * 86400:
+            return f"{secs // 86400}d ago"
+        return dt.astimezone().strftime("%b %d")
+    except Exception:
+        return ""
+
+
+def format_day_group(iso_str: str) -> str:
+    try:
+        dt = datetime.fromisoformat(iso_str)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        local_dt = dt.astimezone()
+        today = datetime.now().astimezone().date()
+        delta = (today - local_dt.date()).days
+        if delta == 0:
+            return "Today"
+        if delta == 1:
+            return "Yesterday"
+        return local_dt.strftime("%b %d, %Y")
+    except Exception:
+        return "Earlier"
+
+
+def format_clock_time(iso_str: str) -> str:
+    try:
+        dt = datetime.fromisoformat(iso_str)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone().strftime("%I:%M %p").lstrip("0")
+    except Exception:
+        return ""
+
+
+class AnimatedCounterLabel(QLabel):
+    """Smoothly animates integer transitions on summary metric tiles."""
+
+    def __init__(self, initial: int = 0) -> None:
+        super().__init__(str(initial))
+        self._value = initial
+        self._anim = QVariantAnimation(self)
+        self._anim.setDuration(320)
+        self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._anim.valueChanged.connect(lambda v: self.setText(str(int(v))))
+
+    def set_count(self, target: int) -> None:
+        if target == self._value:
+            self.setText(str(target))
+            return
+        self._anim.stop()
+        self._anim.setStartValue(self._value)
+        self._anim.setEndValue(target)
+        self._value = target
+        self._anim.start()
+
+
+class MiniSpinner(QWidget):
+    """Compact 18px rotating Cobalt arc spinner for live activity strips."""
+
+    def __init__(self, color: str = "#1680FB") -> None:
+        super().__init__()
+        self._color = color
+        self._angle = 0.0
+        self.setFixedSize(18, 18)
+        self._anim = QVariantAnimation(self)
+        self._anim.setStartValue(0.0)
+        self._anim.setEndValue(360.0)
+        self._anim.setDuration(850)
+        self._anim.setLoopCount(-1)
+        self._anim.valueChanged.connect(self._tick)
+
+    def _tick(self, v) -> None:
+        self._angle = float(v)
+        self.update()
+
+    def start(self) -> None:
+        if self._anim.state() != QVariantAnimation.State.Running:
+            self._anim.start()
+
+    def stop(self) -> None:
+        self._anim.stop()
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        self._anim.stop()
+        super().hideEvent(event)
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        rect = QRectF(2.5, 2.5, 13, 13)
+        p.setPen(QPen(QColor(22, 128, 251, 45), 2.2))
+        p.drawEllipse(rect)
+        p.setPen(QPen(QColor(self._color), 2.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.drawArc(rect, int(-self._angle * 16), int(110 * 16))
+        p.end()
+
+
+class MaterialSwitch(QWidget):
+    """Smooth animated pill toggle switch."""
+
+    toggled = Signal(bool)
+
+    def __init__(self, checked: bool = False, palette: Optional[Palette] = None) -> None:
+        super().__init__()
+        self._checked = checked
+        self._palette = palette
+        self._pos = 1.0 if checked else 0.0
+        self._anim = QVariantAnimation(self)
+        self._anim.setDuration(140)
+        self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._anim.valueChanged.connect(self._on_anim_step)
+        self.setFixedSize(46, 26)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def _on_anim_step(self, val) -> None:
+        self._pos = float(val)
+        self.update()
+
+    def set_palette(self, palette: Palette) -> None:
+        self._palette = palette
+        self.update()
+
+    def isChecked(self) -> bool:
+        return self._checked
+
+    def setChecked(self, checked: bool) -> None:
+        if self._checked != checked:
+            self._checked = checked
+            self._anim.stop()
+            self._anim.setStartValue(self._pos)
+            self._anim.setEndValue(1.0 if checked else 0.0)
+            self._anim.start()
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.setChecked(not self._checked)
+            self.toggled.emit(self._checked)
+        super().mouseReleaseEvent(event)
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        if not self._palette:
+            return
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        w, h = self.width(), self.height()
+        track_rect = QRectF(1, 1, w - 2, h - 2)
+        radius = (h - 2) / 2.0
+
+        off_bg = QColor(self._palette.switch_off_bg)
+        on_bg = QColor("#1680FB")
+        t = self._pos
+        blended = QColor(
+            int(off_bg.red() + (on_bg.red() - off_bg.red()) * t),
+            int(off_bg.green() + (on_bg.green() - off_bg.green()) * t),
+            int(off_bg.blue() + (on_bg.blue() - off_bg.blue()) * t),
+        )
+        p.setBrush(blended)
+        if t < 0.2:
+            p.setPen(QColor(self._palette.switch_off_border))
+        else:
+            p.setPen(Qt.PenStyle.NoPen)
+        p.drawRoundedRect(track_rect, radius, radius)
+
+        knob_d = 14.0 + (4.0 * t)
+        min_x = 6.0
+        max_x = w - knob_d - 4.0
+        knob_x = min_x + (max_x - min_x) * t
+        knob_y = (h - knob_d) / 2.0
+        knob_col = QColor("#FFFFFF") if t > 0.5 else QColor(self._palette.switch_off_border)
+        p.setBrush(knob_col)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.drawEllipse(QRectF(knob_x, knob_y, knob_d, knob_d))
+        p.end()
+
+
+class StatusBadge(QFrame):
+    """Minimal status pill."""
+
+    def __init__(self, palette: Palette) -> None:
+        super().__init__()
+        self.setFixedHeight(32)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(11, 0, 13, 0)
+        layout.setSpacing(7)
+
+        self._dot = QLabel()
+        self._dot.setFixedSize(8, 8)
+        self._text = QLabel("Live")
+        layout.addWidget(self._dot)
+        layout.addWidget(self._text)
+        self.set_watching(True, palette)
+
+    def set_watching(self, active: bool, palette: Palette, snooze_note: str = "") -> None:
+        color = palette.success if active else palette.warning
+        bg = palette.success_bg if active else palette.warning_bg
+        if active:
+            label = "Auto-sort live"
+        elif snooze_note:
+            label = f"Paused • {snooze_note}"
+        else:
+            label = "Paused"
+        self.setStyleSheet(f"QFrame {{ background-color: {bg}; border-radius: 16px; border: none; }}")
+        self._dot.setStyleSheet(f"background-color: {color}; border-radius: 4px;")
+        self._text.setStyleSheet(f"color: {color}; font-size: 12px; font-weight: 600; background: transparent;")
+        self._text.setText(label)
+
+
+class GoogleSearchBar(QFrame):
+    """Clean pill-shaped search input."""
+
+    textChanged = Signal(str)
+
+    def __init__(self, palette: Palette, placeholder: str) -> None:
+        super().__init__()
+        self.setObjectName("SearchBar")
+        self.setFixedHeight(40)
+
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(14, 0, 10, 0)
+        layout.setSpacing(8)
+
+        self._icon = QLabel()
+        self._icon.setFixedSize(18, 18)
+        layout.addWidget(self._icon)
+
+        self.input = QLineEdit()
+        self.input.setObjectName("SearchInput")
+        self.input.setPlaceholderText(placeholder)
+        self.input.setClearButtonEnabled(True)
+        self.input.textChanged.connect(self.textChanged.emit)
+        layout.addWidget(self.input, stretch=1)
+
+        self.apply_palette(palette)
+
+    def apply_palette(self, palette: Palette) -> None:
+        self._icon.setPixmap(render_svg_pixmap("search", color=palette.text_muted, size=17))
+
+    def text(self) -> str:
+        return self.input.text()
+
+
+class ProgressStrip(QFrame):
+    """Animated inline progress bar + mini spinner with smooth open/close height & value transitions."""
+
+    def __init__(self, palette: Palette) -> None:
+        super().__init__()
+        self.setObjectName("ProgressStrip")
+        self._palette = palette
+        self.setMaximumHeight(0)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(14, 10, 14, 10)
+        layout.setSpacing(6)
+
+        top = QHBoxLayout()
+        top.setSpacing(8)
+        self.spinner = MiniSpinner("#1680FB")
+        top.addWidget(self.spinner)
+        self._label = QLabel("Working...")
+        self._pct = QLabel("")
+        top.addWidget(self._label, stretch=1)
+        top.addWidget(self._pct)
+        layout.addLayout(top)
+
+        self.bar = QProgressBar()
+        self.bar.setTextVisible(False)
+        self.bar.setFixedHeight(5)
+        layout.addWidget(self.bar)
+
+        self._height_anim = QPropertyAnimation(self, b"maximumHeight", self)
+        self._height_anim.setDuration(180)
+        self._height_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._height_anim.finished.connect(self._on_collapsed)
+
+        self._val_anim = QPropertyAnimation(self.bar, b"value", self)
+        self._val_anim.setDuration(150)
+        self._val_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+
+        self.apply_palette(palette)
+        self.hide()
+
+    def apply_palette(self, palette: Palette) -> None:
+        self._palette = palette
+        self._label.setStyleSheet(
+            f"color: {palette.text_primary}; font-size: 12.5px; font-weight: 500; background: transparent;"
+        )
+        self._pct.setStyleSheet(
+            f"color: {palette.text_muted}; font-size: 12px; font-weight: 600; background: transparent;"
+        )
+
+    def update_progress(self, action_label: str, current: int, total: int, filename: str) -> None:
+        if self.isHidden() or self.maximumHeight() == 0:
+            self.show()
+            self._height_anim.stop()
+            self._height_anim.setStartValue(self.maximumHeight())
+            self._height_anim.setEndValue(64)
+            self._height_anim.start()
+        self.spinner.start()
+        if total <= 0:
+            self._val_anim.stop()
+            self.bar.setRange(0, 0)
+            self._label.setText(action_label)
+            self._pct.setText("")
+        else:
+            if self.bar.maximum() != total:
+                self.bar.setRange(0, total)
+            self._val_anim.stop()
+            self._val_anim.setStartValue(self.bar.value())
+            self._val_anim.setEndValue(current)
+            self._val_anim.start()
+            pct = int((current / total) * 100)
+            short_name = filename if len(filename) <= 38 else f"{filename[:35]}…"
+            self._label.setText(f"{action_label}: {short_name}")
+            self._pct.setText(f"{current}/{total} ({pct}%)")
+
+    def finish(self) -> None:
+        self.spinner.stop()
+        self._height_anim.stop()
+        self._height_anim.setStartValue(self.maximumHeight() or 64)
+        self._height_anim.setEndValue(0)
+        self._height_anim.start()
+        self.hide()
+
+    def _on_collapsed(self) -> None:
+        if self.maximumHeight() == 0:
+            self.hide()
+
+
+class StatTile(QFrame):
+    """Clean editorial summary metric card with animated number counter."""
+
+    clicked = Signal()
+
+    def __init__(
+        self,
+        title: str,
+        accent_dot: str,
+        palette: Palette,
+        clickable: bool = False,
+    ) -> None:
+        super().__init__()
+        self._clickable = clickable
+        self._palette = palette
+        self.setObjectName("StatTile")
+        if clickable:
+            self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(18, 15, 18, 15)
+        lay.setSpacing(6)
+
+        top = QHBoxLayout()
+        top.setSpacing(6)
+        self._dot = QLabel()
+        self._dot.setFixedSize(7, 7)
+        self._dot.setStyleSheet(f"background-color: {accent_dot}; border-radius: 3px;")
+        self._title = QLabel(title)
+        top.addWidget(self._dot)
+        top.addWidget(self._title)
+        top.addStretch()
+        lay.addLayout(top)
+
+        self.count_lbl = AnimatedCounterLabel(0)
+        lay.addWidget(self.count_lbl)
+
+        self.sub_lbl = QLabel("")
+        lay.addWidget(self.sub_lbl)
+
+        self.apply_palette(palette)
+
+    def set_data(self, count: int, subtitle: str) -> None:
+        self.count_lbl.set_count(count)
+        self.sub_lbl.setText(subtitle)
+
+    def apply_palette(self, palette: Palette) -> None:
+        self._palette = palette
+        hover_rule = (
+            f"#StatTile:hover {{ background-color: {palette.bg_surface}; border-color: {palette.text_muted}; }}"
+            if self._clickable
+            else ""
+        )
+        self.setStyleSheet(
+            f"#StatTile {{ background-color: {palette.bg_surface}; "
+            f"border: 1px solid {palette.border}; border-radius: 12px; }} {hover_rule}"
+        )
+        self._title.setStyleSheet(
+            f"color: {palette.text_muted}; font-size: 11.5px; font-weight: 600; background: transparent;"
+        )
+        self.count_lbl.setStyleSheet(
+            f"color: {palette.text_primary}; font-size: 24px; font-weight: 700; letter-spacing: -0.6px; background: transparent;"
+        )
+        self.sub_lbl.setStyleSheet(
+            f"color: {palette.text_muted}; font-size: 11.5px; background: transparent;"
+        )
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        if self._clickable and event.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit()
+        super().mouseReleaseEvent(event)
+
+
+class ToastBanner(QFrame):
+    """Floating bottom pill toast with optional Undo action and auto-dismiss."""
+
+    def __init__(self, palette: Palette) -> None:
+        super().__init__()
+        self._palette = palette
+        self._undo_cb: Optional[Callable[[], None]] = None
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(16, 8, 12, 8)
+        lay.setSpacing(10)
+
+        self._msg = QLabel("")
+        lay.addWidget(self._msg)
+
+        self._undo_btn = QPushButton("Undo")
+        self._undo_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._undo_btn.clicked.connect(self._on_undo)
+        lay.addWidget(self._undo_btn)
+
+        self._close_btn = QPushButton("×")
+        self._close_btn.setFixedSize(22, 22)
+        self._close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._close_btn.clicked.connect(self.hide)
+        lay.addWidget(self._close_btn)
+
+        self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.setInterval(4500)
+        self._timer.timeout.connect(self.hide)
+
+        self.apply_palette(palette)
+        self.hide()
+
+    def apply_palette(self, palette: Palette) -> None:
+        self._palette = palette
+        bg = "#1D1D1F" if palette.name == "light" else "#2A2F3B"
+        border_col = "#343438" if palette.name == "light" else "#3C4252"
+        self.setStyleSheet(
+            f"QFrame {{ background-color: {bg}; border-radius: 18px; border: 1px solid {border_col}; }}"
+        )
+        self._msg.setStyleSheet("color: #FFFFFF; font-size: 12.5px; font-weight: 500; background: transparent;")
+        self._undo_btn.setStyleSheet(
+            "QPushButton { background: transparent; color: #6EB1FF; border: none; font-size: 12.5px; font-weight: 700; padding: 2px 6px; } "
+            "QPushButton:hover { color: #9ECAFF; }"
+        )
+        self._close_btn.setStyleSheet(
+            "QPushButton { background: transparent; color: #A1A1AA; border: none; font-size: 15px; } "
+            "QPushButton:hover { color: #FFFFFF; }"
+        )
+
+    def show_message(
+        self,
+        text: str,
+        undo_cb: Optional[Callable[[], None]] = None,
+        action_label: str = "Undo",
+    ) -> None:
+        self._msg.setText(text)
+        self._undo_cb = undo_cb
+        self._undo_btn.setText(action_label.replace("&", "&&"))
+        self._undo_btn.setVisible(undo_cb is not None)
+        self.show()
+        self.raise_()
+        self._timer.start()
+
+    def _on_undo(self) -> None:
+        self._timer.stop()
+        self.hide()
+        if self._undo_cb:
+            cb = self._undo_cb
+            self._undo_cb = None
+            cb()
+
+
+class InlineCheck(QWidget):
+    """Compact 18px Cobalt checkmark toggle used in Preview selection."""
+
+    toggled = Signal(bool)
+
+    def __init__(self, checked: bool, palette: Palette) -> None:
+        super().__init__()
+        self._checked = checked
+        self.palette = palette
+        self.setFixedSize(20, 20)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def isChecked(self) -> bool:
+        return self._checked
+
+    def setChecked(self, val: bool) -> None:
+        if self._checked != val:
+            self._checked = val
+            self.update()
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._checked = not self._checked
+            self.update()
+            self.toggled.emit(self._checked)
+        super().mouseReleaseEvent(event)
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        rect = QRectF(2, 2, 16, 16)
+        if self._checked:
+            p.setBrush(QColor("#1680FB"))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.drawRoundedRect(rect, 5, 5)
+            p.setPen(QPen(QColor("#FFFFFF"), 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            path = QPainterPath()
+            path.moveTo(5.6, 10.2)
+            path.lineTo(8.5, 13.0)
+            path.lineTo(14.4, 7.2)
+            p.drawPath(path)
+        else:
+            p.setBrush(QColor(self.palette.bg_surface))
+            p.setPen(QPen(QColor(self.palette.switch_off_border), 1.5))
+            p.drawRoundedRect(rect, 5, 5)
+        p.end()
+
+
+class LatestFileRow(QFrame):
+    """Editorial file row showing source folder -> destination, size, time, and Move-to / actions."""
+
+    def __init__(
+        self,
+        record: MoveRecord,
+        palette: Palette,
+        on_open: Callable[[Path], None],
+        on_reveal: Callable[[Path], None],
+        on_undo: Callable[[int], None],
+        on_reclassify: Optional[Callable[[int, str, Optional[str]], None]] = None,
+        move_targets: Optional[list] = None,
+    ) -> None:
+        super().__init__()
+        self.setObjectName("ListRow")
+        self.record = record
+        dest_path = Path(record.dest_path)
+        exists = dest_path.exists()
+        cat_col = category_color(record.category, palette.name)
+        src_folder_name = Path(record.source_root).name or "Downloads"
+
+        row = QHBoxLayout(self)
+        row.setContentsMargins(16, 11, 14, 11)
+        row.setSpacing(12)
+
+        icon_lbl = QLabel()
+        icon_lbl.setFixedSize(24, 24)
+        icon_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        icon_lbl.setPixmap(render_svg_pixmap(record.category, color=cat_col, size=20))
+        row.addWidget(icon_lbl)
+
+        name_col = QVBoxLayout()
+        name_col.setSpacing(2)
+        name_lbl = QLabel(record.filename)
+        name_lbl.setMinimumWidth(80)
+        name_lbl.setStyleSheet(
+            f"color: {palette.text_primary}; font-size: 13.5px; font-weight: 500; background: transparent;"
+        )
+        name_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        name_col.addWidget(name_lbl)
+
+        sub_text = f"{src_folder_name} • {record.reason}"
+        if not exists:
+            sub_text = f"{sub_text} • Moved externally"
+        sub_lbl = QLabel(sub_text)
+        sub_lbl.setMinimumWidth(80)
+        sub_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        sub_lbl.setStyleSheet(f"color: {palette.text_muted}; font-size: 11.5px; background: transparent;")
+        name_col.addWidget(sub_lbl)
+        row.addLayout(name_col, stretch=3)
+
+        dest_wrap = QHBoxLayout()
+        dest_wrap.setContentsMargins(0, 0, 0, 0)
+        dest_text = f"{record.category} / {record.subcategory}" if record.subcategory else record.category
+        if on_reclassify and move_targets and exists:
+            safe_dest_text = dest_text.replace("&", "&&")
+            dest_btn = QPushButton(f"{safe_dest_text} ▾")
+            dest_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            dest_btn.setToolTip("Move to a different category")
+            dest_btn.setStyleSheet(
+                f"QPushButton {{ background-color: {palette.bg_input}; color: {palette.text_secondary}; "
+                "border: 1px solid transparent; border-radius: 7px; padding: 3px 10px; font-size: 11.5px; font-weight: 500; text-align: left; } "
+                f"QPushButton:hover {{ border-color: #1680FB; color: {palette.text_primary}; }}"
+            )
+
+            def _open_move_menu() -> None:
+                menu = QMenu(dest_btn)
+                menu_pal = menu.palette()
+                menu_pal.setColor(QPalette.ColorRole.Window, QColor(palette.bg_surface))
+                menu_pal.setColor(QPalette.ColorRole.Base, QColor(palette.bg_surface))
+                menu_pal.setColor(QPalette.ColorRole.WindowText, QColor(palette.text_primary))
+                menu.setPalette(menu_pal)
+                menu.setAutoFillBackground(True)
+                menu_qss = (
+                    f"QMenu {{ background-color: {palette.bg_surface}; color: {palette.text_primary}; "
+                    f"border: 1px solid {palette.border}; padding: 5px; }} "
+                    f"QMenu::item {{ background-color: {palette.bg_surface}; color: {palette.text_primary}; "
+                    "padding: 7px 22px 7px 14px; border-radius: 6px; } "
+                    f"QMenu::item:selected {{ background-color: {palette.bg_pill_active}; color: {palette.text_pill_active}; }}"
+                )
+                menu.setStyleSheet(menu_qss)
+                for cat_name, sub_list in move_targets:
+                    safe_cat = cat_name.replace("&", "&&")
+                    if sub_list:
+                        sub_menu = menu.addMenu(safe_cat)
+                        sub_menu.setPalette(menu_pal)
+                        sub_menu.setAutoFillBackground(True)
+                        sub_menu.setStyleSheet(menu_qss)
+                        for sub_name in sub_list:
+                            act = sub_menu.addAction(sub_name.replace("&", "&&"))
+                            act.triggered.connect(
+                                lambda checked=False, c=cat_name, s=sub_name: on_reclassify(record.id, c, s)
+                            )
+                    else:
+                        act = menu.addAction(safe_cat)
+                        act.triggered.connect(
+                            lambda checked=False, c=cat_name: on_reclassify(record.id, c, None)
+                        )
+                menu.exec(dest_btn.mapToGlobal(dest_btn.rect().bottomLeft()))
+
+            dest_btn.clicked.connect(_open_move_menu)
+            dest_wrap.addWidget(dest_btn)
+        else:
+            dest_pill = QLabel(dest_text)
+            dest_pill.setStyleSheet(
+                f"background-color: {palette.bg_input}; color: {palette.text_secondary}; "
+                "border-radius: 7px; padding: 3px 9px; font-size: 11.5px; font-weight: 500;"
+            )
+            dest_wrap.addWidget(dest_pill)
+        dest_wrap.addStretch()
+        dest_holder = QWidget()
+        dest_holder.setMinimumWidth(185)
+        dest_holder.setLayout(dest_wrap)
+        dest_holder.setStyleSheet("background: transparent;")
+        row.addWidget(dest_holder, stretch=2)
+
+        size_lbl = QLabel(format_bytes(record.file_size))
+        size_lbl.setFixedWidth(64)
+        size_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        size_lbl.setStyleSheet(f"color: {palette.text_muted}; font-size: 12px; background: transparent;")
+        row.addWidget(size_lbl)
+
+        time_lbl = QLabel(format_relative_time(record.created_at))
+        time_lbl.setFixedWidth(68)
+        time_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        time_lbl.setStyleSheet(f"color: {palette.text_muted}; font-size: 12px; background: transparent;")
+        row.addWidget(time_lbl)
+
+        actions_holder = QWidget()
+        actions_holder.setFixedWidth(94)
+        actions_holder.setStyleSheet("background: transparent;")
+        actions = QHBoxLayout(actions_holder)
+        actions.setContentsMargins(0, 0, 0, 0)
+        actions.setSpacing(2)
+
+        for icon_name, tip, cb in (
+            ("open", "Open file", lambda: on_open(dest_path)),
+            ("folder", "Show in folder", lambda: on_reveal(dest_path)),
+            ("undo", "Undo move (restore to folder)", lambda: on_undo(record.id)),
+        ):
+            btn = QPushButton()
+            btn.setObjectName("IconCircleBtn")
+            btn.setFixedSize(30, 30)
+            btn.setIconSize(QSize(16, 16))
+            btn.setIcon(render_svg_icon(icon_name, palette.text_muted, size=16))
+            btn.setToolTip(tip)
+            btn.setEnabled(exists)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.clicked.connect(cb)
+            actions.addWidget(btn)
+
+        row.addWidget(actions_holder)
+
+
+class HistoryTimelineRow(QFrame):
+    """Chronological History row showing exact timestamp, source folder, status, and undo."""
+
+    def __init__(
+        self,
+        record: MoveRecord,
+        palette: Palette,
+        on_reveal: Callable[[Path], None],
+        on_undo: Callable[[int], None],
+    ) -> None:
+        super().__init__()
+        self.setObjectName("ListRow")
+        cat_col = category_color(record.category, palette.name)
+        src_folder_name = Path(record.source_root).name or "Downloads"
+        dest_path = Path(record.dest_path)
+        orig_path = Path(record.original_path)
+
+        row = QHBoxLayout(self)
+        row.setContentsMargins(16, 10, 14, 10)
+        row.setSpacing(12)
+
+        clock_lbl = QLabel(format_clock_time(record.created_at))
+        clock_lbl.setFixedWidth(64)
+        clock_lbl.setStyleSheet(f"color: {palette.text_muted}; font-size: 12px; font-weight: 500; background: transparent;")
+        row.addWidget(clock_lbl)
+
+        icon_lbl = QLabel()
+        icon_lbl.setFixedSize(20, 20)
+        icon_lbl.setPixmap(render_svg_pixmap(record.category, color=cat_col, size=18))
+        row.addWidget(icon_lbl)
+
+        info = QVBoxLayout()
+        info.setSpacing(2)
+        title = QLabel(record.filename)
+        title.setMinimumWidth(80)
+        title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        title.setStyleSheet(
+            f"color: {palette.text_primary}; font-size: 13px; font-weight: 500; background: transparent;"
+        )
+        dest_txt = f"{record.category} / {record.subcategory}" if record.subcategory else record.category
+        route = QLabel(f"{src_folder_name}  →  {dest_txt}  •  {record.reason}")
+        route.setMinimumWidth(80)
+        route.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        route.setStyleSheet(f"color: {palette.text_muted}; font-size: 11.5px; background: transparent;")
+        info.addWidget(title)
+        info.addWidget(route)
+        row.addLayout(info, stretch=1)
+
+        if record.undone:
+            status_pill = QLabel("Restored")
+            status_pill.setStyleSheet(
+                f"background-color: {palette.bg_input}; color: {palette.text_muted}; "
+                "border-radius: 6px; padding: 3px 9px; font-size: 11px; font-weight: 600;"
+            )
+        else:
+            status_pill = QLabel("Sorted")
+            status_pill.setStyleSheet(
+                f"background-color: {palette.success_bg}; color: {palette.success}; "
+                "border-radius: 6px; padding: 3px 9px; font-size: 11px; font-weight: 600;"
+            )
+        row.addWidget(status_pill)
+
+        reveal_target = orig_path if record.undone else dest_path
+        reveal_btn = QPushButton()
+        reveal_btn.setObjectName("IconCircleBtn")
+        reveal_btn.setFixedSize(30, 30)
+        reveal_btn.setIconSize(QSize(15, 15))
+        reveal_btn.setIcon(render_svg_icon("folder", palette.text_muted, size=15))
+        reveal_btn.setToolTip("Show in folder")
+        reveal_btn.setEnabled(reveal_target.exists())
+        reveal_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        reveal_btn.clicked.connect(lambda: on_reveal(reveal_target))
+        row.addWidget(reveal_btn)
+
+        undo_btn = QPushButton()
+        undo_btn.setObjectName("IconCircleBtn")
+        undo_btn.setFixedSize(30, 30)
+        undo_btn.setIconSize(QSize(15, 15))
+        undo_btn.setIcon(render_svg_icon("undo", palette.text_muted, size=15))
+        undo_btn.setToolTip("Undo move")
+        undo_btn.setEnabled((not record.undone) and dest_path.exists())
+        undo_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        undo_btn.clicked.connect(lambda: on_undo(record.id))
+        row.addWidget(undo_btn)
+
+
+class BatchGroupHeader(QFrame):
+    """Grouped header card for batch organization runs in History."""
+
+    def __init__(
+        self,
+        batch_id: str,
+        time_str: str,
+        count: int,
+        has_undoable: bool,
+        palette: Palette,
+        on_undo_batch: Callable[[str], None],
+    ) -> None:
+        super().__init__()
+        self.setObjectName("ListRow")
+        self.setStyleSheet(
+            f"QFrame#ListRow {{ background-color: {palette.bg_surface_alt}; border-bottom: 1px solid {palette.border_subtle}; }}"
+        )
+        row = QHBoxLayout(self)
+        row.setContentsMargins(16, 8, 14, 8)
+        row.setSpacing(10)
+
+        dot = QLabel()
+        dot.setFixedSize(8, 8)
+        dot.setStyleSheet("background-color: #1680FB; border-radius: 4px;")
+        row.addWidget(dot)
+
+        lbl = QLabel(f"Batch organize  •  {time_str}  •  {count} file(s)")
+        lbl.setStyleSheet(f"color: {palette.text_primary}; font-size: 12px; font-weight: 600; background: transparent;")
+        row.addWidget(lbl, stretch=1)
+
+        if has_undoable:
+            btn = QPushButton("Undo batch")
+            btn.setObjectName("TextBtn")
+            btn.setStyleSheet("padding: 3px 8px; font-size: 11.5px;")
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.clicked.connect(lambda: on_undo_batch(batch_id))
+            row.addWidget(btn)
+
+
+class DryRunFileRow(QFrame):
+    """Selectable tabular row previewing a pending file move with Ignore option."""
+
+    selection_changed = Signal()
+
+    def __init__(
+        self,
+        plan: MovePlan,
+        palette: Palette,
+        on_ignore: Optional[Callable[[str], None]] = None,
+    ) -> None:
+        super().__init__()
+        self.setObjectName("ListRow")
+        self.plan = plan
+        cat = plan.classification.category
+        sub = plan.classification.subcategory
+        cat_col = category_color(cat, palette.name)
+        src_folder_name = plan.source_path.parent.name or "Folder"
+
+        row = QHBoxLayout(self)
+        row.setContentsMargins(16, 10, 14, 10)
+        row.setSpacing(10)
+
+        self.checkbox = InlineCheck(not plan.is_exact_duplicate, palette)
+        self.checkbox.toggled.connect(lambda _: self.selection_changed.emit())
+        row.addWidget(self.checkbox)
+
+        icon_lbl = QLabel()
+        icon_lbl.setFixedSize(22, 22)
+        icon_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        icon_lbl.setPixmap(render_svg_pixmap(cat, color=cat_col, size=19))
+        row.addWidget(icon_lbl)
+
+        name_col = QVBoxLayout()
+        name_col.setSpacing(2)
+        title = QLabel(plan.dest_path.name)
+        title.setMinimumWidth(80)
+        title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        title.setStyleSheet(
+            f"color: {palette.text_primary}; font-size: 13.5px; font-weight: 500; background: transparent;"
+        )
+        name_col.addWidget(title)
+
+        dup_note = " • Exact duplicate (will skip)" if plan.is_exact_duplicate else ""
+        rename_note = (
+            f" • Renamed from {plan.source_path.name}"
+            if plan.dest_path.name != plan.source_path.name and not plan.is_exact_duplicate
+            else ""
+        )
+        detail = QLabel(f"{src_folder_name} • {plan.classification.reason}{rename_note}{dup_note}")
+        detail.setMinimumWidth(80)
+        detail.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        detail.setStyleSheet(f"color: {palette.text_muted}; font-size: 11.5px; background: transparent;")
+        name_col.addWidget(detail)
+        row.addLayout(name_col, stretch=3)
+
+        target_text = f"{cat} / {sub}" if sub else cat
+        target_pill = QLabel(f"→ {target_text}")
+        target_pill.setStyleSheet(
+            f"background-color: {palette.bg_input}; color: {palette.text_secondary}; "
+            "border-radius: 7px; padding: 3px 9px; font-size: 11.5px; font-weight: 500;"
+        )
+        wrap = QWidget()
+        wrap.setMinimumWidth(175)
+        w_lay = QHBoxLayout(wrap)
+        w_lay.setContentsMargins(0, 0, 0, 0)
+        w_lay.addWidget(target_pill)
+        w_lay.addStretch()
+        wrap.setStyleSheet("background: transparent;")
+        row.addWidget(wrap, stretch=2)
+
+        size_lbl = QLabel(format_bytes(plan.file_size))
+        size_lbl.setFixedWidth(68)
+        size_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        size_lbl.setStyleSheet(f"color: {palette.text_muted}; font-size: 12px; background: transparent;")
+        row.addWidget(size_lbl)
+
+        if on_ignore:
+            ign_btn = QPushButton("Ignore")
+            ign_btn.setObjectName("TextBtn")
+            ign_btn.setFixedWidth(56)
+            ign_btn.setStyleSheet("padding: 0px 4px; font-size: 12px;")
+            ign_btn.setToolTip(f"Always ignore '{plan.source_path.name}'")
+            ign_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            ign_btn.clicked.connect(lambda: on_ignore(plan.source_path.name))
+            row.addWidget(ign_btn)
+
+    def is_checked(self) -> bool:
+        return self.checkbox.isChecked()
+
+    def set_checked(self, checked: bool) -> None:
+        self.checkbox.setChecked(checked)
+
+
+class SettingRow(QFrame):
+    """Grouped preference row for Settings."""
+
+    def __init__(
+        self,
+        title: str,
+        subtitle: str,
+        control: QWidget,
+        palette: Palette,
+        is_last: bool = False,
+    ) -> None:
+        super().__init__()
+        self.setObjectName("LastListRow" if is_last else "ListRow")
+        self._title = QLabel(title)
+        self._sub = QLabel(subtitle)
+        self._sub.setWordWrap(True)
+
+        row = QHBoxLayout(self)
+        row.setContentsMargins(22, 16, 22, 16)
+        row.setSpacing(20)
+
+        text_col = QVBoxLayout()
+        text_col.setSpacing(2)
+        text_col.addWidget(self._title)
+        text_col.addWidget(self._sub)
+        row.addLayout(text_col, stretch=1)
+        row.addWidget(control)
+
+        self.apply_palette(palette)
+
+    def apply_palette(self, palette: Palette) -> None:
+        self._title.setStyleSheet(
+            f"color: {palette.text_primary}; font-size: 13.5px; font-weight: 500; background: transparent;"
+        )
+        self._sub.setStyleSheet(
+            f"color: {palette.text_muted}; font-size: 12px; background: transparent;"
+        )
+
+
+class FlowLayout(QLayout):
+    """Responsive wrapping horizontal layout for category filter chips."""
+
+    def __init__(self, parent: Optional[QWidget] = None, spacing: int = 7) -> None:
+        super().__init__(parent)
+        self._items: list[QLayoutItem] = []
+        self._spacing = spacing
+
+    def addItem(self, item: QLayoutItem) -> None:  # noqa: N802
+        self._items.append(item)
+
+    def count(self) -> int:
+        return len(self._items)
+
+    def itemAt(self, index: int) -> Optional[QLayoutItem]:  # noqa: N802
+        if 0 <= index < len(self._items):
+            return self._items[index]
+        return None
+
+    def takeAt(self, index: int) -> Optional[QLayoutItem]:  # noqa: N802
+        if 0 <= index < len(self._items):
+            return self._items.pop(index)
+        return None
+
+    def expandingDirections(self) -> Qt.Orientation:  # noqa: N802
+        return Qt.Orientation(0)
+
+    def hasHeightForWidth(self) -> bool:  # noqa: N802
+        return True
+
+    def heightForWidth(self, width: int) -> int:  # noqa: N802
+        return self._do_layout(QRect(0, 0, width, 0), test_only=True)
+
+    def setGeometry(self, rect: QRect) -> None:  # noqa: N802
+        super().setGeometry(rect)
+        self._do_layout(rect, test_only=False)
+
+    def sizeHint(self) -> QSize:  # noqa: N802
+        return self.minimumSize()
+
+    def minimumSize(self) -> QSize:  # noqa: N802
+        size = QSize()
+        for item in self._items:
+            size = size.expandedTo(item.minimumSize())
+        m = self.contentsMargins()
+        return size + QSize(m.left() + m.right(), m.top() + m.bottom())
+
+    def _do_layout(self, rect: QRect, test_only: bool) -> int:
+        m = self.contentsMargins()
+        eff = rect.adjusted(m.left(), m.top(), -m.right(), -m.bottom())
+        x, y, line_h = eff.x(), eff.y(), 0
+        for item in self._items:
+            sz = item.sizeHint()
+            next_x = x + sz.width()
+            if next_x > eff.right() and line_h > 0:
+                x = eff.x()
+                y += line_h + self._spacing
+                next_x = x + sz.width()
+                line_h = 0
+            if not test_only:
+                item.setGeometry(QRect(QPoint(x, y), sz))
+            x = next_x + self._spacing
+            line_h = max(line_h, sz.height())
+        return y + line_h - rect.y() + m.bottom()

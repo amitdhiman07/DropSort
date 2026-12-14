@@ -1,0 +1,150 @@
+"""Background QThread workers for DropSort scanning, sorting, drag-drop, and undo."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import List, Optional
+
+from PySide6.QtCore import QThread, Signal
+
+from dropsort.classifier import _combine_content_signals, _extract_plain_text_snippet
+from dropsort.organizer import MovePlan, Organizer
+from dropsort.pdf_analyzer import extract_image_text_with_ocr, extract_pdf_text
+from dropsort.platform_utils import get_download_origin_domains
+from dropsort.storage import HistoryStore
+
+
+class ScanWorker(QThread):
+    """Runs dry-run scanning across all watched folders off the UI thread."""
+
+    progress = Signal(int, int, str)
+    finished_plans = Signal(list)
+
+    def __init__(self, organizer: Organizer) -> None:
+        super().__init__()
+        self.organizer = organizer
+
+    def run(self) -> None:
+        plans = self.organizer.scan_plans(
+            progress_cb=lambda c, t, fn: self.progress.emit(c, t, fn)
+        )
+        self.finished_plans.emit(plans)
+
+
+class OrganizeWorker(QThread):
+    """Runs batch organization across selected MovePlans off the UI thread."""
+
+    progress = Signal(int, int, str)
+    stage = Signal(str, str)
+    finished_records = Signal(list)
+
+    def __init__(self, organizer: Organizer, plans: Optional[List[MovePlan]] = None) -> None:
+        super().__init__()
+        self.organizer = organizer
+        self.plans = plans
+
+    def run(self) -> None:
+        self.stage.emit("starting", "watched folders")
+        if self.plans is not None:
+            self.stage.emit("analyzing", f"{len(self.plans)} selected file(s)")
+            records = self.organizer.organize_plans(
+                self.plans,
+                progress_cb=lambda c, t, fn: self.progress.emit(c, t, fn),
+            )
+        else:
+            self.stage.emit("analyzing", "files & PDF content")
+            plans = self.organizer.scan_plans(
+                progress_cb=lambda c, t, fn: self.progress.emit(c, t, fn)
+            )
+            if plans:
+                self.stage.emit("organizing", f"{len(plans)} pending file(s)")
+            records = self.organizer.organize_plans(
+                plans,
+                progress_cb=lambda c, t, fn: self.progress.emit(c, t, fn),
+            )
+        self.stage.emit("cleaning", "Updating Latest index")
+        self.finished_records.emit(records)
+
+
+class DropOrganizeWorker(QThread):
+    """Runs classification and organization for user-dropped files/folders off the UI thread."""
+
+    progress = Signal(int, int, str)
+    stage = Signal(str, str)
+    finished_records = Signal(list)
+
+    def __init__(
+        self,
+        organizer: Organizer,
+        paths: List[Path],
+        default_root: Optional[Path] = None,
+    ) -> None:
+        super().__init__()
+        self.organizer = organizer
+        self.paths = paths
+        self.default_root = default_root
+
+    def run(self) -> None:
+        self.stage.emit("starting", f"{len(self.paths)} dropped item(s)")
+        self.stage.emit("analyzing", "dropped files & PDF content")
+        records = self.organizer.organize_dropped_paths(
+            self.paths,
+            default_root=self.default_root,
+            progress_cb=lambda c, t, fn: self.progress.emit(c, t, fn),
+        )
+        self.stage.emit("cleaning", "Updating Latest index")
+        self.finished_records.emit(records)
+
+
+class UndoBatchWorker(QThread):
+    """Restores an entire organization batch off the UI thread."""
+
+    progress = Signal(int, int, str)
+    finished_batch = Signal(int, int, str)
+
+    def __init__(self, organizer: Organizer, batch_id: str) -> None:
+        super().__init__()
+        self.organizer = organizer
+        self.batch_id = batch_id
+
+    def run(self) -> None:
+        restored, failed, msg = self.organizer.undo_batch(
+            self.batch_id,
+            progress_cb=lambda c, t, fn: self.progress.emit(c, t, fn),
+        )
+        self.finished_batch.emit(restored, failed, msg)
+
+
+class ContentBackfillWorker(QThread):
+    """Silently indexes existing sorted PDFs and text files for FTS5 content search."""
+
+    finished_index = Signal(int)
+
+    def __init__(self, store: HistoryStore, limit: int = 80) -> None:
+        super().__init__()
+        self.store = store
+        self.limit = limit
+
+    def run(self) -> None:
+        indexed = 0
+        for rec in self.store.get_unindexed_records(limit=self.limit):
+            if self.isInterruptionRequested():
+                break
+            p = Path(rec.dest_path)
+            content = ""
+            if p.exists() and p.is_file():
+                domains = get_download_origin_domains(p)
+                try:
+                    if p.suffix.lower() == ".pdf" and p.stat().st_size <= 25 * 1024 * 1024:
+                        base_txt = extract_pdf_text(p)
+                    elif p.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp", ".heic", ".tiff", ".bmp"}:
+                        base_txt = extract_image_text_with_ocr(p)
+                    else:
+                        base_txt = _extract_plain_text_snippet(p)
+                except OSError:
+                    base_txt = ""
+                content = _combine_content_signals(base_txt, domains)
+            self.store.index_record_content(rec.id, rec.filename, content)
+            if content:
+                indexed += 1
+        self.finished_index.emit(indexed)

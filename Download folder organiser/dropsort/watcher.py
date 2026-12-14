@@ -1,0 +1,208 @@
+"""Cross-platform background filesystem watcher for Downloads."""
+
+from __future__ import annotations
+
+import queue
+import threading
+import time
+from pathlib import Path
+from typing import Callable, Dict, Optional, Set
+
+from watchdog.events import FileSystemEvent, FileSystemEventHandler
+from watchdog.observers import Observer
+
+from dropsort.classifier import is_ignorable_file
+from dropsort.organizer import Organizer
+from dropsort.storage import MoveRecord
+
+
+class _DownloadsEventHandler(FileSystemEventHandler):
+    """Forwards new, modified, or renamed top-level files to the debounce queue."""
+
+    def __init__(
+        self,
+        watch_dirs: list[Path],
+        ignore_extensions: list[str],
+        enqueue_fn: Callable[[Path], None],
+    ) -> None:
+        super().__init__()
+        self.watch_dirs = set()
+        for d in watch_dirs:
+            if d.exists():
+                self.watch_dirs.add(d)
+                try:
+                    self.watch_dirs.add(d.resolve())
+                except OSError:
+                    pass
+        self._ignore_exts = {ext.lower() for ext in ignore_extensions}
+        self.enqueue_fn = enqueue_fn
+
+    def _maybe_enqueue(self, raw_path: str) -> None:
+        if not raw_path:
+            return
+        path = Path(raw_path)
+        name_low = path.name.lower()
+        if name_low.startswith(".") or path.suffix.lower() in self._ignore_exts:
+            return
+        try:
+            parent_ok = path.parent in self.watch_dirs or path.parent.resolve() in self.watch_dirs
+        except OSError:
+            return
+        if not parent_ok:
+            return
+        self.enqueue_fn(path)
+
+    def on_created(self, event: FileSystemEvent) -> None:
+        if not event.is_directory:
+            self._maybe_enqueue(event.src_path)
+
+    def on_modified(self, event: FileSystemEvent) -> None:
+        if not event.is_directory:
+            self._maybe_enqueue(event.src_path)
+
+    def on_moved(self, event: FileSystemEvent) -> None:
+        # Browsers download to .crdownload/.part and rename on completion
+        if not event.is_directory and hasattr(event, "dest_path"):
+            self._maybe_enqueue(event.dest_path)
+
+
+class DownloadsWatcher:
+    """Manages a watchdog Observer and background worker queue."""
+
+    def __init__(
+        self,
+        organizer: Organizer,
+        on_organized: Optional[Callable[[MoveRecord], None]] = None,
+        on_error: Optional[Callable[[str], None]] = None,
+        on_stage: Optional[Callable[[str, str], None]] = None,
+    ) -> None:
+        self.organizer = organizer
+        self.on_organized = on_organized
+        self.on_error = on_error
+        self.on_stage = on_stage
+
+        self._queue: queue.Queue[Optional[Path]] = queue.Queue()
+        self._pending: Set[str] = set()
+        self._suppressed_until: Dict[str, float] = {}
+        self._retry_counts: Dict[str, int] = {}
+        self._pending_lock = threading.Lock()
+        self._observer: Optional[Observer] = None
+        self._worker: Optional[threading.Thread] = None
+        self._running = False
+
+    @property
+    def is_running(self) -> bool:
+        return self._running
+
+    def suppress_path(self, path: Path, seconds: float = 8.0) -> None:
+        """Temporarily ignore watcher events for a path (e.g. just restored via Undo)."""
+        expiry = time.monotonic() + max(1.0, seconds)
+        with self._pending_lock:
+            self._suppressed_until[str(path)] = expiry
+            try:
+                self._suppressed_until[str(path.resolve())] = expiry
+            except OSError:
+                pass
+
+    def _enqueue(self, path: Path) -> None:
+        key = str(path)
+        now = time.monotonic()
+        with self._pending_lock:
+            expiry = self._suppressed_until.get(key)
+            if expiry is None:
+                try:
+                    expiry = self._suppressed_until.get(str(path.resolve()))
+                except OSError:
+                    expiry = None
+            if expiry is not None:
+                if now < expiry:
+                    return
+                self._suppressed_until.pop(key, None)
+            if key in self._pending:
+                return
+            self._pending.add(key)
+        self._queue.put(path)
+
+    def _worker_loop(self) -> None:
+        while self._running:
+            item = self._queue.get()
+            if item is None:
+                break
+
+            try:
+                # Brief initial pause for OS/browser rename flush
+                time.sleep(0.25)
+                record = self.organizer.organize_file(
+                    item,
+                    check_stability=True,
+                    stage_cb=self.on_stage,
+                )
+                key = str(item)
+                if record:
+                    self._retry_counts.pop(key, None)
+                    if self.on_organized:
+                        self.on_organized(record)
+                elif (
+                    self._running
+                    and item.exists()
+                    and not is_ignorable_file(item, self.organizer.config)
+                    and self.organizer.plan_file(item) is not None
+                ):
+                    # Browser/OS is still writing/flushing; schedule a bounded retry
+                    attempts = self._retry_counts.get(key, 0)
+                    if attempts < 12:
+                        self._retry_counts[key] = attempts + 1
+                        t = threading.Timer(1.5, lambda p=item: self._running and self._enqueue(p))
+                        t.daemon = True
+                        t.start()
+                    else:
+                        self._retry_counts.pop(key, None)
+                else:
+                    self._retry_counts.pop(key, None)
+            except Exception as exc:
+                self._retry_counts.pop(str(item), None)
+                if self.on_error:
+                    self.on_error(str(exc))
+            finally:
+                with self._pending_lock:
+                    self._pending.discard(str(item))
+                self._queue.task_done()
+
+    def start(self) -> None:
+        if self._running:
+            return
+        watch_dirs = self.organizer.watch_dirs
+        for wd in watch_dirs:
+            wd.mkdir(parents=True, exist_ok=True)
+
+        self._running = True
+        self._worker = threading.Thread(target=self._worker_loop, daemon=True, name="dropsort-worker")
+        self._worker.start()
+
+        handler = _DownloadsEventHandler(
+            watch_dirs,
+            self.organizer.config.ignore_extensions,
+            self._enqueue,
+        )
+        observer = Observer()
+        for wd in watch_dirs:
+            observer.schedule(handler, str(wd), recursive=False)
+        observer.start()
+        self._observer = observer
+
+    def stop(self) -> None:
+        if not self._running:
+            return
+        self._running = False
+        self._queue.put(None)
+        if self._observer:
+            self._observer.stop()
+            self._observer.join(timeout=3.0)
+            self._observer = None
+        if self._worker:
+            self._worker.join(timeout=3.0)
+            self._worker = None
+
+    def restart(self) -> None:
+        self.stop()
+        self.start()

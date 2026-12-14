@@ -1,0 +1,1823 @@
+"""Comprehensive automated tests for DropSort core engine and PySide6 UI."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+from PIL import Image, PngImagePlugin
+from pypdf import PdfWriter
+
+from dropsort.classifier import classify_file
+from dropsort.config import DropSortConfig
+from dropsort.organizer import Organizer
+from dropsort.pdf_analyzer import classify_pdf
+from dropsort.storage import HistoryStore
+
+
+def _make_sample_pdf(path: Path, text: str) -> None:
+    """Create a valid PDF containing real extractable text using a minimal PDF stream."""
+    # Build a valid single-page PDF with Helvetica text so pypdf extracts it reliably.
+    escaped = text.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+    stream_data = f"BT /F1 12 Tf 72 720 Td ({escaped}) Tj ET".encode("latin-1", errors="replace")
+
+    objects = [
+        b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n",
+        b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n",
+        b"3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >> endobj\n",
+        f"4 0 obj << /Length {len(stream_data)} >> stream\n".encode("ascii")
+        + stream_data
+        + b"\nendstream endobj\n",
+        b"5 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n",
+    ]
+
+    buf = io.BytesIO()
+    buf.write(b"%PDF-1.4\n")
+    offsets = []
+    for obj in objects:
+        offsets.append(buf.tell())
+        buf.write(obj)
+    xref_pos = buf.tell()
+    buf.write(f"xref\n0 {len(objects) + 1}\n0000000000 65535 f \n".encode("ascii"))
+    for off in offsets:
+        buf.write(f"{off:010d} 00000 n \n".encode("ascii"))
+    buf.write(
+        f"trailer << /Size {len(objects) + 1} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode("ascii")
+    )
+    path.write_bytes(buf.getvalue())
+
+
+def _make_png(path: Path, software_tag: str = "") -> None:
+    img = Image.new("RGB", (64, 64), color=(80, 120, 200))
+    meta = PngImagePlugin.PngInfo()
+    if software_tag:
+        meta.add_text("Software", software_tag)
+    img.save(path, pnginfo=meta)
+
+
+def test_screenshot_vs_image_classification(tmp_path: Path) -> None:
+    cfg = DropSortConfig(watch_dir=str(tmp_path), stability_wait_seconds=0)
+
+    shot_by_name = tmp_path / "Screenshot 2026-12-13 at 9.10.00 PM.png"
+    _make_png(shot_by_name)
+
+    shot_by_meta = tmp_path / "capture_001.png"
+    _make_png(shot_by_meta, software_tag="Flameshot 12.1")
+
+    photo = tmp_path / "mountain_vacation.png"
+    _make_png(photo, software_tag="Adobe Photoshop")
+
+    with patch("dropsort.classifier.is_macos_screen_capture", return_value=None):
+        res1 = classify_file(shot_by_name, cfg)
+        res2 = classify_file(shot_by_meta, cfg)
+        res3 = classify_file(photo, cfg)
+
+    assert res1 is not None and res1.category == "Screenshots"
+    assert res2 is not None and res2.category == "Screenshots"
+    assert res3 is not None and res3.category == "Images"
+
+
+def test_extension_routing_music_tools_and_partial_ignore(tmp_path: Path) -> None:
+    cfg = DropSortConfig(watch_dir=str(tmp_path), stability_wait_seconds=0)
+
+    song = tmp_path / "track.mp3"
+    song.write_bytes(b"mp3data")
+    installer = tmp_path / "neovim-linux.tar.gz"
+    installer.write_bytes(b"archive")
+    partial = tmp_path / "large-iso.crdownload"
+    partial.write_bytes(b"downloading")
+
+    assert classify_file(song, cfg).category == "Music"
+    assert classify_file(installer, cfg).category == "Tools & Installers"
+    assert classify_file(partial, cfg) is None
+
+
+def test_pdf_content_based_classification(tmp_path: Path) -> None:
+    cfg = DropSortConfig(watch_dir=str(tmp_path), stability_wait_seconds=0, use_ocr_fallback=False)
+
+    inv = tmp_path / "doc1.pdf"
+    _make_sample_pdf(inv, "Tax Invoice #4421 Bill To Acme Corp Subtotal 200 Amount Due Paid in full")
+
+    resume = tmp_path / "profile.pdf"
+    _make_sample_pdf(resume, "John Doe Curriculum Vitae Work Experience Education Skills LinkedIn")
+
+    ticket = tmp_path / "trip.pdf"
+    _make_sample_pdf(ticket, "Boarding Pass Flight AI-202 Departure Gate B4 Seat 12A PNR XYZ123")
+
+    unknown = tmp_path / "notes_xyz.pdf"
+    _make_sample_pdf(unknown, "Random thoughts about gardening and sunny weather.")
+
+    r_inv = classify_pdf(inv, cfg.pdf_rules, use_ocr_fallback=False)
+    r_res = classify_pdf(resume, cfg.pdf_rules, use_ocr_fallback=False)
+    r_tkt = classify_pdf(ticket, cfg.pdf_rules, use_ocr_fallback=False)
+    r_unk = classify_pdf(unknown, cfg.pdf_rules, fallback_folder="General", use_ocr_fallback=False)
+
+    assert r_inv.subcategory == "Invoices & Receipts"
+    assert r_res.subcategory == "Resumes & Career"
+    assert r_tkt.subcategory == "Tickets & Travel"
+    assert r_unk.subcategory == "General"
+
+
+def test_pdf_ollama_fallback_when_rules_ambiguous(tmp_path: Path) -> None:
+    cfg = DropSortConfig(watch_dir=str(tmp_path), use_ocr_fallback=False, use_ollama_fallback=True)
+    ambig = tmp_path / "mystery.pdf"
+    _make_sample_pdf(ambig, "Quarterly cloud infrastructure spend breakdown and vendor remarks.")
+
+    fake_resp = json.dumps({"response": "Finance & Tax"}).encode("utf-8")
+
+    class _FakeResp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self):
+            return fake_resp
+
+    with patch("urllib.request.urlopen", return_value=_FakeResp()):
+        res = classify_pdf(
+            ambig,
+            cfg.pdf_rules,
+            use_ocr_fallback=False,
+            use_ollama_fallback=True,
+        )
+    assert res.subcategory == "Finance & Tax"
+    assert res.method == "ollama"
+
+
+def test_organizer_latest_first_duplicates_and_undo(tmp_path: Path) -> None:
+    cfg = DropSortConfig(watch_dir=str(tmp_path), stability_wait_seconds=0, duplicate_policy="rename")
+    store = HistoryStore(db_path=tmp_path / "db" / "history.db")
+    org = Organizer(cfg, store)
+
+    older = tmp_path / "older_song.mp3"
+    older.write_bytes(b"audio1")
+    newer = tmp_path / "newer_photo.jpg"
+    newer.write_bytes(b"img1")
+
+    os.utime(older, (1000, 1000))
+    os.utime(newer, (2000, 2000))
+
+    # Dry run must not move files
+    plans = org.scan_plans()
+    assert len(plans) == 2
+    assert plans[0].source_path.name == "newer_photo.jpg"
+    assert older.exists() and newer.exists()
+
+    # Organize all
+    records = org.organize_all()
+    assert len(records) == 2
+    assert (tmp_path / "Music" / "older_song.mp3").exists()
+    assert (tmp_path / "Images" / "newer_photo.jpg").exists()
+
+    # Latest feed must put newer_photo.jpg first!
+    latest = store.get_latest()
+    assert [r.filename for r in latest] == ["newer_photo.jpg", "older_song.mp3"]
+
+    # Collision safe rename
+    dup_song = tmp_path / "older_song.mp3"
+    dup_song.write_bytes(b"audio2")
+    rec_dup = org.organize_file(dup_song, check_stability=False)
+    assert rec_dup is not None
+    assert rec_dup.filename == "older_song (2).mp3"
+    assert (tmp_path / "Music" / "older_song (2).mp3").exists()
+
+    # Undo last restores it back to its original Downloads path
+    ok, _ = org.undo_last()
+    assert ok
+    assert (tmp_path / "older_song.mp3").exists()
+    assert not (tmp_path / "Music" / "older_song (2).mp3").exists()
+    store.close()
+
+
+def test_real_time_watcher_organizes_new_file(tmp_path: Path) -> None:
+    import threading
+
+    from dropsort.watcher import DownloadsWatcher
+
+    cfg = DropSortConfig(watch_dir=str(tmp_path), stability_wait_seconds=0.05)
+    store = HistoryStore(db_path=tmp_path / "watch.db")
+    org = Organizer(cfg, store)
+
+    done = threading.Event()
+    seen = []
+
+    def on_org(rec):
+        seen.append(rec)
+        done.set()
+
+    watcher = DownloadsWatcher(org, on_organized=on_org)
+    watcher.start()
+    try:
+        pdf_file = tmp_path / "my_invoice.pdf"
+        _make_sample_pdf(pdf_file, "Tax Invoice Amount Due Subtotal Payment Due")
+        assert done.wait(timeout=5.0)
+        assert len(seen) == 1
+        assert seen[0].category == "PDFs"
+        assert seen[0].subcategory == "Invoices & Receipts"
+        assert (tmp_path / "PDFs" / "Invoices & Receipts" / "my_invoice.pdf").exists()
+    finally:
+        watcher.stop()
+        store.close()
+
+
+def test_pyside6_ui_offscreen_smoke(tmp_path: Path) -> None:
+    os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    from PySide6.QtWidgets import QApplication
+
+    from dropsort.ui.main_window import DropSortMainWindow
+    from dropsort.ui.theme import get_palette
+
+    # Verify OS-native palettes exist for macOS, Windows, and Linux in both themes
+    for os_id in ("macos", "windows", "linux"):
+        assert get_palette("light", os_id).name == "light"
+        assert get_palette("dark", os_id).name == "dark"
+
+    dl_dir = tmp_path / "Downloads"
+    desk_dir = tmp_path / "Desktop"
+    dl_dir.mkdir()
+    desk_dir.mkdir()
+
+    app = QApplication.instance() or QApplication([])
+    cfg = DropSortConfig(
+        watch_dirs=[str(dl_dir), str(desk_dir)],
+        onboarding_completed=True,
+        auto_watch=False,
+        start_at_login=False,
+        stability_wait_seconds=0,
+    )
+    store = HistoryStore(db_path=tmp_path / "ui_test.db")
+
+    # Seed pending and organized items across multiple folders
+    _make_sample_pdf(dl_dir / "flight_ticket.pdf", "Boarding Pass Flight Gate Departure")
+    organized_img = desk_dir / "Images" / "photo.png"
+    organized_img.parent.mkdir(parents=True, exist_ok=True)
+    _make_png(organized_img)
+    rec = store.record_move(
+        filename="photo.png",
+        original_path=desk_dir / "photo.png",
+        dest_path=organized_img,
+        category="Images",
+        subcategory=None,
+        method="extension",
+        confidence=0.95,
+        reason="Image extension (.png)",
+        file_size=128,
+        file_hash="abc",
+        source_root=desk_dir,
+    )
+
+    win = DropSortMainWindow(cfg, store)
+    win.progress_strip.update_progress("Scanning", 1, 2, "flight_ticket.pdf")
+    assert not win.progress_strip.isHidden()
+    win.progress_strip.finish()
+    assert win.progress_strip.isHidden()
+
+    # Switch through all 6 pages: Latest, Preview, History, Analytics, Rules, Settings
+    for idx in range(6):
+        win._switch_page(idx)
+
+    # Test folder scope filtering on main screen
+    win._select_folder_filter(str(dl_dir))
+    assert len(store.get_latest(source_root=str(dl_dir), status="sorted")) == 0
+    win._select_folder_filter(str(desk_dir))
+    assert len(store.get_latest(source_root=str(desk_dir), status="sorted")) == 1
+    win._select_folder_filter("All")
+
+    # Test History status filter (Sorted vs Restored)
+    store.mark_undone(rec.id)
+    assert len(store.get_latest(status="restored")) == 1
+    assert len(store.get_latest(status="all")) == 1
+    win._select_history_status("restored")
+
+    # Verify quick light/dark toggle and combo popup view stylesheet sync
+    assert win.palette.name == "light"
+    with patch.object(DropSortConfig, "config_path", return_value=tmp_path / "config.json"):
+        win._toggle_theme_quick()
+        assert win.palette.name == "dark"
+        assert win.palette.bg_surface in win.theme_combo.view().styleSheet()
+        win._toggle_theme_quick()
+        assert win.palette.name == "light"
+        assert win.palette.bg_surface in win.theme_combo.view().styleSheet()
+
+    # Verify onboarding steps, startup splash widget, and confirmation dialog render cleanly
+    from dropsort.ui.animations import StartupSplashView
+
+    splash = StartupSplashView(win.palette)
+    splash.start_sequence(duration_ms=50)
+    splash.stop()
+    win.onboarding_view.stack.setCurrentIndexAnimated(0)
+    win.onboarding_view.stack.setCurrentIndexAnimated(1)
+    win.onboarding_view.stack.setCurrentIndexAnimated(2)
+    win.onboarding_view._populate_folder_rows([("Downloads", dl_dir, 1), ("Desktop", desk_dir, 0)])
+    win.onboarding_view.stack.setCurrentIndexAnimated(3)
+
+    from dropsort.ui.dialogs import ConfirmDialog
+
+    dlg = ConfirmDialog(
+        parent=win,
+        palette=win.palette,
+        title="Organize 2 pending file(s)?",
+        message="Files will be organized inside each watched folder.",
+        confirm_text="Organize",
+        detail_pill="Folders: Downloads, Desktop",
+        tone="info",
+    )
+    dlg.accept()
+    assert dlg.result() == dlg.DialogCode.Accepted
+
+    win._quitting = True
+    win.close()
+    app.processEvents()
+
+
+
+def test_multi_folder_organizer(tmp_path: Path) -> None:
+    dl_dir = tmp_path / "Downloads"
+    desk_dir = tmp_path / "Desktop"
+    dl_dir.mkdir()
+    desk_dir.mkdir()
+
+    cfg = DropSortConfig(
+        watch_dirs=[str(dl_dir), str(desk_dir)],
+        stability_wait_seconds=0,
+    )
+    store = HistoryStore(db_path=tmp_path / "multi.db")
+    org = Organizer(cfg, store)
+
+    (dl_dir / "song.mp3").write_bytes(b"audio")
+    (desk_dir / "Screenshot 2026-12-13.png").write_bytes(b"png")
+
+    plans = org.scan_plans()
+    assert len(plans) == 2
+
+    records = org.organize_all()
+    assert len(records) == 2
+    assert (dl_dir / "Music" / "song.mp3").exists()
+    assert (desk_dir / "Screenshots" / "Screenshot 2026-12-13.png").exists()
+    store.close()
+
+
+def test_macos_autostart_plist_generation(tmp_path: Path) -> None:
+    from unittest.mock import MagicMock
+    from dropsort.platform_utils import (
+        ensure_autostart_registered,
+        get_autostart_status,
+        set_autostart,
+    )
+
+    mock_proc = MagicMock(returncode=0)
+    fake_app = tmp_path / "DropSort.app"
+    fake_app.mkdir()
+
+    with patch("dropsort.platform_utils.get_os_name", return_value="macos"), patch(
+        "dropsort.platform_utils.Path.home", return_value=tmp_path
+    ), patch("dropsort.platform_utils.subprocess.run", return_value=mock_proc) as run_mock, patch(
+        "dropsort.platform_utils._find_macos_app_bundle", return_value=fake_app
+    ):
+        active_before, _ = get_autostart_status()
+        assert not active_before
+
+        ok, _ = set_autostart(True)
+        assert ok
+        plist = tmp_path / "Library" / "LaunchAgents" / "com.dropsort.agent.plist"
+        assert plist.exists()
+        text = plist.read_text(encoding="utf-8")
+        assert "<string>--tray</string>" in text
+        assert "<key>WorkingDirectory</key>" in text
+        assert "<key>LimitLoadToSessionType</key>" in text
+        assert "<string>Aqua</string>" in text
+        assert "<key>EnvironmentVariables</key>" in text
+        assert str(fake_app) in text
+        assert "<true/>" in text
+        assert any("launchctl" in call.args[0] for call in run_mock.call_args_list)
+
+        active_after, status_msg = get_autostart_status()
+        assert active_after
+        assert "LaunchAgent" in status_msg
+
+        # Legacy outdated plist missing Aqua should be automatically repaired
+        plist.write_text("<plist><dict><key>Label</key><string>com.dropsort.agent</string></dict></plist>", encoding="utf-8")
+        needs_fix, _ = get_autostart_status()
+        assert not needs_fix
+        ensure_autostart_registered(True)
+        repaired, _ = get_autostart_status()
+        assert repaired
+
+        ok_off, _ = set_autostart(False)
+        assert ok_off
+        assert not plist.exists()
+
+
+def test_encrypted_corrupt_and_large_pdf_guards(tmp_path: Path) -> None:
+    cfg = DropSortConfig(watch_dir=str(tmp_path), use_ocr_fallback=False)
+
+    # 1. Encrypted PDF with matching filename keyword -> routes via filename safely
+    enc_pdf = tmp_path / "encrypted_invoice.pdf"
+    writer = PdfWriter()
+    writer.add_blank_page(width=200, height=200)
+    writer.encrypt("secret123")
+    with enc_pdf.open("wb") as fh:
+        writer.write(fh)
+    res_enc = classify_pdf(enc_pdf, cfg.pdf_rules, use_ocr_fallback=False)
+    assert res_enc.method == "encrypted"
+    assert res_enc.subcategory == "Invoices & Receipts"
+
+    # 2. Corrupted PDF -> falls back safely without crashing
+    corrupt_pdf = tmp_path / "broken_file.pdf"
+    corrupt_pdf.write_bytes(b"%PDF-broken-not-valid-content")
+    res_cor = classify_pdf(corrupt_pdf, cfg.pdf_rules, fallback_folder="General", use_ocr_fallback=False)
+    assert res_cor.method == "corrupt"
+    assert res_cor.subcategory == "General"
+
+    # 3. Large PDF guard (> max_pdf_bytes) -> skips parsing and routes via filename
+    large_pdf = tmp_path / "user_manual_v2.pdf"
+    _make_sample_pdf(large_pdf, "Arbitrary text")
+    res_large = classify_pdf(
+        large_pdf,
+        cfg.pdf_rules,
+        use_ocr_fallback=False,
+        max_pdf_bytes=50,
+    )
+    assert res_large.method == "large-pdf"
+    assert res_large.subcategory == "Manuals & Guides"
+
+
+def test_file_lock_retry_and_backoff(tmp_path: Path) -> None:
+    import shutil
+
+    cfg = DropSortConfig(watch_dir=str(tmp_path), stability_wait_seconds=0)
+    store = HistoryStore(db_path=tmp_path / "retry.db")
+    org = Organizer(cfg, store)
+
+    song = tmp_path / "locked_track.mp3"
+    song.write_bytes(b"audio-bytes")
+
+    real_move = shutil.move
+    attempts = {"count": 0}
+
+    def flaky_move(src: str, dst: str) -> str:
+        attempts["count"] += 1
+        if attempts["count"] < 3:
+            raise PermissionError("Simulated OS file lock")
+        return real_move(src, dst)
+
+    with patch("dropsort.organizer.shutil.move", side_effect=flaky_move), patch("dropsort.organizer.time.sleep"):
+        rec = org.organize_file(song, check_stability=False)
+
+    assert attempts["count"] == 3
+    assert rec is not None
+    assert (tmp_path / "Music" / "locked_track.mp3").exists()
+    store.close()
+
+
+def test_batch_undo_and_history_pruning(tmp_path: Path) -> None:
+    dl_dir = tmp_path / "Downloads"
+    desk_dir = tmp_path / "Desktop"
+    dl_dir.mkdir()
+    desk_dir.mkdir()
+
+    cfg = DropSortConfig(watch_dirs=[str(dl_dir), str(desk_dir)], stability_wait_seconds=0)
+    store = HistoryStore(db_path=tmp_path / "batch.db")
+    org = Organizer(cfg, store)
+
+    (dl_dir / "track1.mp3").write_bytes(b"a1")
+    (dl_dir / "photo1.jpg").write_bytes(b"img1")
+    (desk_dir / "Screenshot 2026-12-13.png").write_bytes(b"shot1")
+
+    records = org.organize_all()
+    assert len(records) == 3
+    batch_ids = {r.batch_id for r in records}
+    assert len(batch_ids) == 1 and "" not in batch_ids
+
+    bid, batch_recs = store.get_last_undoable_batch()
+    assert len(batch_recs) == 3
+    assert bid == records[0].batch_id
+
+    restored, failed, _ = org.undo_last_batch()
+    assert restored == 3 and failed == 0
+    assert (dl_dir / "track1.mp3").exists()
+    assert (dl_dir / "photo1.jpg").exists()
+    assert (desk_dir / "Screenshot 2026-12-13.png").exists()
+
+    # After undoing batch, no active batch remains
+    next_bid, next_recs = store.get_last_undoable_batch()
+    assert next_bid == "" and next_recs == []
+
+    # Prune keeps only requested count
+    deleted = store.prune_old_history(keep_last=2)
+    assert deleted == 1
+    assert store.get_total_count(include_undone=True) == 2
+    store.close()
+
+
+def test_safe_desktop_documents_presets_and_ignore_patterns(tmp_path: Path) -> None:
+    dl = tmp_path / "Downloads"
+    desk = tmp_path / "Desktop"
+    docs = tmp_path / "Documents"
+    for d in (dl, desk, docs):
+        d.mkdir()
+
+    cfg = DropSortConfig(
+        watch_dirs=[str(dl), str(desk), str(docs)],
+        safe_desktop_documents_mode=True,
+        ignore_filenames=["keep_me.png"],
+        stability_wait_seconds=0,
+    )
+
+    # Code & docs on Desktop/Documents are preserved safely
+    assert classify_file(desk / "my_script.py", cfg) is None if not (desk / "my_script.py").exists() else True
+    (desk / "my_script.py").write_text("print(1)")
+    (docs / "notes.docx").write_bytes(b"doc")
+    (desk / "keep_me.png").write_bytes(b"png")
+    (desk / "Screenshot 2026-12-13.png").write_bytes(b"shot")
+    (dl / "app_helper.py").write_text("print(2)")
+
+    assert classify_file(desk / "my_script.py", cfg) is None
+    assert classify_file(docs / "notes.docx", cfg) is None
+    assert classify_file(desk / "keep_me.png", cfg) is None
+    assert classify_file(desk / "Screenshot 2026-12-13.png", cfg).category == "Screenshots"
+    assert classify_file(dl / "app_helper.py", cfg).category == "Code & Data"
+
+
+def test_smart_pdf_rename_and_reclassify_move(tmp_path: Path) -> None:
+    cfg = DropSortConfig(
+        watch_dir=str(tmp_path),
+        smart_pdf_rename=True,
+        use_ocr_fallback=False,
+        stability_wait_seconds=0,
+    )
+    store = HistoryStore(db_path=tmp_path / "reclass.db")
+    org = Organizer(cfg, store)
+
+    messy_pdf = tmp_path / "document(14).pdf"
+    _make_sample_pdf(messy_pdf, "Acme Cloud Invoice Bill To Customer Subtotal Amount Due")
+
+    rec = org.organize_file(messy_pdf, check_stability=False)
+    assert rec is not None
+    assert rec.filename == "Acme_Cloud_Invoice_Bill_To_Customer_Subtotal_Amount.pdf"
+    assert rec.subcategory == "Invoices & Receipts"
+    assert Path(rec.dest_path).exists()
+
+    # Reclassify to Finance & Tax
+    ok, _ = org.reclassify_move(rec.id, "PDFs", "Finance & Tax")
+    assert ok
+    updated = store.get_record(rec.id)
+    assert updated is not None
+    assert updated.subcategory == "Finance & Tax"
+    assert (tmp_path / "PDFs" / "Finance & Tax" / rec.filename).exists()
+    store.close()
+
+
+def test_phase1_to_3_ui_controls(tmp_path: Path) -> None:
+    os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    from PySide6.QtWidgets import QApplication
+
+    from dropsort.ui.main_window import DropSortMainWindow
+
+    app = QApplication.instance() or QApplication([])
+    dl = tmp_path / "Downloads"
+    dl.mkdir()
+    _make_sample_pdf(dl / "doc1.pdf", "Boarding Pass Flight Gate Departure")
+    (dl / "song.mp3").write_bytes(b"audio")
+
+    cfg = DropSortConfig(
+        watch_dirs=[str(dl)],
+        onboarding_completed=True,
+        auto_watch=False,
+        start_at_login=False,
+        stability_wait_seconds=0,
+    )
+    store = HistoryStore(db_path=tmp_path / "ui_p13.db")
+    win = DropSortMainWindow(cfg, store, skip_splash=True)
+
+    # Preview checkboxes + select toggle + ignore
+    plans = win.organizer.scan_plans()
+    win._all_plans = plans
+    win._render_dry_run_plans(plans)
+    assert len(win._preview_rows) == 2
+    win._toggle_select_all_preview()
+    assert all(not r.is_checked() for r in win._preview_rows)
+    win._toggle_select_all_preview()
+    assert all(r.is_checked() for r in win._preview_rows)
+
+    # Snooze status badge
+    with patch.object(DropSortConfig, "config_path", return_value=tmp_path / "cfg.json"):
+        win._snooze_watching(30 * 60)
+        assert "30m left" in win.status_badge._text.text()
+        win._resume_watching()
+        assert win.status_badge._text.text() == "Auto-sort live"
+
+    # Toast banner
+    win._show_toast("Sorted 2 files", undo_cb=lambda: None)
+    assert not win.toast.isHidden()
+
+    # Collapsible sidebar + tooltips + refined geometry in both states
+    with patch.object(DropSortConfig, "config_path", return_value=tmp_path / "cfg.json"):
+        win.show()
+        app.processEvents()
+        assert win.sidebar.width() == 236
+        assert win.profile_btn.objectName() == "SidebarProfileBtn"
+        assert win.div_folders.objectName() == "SidebarDivider"
+        assert win._folder_icon_name("All", "All folders") == "layers"
+        assert win._folder_icon_name("/tmp/Downloads", "Downloads") == "downloads"
+        assert win._folder_icon_name("/tmp/Desktop", "Desktop") == "desktop"
+        app.processEvents()
+        initial_add_rect = win.side_add_btn.geometry()
+        initial_prof_rect = win.profile_btn.geometry()
+        assert initial_add_rect.height() == 24
+        assert initial_prof_rect.height() == 40
+
+        win._toggle_sidebar()
+        app.processEvents()
+        assert win._sidebar_collapsed is True
+        assert win.sidebar.width() == 68
+        assert win.nav_buttons[0].text() == ""
+        assert win.nav_buttons[0].width() == 40
+        assert win.fab_btn.width() == 40
+        assert "Latest" in win.nav_buttons[0].toolTip()
+        collapsed_tiles = [
+            win.sidebar_toggle_btn,
+            win.fab_btn,
+            *win.nav_buttons,
+            win.side_add_btn,
+            *(
+                win.sidebar_folders_layout.itemAt(i).widget()
+                for i in range(win.sidebar_folders_layout.count())
+            ),
+            win.coffee_btn,
+            win.profile_btn,
+        ]
+        for tile in collapsed_tiles:
+            pos = tile.mapTo(win.sidebar, tile.rect().topLeft())
+            assert pos.x() == 14
+            assert tile.width() == 40
+        assert "QPushButton#FolderNavBtn[collapsed=\"true\"]" in win.styleSheet()
+        folder_collapsed_rule = win.styleSheet().split('QPushButton#FolderNavBtn[collapsed="true"]')[1].split("}")[0]
+        assert "text-align: center;" in folder_collapsed_rule
+
+        win._toggle_sidebar()
+        app.processEvents()
+        assert win._sidebar_collapsed is False
+        assert win.sidebar.width() == 236
+        assert win.nav_buttons[0].text().strip() == "Latest"
+        assert win.side_add_btn.geometry() == initial_add_rect
+        assert win.profile_btn.geometry() == initial_prof_rect
+
+    win._quitting = True
+    win.close()
+    app.processEvents()
+
+
+
+def test_custom_keyword_rules_and_learning(tmp_path: Path) -> None:
+    from dropsort.classifier import classify_file, suggest_keyword_from_filename
+
+    assert suggest_keyword_from_filename("document_acme_recording_01.mp4") == "acme"
+    assert suggest_keyword_from_filename("IMG_20261213.png") is None
+
+    dl = tmp_path / "Downloads"
+    dl.mkdir()
+    sample = dl / "zoom_standup_clip.dat"
+    sample.write_bytes(b"video-data")
+
+    cfg = DropSortConfig(
+        watch_dirs=[str(dl)],
+        custom_keyword_rules={"Videos": ["zoom", "standup"]},
+    )
+    res = classify_file(sample, cfg)
+    assert res is not None
+    assert res.category == "Videos"
+    assert res.method == "custom-keyword"
+
+
+def test_latest_smart_folder_generation(tmp_path: Path) -> None:
+    from dropsort.platform_utils import create_latest_smart_folder
+
+    dl = tmp_path / "Downloads"
+    dl.mkdir()
+    (dl / "Images").mkdir()
+    (dl / "Images" / "photo.png").write_bytes(b"png")
+
+    with patch("dropsort.platform_utils.get_os_name", return_value="macos"):
+        ok, path_str = create_latest_smart_folder([dl], target_dir=tmp_path)
+        assert ok
+        saved = Path(path_str)
+        assert saved.name == "DropSort Latest.savedSearch"
+        assert "FXScopeArrayOfPaths" in saved.read_text(encoding="utf-8")
+
+    with patch("dropsort.platform_utils.get_os_name", return_value="windows"):
+        ok, path_str = create_latest_smart_folder([dl], target_dir=tmp_path)
+        assert ok
+        saved = Path(path_str)
+        assert saved.name == "DropSort Latest.search-ms"
+        assert "persistedQuery" in saved.read_text(encoding="utf-8")
+
+    with patch("dropsort.platform_utils.get_os_name", return_value="linux"):
+        ok, path_str = create_latest_smart_folder([dl], target_dir=tmp_path)
+        assert ok
+        smart_dir = Path(path_str)
+        assert smart_dir.name == "_DropSort Latest"
+        links = list(smart_dir.iterdir())
+        assert len(links) == 1 and links[0].is_symlink()
+
+
+def test_old_installer_cleanup_to_trash(tmp_path: Path) -> None:
+    import time
+    from unittest.mock import MagicMock
+
+    dl = tmp_path / "Downloads"
+    tools = dl / "Tools & Installers"
+    tools.mkdir(parents=True)
+
+    old_pkg = tools / "old_app_1.0.dmg"
+    new_pkg = tools / "fresh_app_2.0.dmg"
+    old_pkg.write_bytes(b"old")
+    new_pkg.write_bytes(b"new")
+
+    old_time = time.time() - (45 * 86400)
+    os.utime(old_pkg, (old_time, old_time))
+
+    cfg = DropSortConfig(watch_dirs=[str(dl)], stability_wait_seconds=0)
+    store = HistoryStore(db_path=tmp_path / "cleanup.db")
+    org = Organizer(cfg, store)
+
+    with patch("dropsort.platform_utils.get_os_name", return_value="macos"), patch(
+        "dropsort.platform_utils.Path.home", return_value=tmp_path
+    ), patch(
+        "dropsort.platform_utils.subprocess.run",
+        return_value=MagicMock(returncode=1, stderr=""),
+    ):
+        trashed, errs = org.cleanup_old_installers(max_age_days=30)
+
+    assert trashed == 1
+    assert not errs
+    assert not old_pkg.exists()
+    assert new_pkg.exists()
+    assert (tmp_path / ".Trash" / "old_app_1.0.dmg").exists()
+    store.close()
+
+
+def test_ui_autosave_rule_learning_and_quicklook(tmp_path: Path) -> None:
+    os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    from PySide6.QtWidgets import QApplication
+
+    from dropsort.ui.main_window import DropSortMainWindow
+
+    app = QApplication.instance() or QApplication([])
+    dl = tmp_path / "Downloads"
+    dl.mkdir()
+    _make_sample_pdf(dl / "vendor_acme_statement.pdf", "Unclassified vendor statement text")
+
+    cfg_file = tmp_path / "config.json"
+    cfg = DropSortConfig(
+        watch_dirs=[str(dl)],
+        onboarding_completed=True,
+        auto_watch=False,
+        start_at_login=False,
+        use_ocr_fallback=False,
+        stability_wait_seconds=0,
+    )
+    store = HistoryStore(db_path=tmp_path / "ui_features.db")
+    with patch.object(DropSortConfig, "config_path", return_value=cfg_file):
+        win = DropSortMainWindow(cfg, store, skip_splash=True)
+        rec = win.organizer.organize_file(dl / "vendor_acme_statement.pdf", check_stability=False)
+        assert rec is not None
+        win._refresh_latest()
+
+        # 1. Auto-save settings on user toggle click
+        from PySide6.QtCore import QEvent, QPointF, Qt
+        from PySide6.QtGui import QMouseEvent
+
+        initial_safe = win.config.safe_desktop_documents_mode
+        click_evt = QMouseEvent(
+            QEvent.Type.MouseButtonRelease,
+            QPointF(10, 10),
+            QPointF(10, 10),
+            Qt.MouseButton.LeftButton,
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        win.sw_safe_mode.mouseReleaseEvent(click_evt)
+        assert cfg_file.exists()
+        reloaded = DropSortConfig.load(cfg_file)
+        assert reloaded.safe_desktop_documents_mode == (not initial_safe)
+
+        # 2. Rule learning toast on Move to...
+        win._reclassify_record(rec.id, "PDFs", "Invoices & Receipts")
+        assert not win.toast.isHidden()
+        assert "Remember 'vendor'" in win.toast._undo_btn.text()
+        win.toast._on_undo()
+        assert "vendor" in win.config.pdf_rules["Invoices & Receipts"]
+
+        # 3. Custom rules editor mode
+        win._switch_rule_mode("custom")
+        assert win._rule_mode == "custom"
+        win.new_cat_input.setText("Videos")
+        win._add_rule_category()
+        win.rule_keywords_input.setPlainText("zoom, obs")
+        win._save_rule_keywords()
+        assert win.config.custom_keyword_rules["Videos"] == ["zoom", "obs"]
+
+        # 4. Quick Look preview trigger & Smart Folder button
+        with patch("dropsort.ui.main_window.preview_file", return_value=True) as mock_preview:
+            win._preview_selected_latest()
+            mock_preview.assert_called_once()
+
+        with patch("dropsort.ui.main_window.reveal_in_file_manager", return_value=True) as mock_rev:
+            win._create_smart_folder()
+            mock_rev.assert_called_once()
+            assert (dl / "DropSort Latest.savedSearch").exists() or (dl / "DropSort Latest.search-ms").exists() or (dl / "_DropSort Latest").exists()
+
+        win._quitting = True
+        win.close()
+        app.processEvents()
+
+
+def test_packaging_and_ci_files_valid() -> None:
+    import ast
+
+    repo_root = Path(__file__).resolve().parent.parent
+    spec_path = repo_root / "packaging" / "dropsort.spec"
+    ci_path = repo_root / ".github" / "workflows" / "ci.yml"
+    assert spec_path.exists()
+    assert ci_path.exists()
+    ast.parse(spec_path.read_text(encoding="utf-8"))
+    ci_text = ci_path.read_text(encoding="utf-8")
+    assert "pytest -v" in ci_text
+    assert "pyinstaller packaging/dropsort.spec" in ci_text
+
+
+def test_macos_native_seamless_integration(tmp_path: Path) -> None:
+    import sys
+
+    os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    from PySide6.QtWidgets import QApplication
+
+    from dropsort.ui.macos_native import (
+        apply_native_macos_window,
+        set_macos_process_name,
+        sync_macos_appearance,
+    )
+    from dropsort.ui.main_window import DropSortMainWindow
+    from dropsort.ui.theme import get_palette
+
+    mac_light = get_palette("light", os_name="macos")
+    mac_dark = get_palette("dark", os_name="macos")
+    assert ".AppleSystemUIFont" in mac_light.font_family
+    assert mac_light.bg_surface_alt == "#F5F5F7"
+    assert ".AppleSystemUIFont" in mac_dark.font_family
+
+    # Safe no-op in offscreen mode
+    assert apply_native_macos_window(0, dark_mode=False) is False
+    assert sync_macos_appearance(0, dark_mode=True) is False
+    assert set_macos_process_name("DropSort") in (True, False)
+
+    # On macOS, verify Objective-C runtime classes/selectors resolve cleanly
+    if sys.platform == "darwin":
+        import dropsort.ui.macos_native as mn
+
+        mn._OBJC_LIB = None
+        with patch.dict(os.environ, {"QT_QPA_PLATFORM": "cocoa"}):
+            lib = mn._load_objc()
+            assert lib is not None
+            assert lib.objc_getClass(b"NSAppearance")
+            assert lib.objc_getClass(b"NSProcessInfo")
+            assert lib.sel_registerName(b"setTitlebarAppearsTransparent:")
+            assert mn.set_macos_process_name("DropSort") is True
+        mn._OBJC_LIB = None
+
+    app = QApplication.instance() or QApplication([])
+    dl = tmp_path / "Downloads"
+    dl.mkdir()
+    cfg = DropSortConfig(
+        watch_dirs=[str(dl)],
+        onboarding_completed=True,
+        auto_watch=False,
+        start_at_login=False,
+        stability_wait_seconds=0,
+    )
+    store = HistoryStore(db_path=tmp_path / "mac_native.db")
+    with patch("dropsort.ui.main_window.get_os_name", return_value="macos"):
+        win = DropSortMainWindow(cfg, store, skip_splash=True)
+        menu_titles = [a.text() for a in win.menuBar().actions()]
+        assert menu_titles == ["DropSort", "File", "Edit", "View", "Window"]
+        assert win.sidebar.layout().contentsMargins().top() == 42
+
+        win._quitting = True
+        win.close()
+        app.processEvents()
+
+
+def test_virtualized_list_views_and_delegate_actions(tmp_path: Path) -> None:
+    os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    from PySide6.QtCore import QEvent, QPointF, QRect, Qt
+    from PySide6.QtGui import QMouseEvent, QPixmap
+    from PySide6.QtWidgets import QApplication, QStyleOptionViewItem
+
+    from dropsort.ui.main_window import DropSortMainWindow
+
+    app = QApplication.instance() or QApplication([])
+    dl = tmp_path / "Downloads"
+    dl.mkdir()
+    (dl / "Images").mkdir()
+    for i in range(60):
+        (dl / "Images" / f"img_{i}.png").write_bytes(b"img")
+
+    cfg = DropSortConfig(
+        watch_dirs=[str(dl)],
+        onboarding_completed=True,
+        auto_watch=False,
+        start_at_login=False,
+        stability_wait_seconds=0,
+    )
+    store = HistoryStore(db_path=tmp_path / "virt.db")
+    for i in range(60):
+        store.record_move(
+            f"img_{i}.png",
+            dl / f"img_{i}.png",
+            dl / "Images" / f"img_{i}.png",
+            "Images",
+            None,
+            "extension",
+            0.95,
+            "Image (.png)",
+            512,
+            f"hash_{i}",
+            dl,
+            batch_id="b_virt",
+        )
+
+    with patch.object(DropSortConfig, "config_path", return_value=tmp_path / "cfg.json"):
+        win = DropSortMainWindow(cfg, store, skip_splash=True)
+        win.resize(1020, 680)
+        win._refresh_latest()
+        win._refresh_history()
+        app.processEvents()
+
+        # 1. Virtualized Latest & History populate without per-row QWidgets
+        assert win.latest_list_view.model_ref.rowCount() == 60
+        assert win.history_list_view.model_ref.rowCount() == 62  # day header + batch header + 60 records
+        assert len(win.latest_list_view.viewport().children()) == 0
+
+        # 2. Delegate painting + hit-testing on Latest
+        idx0 = win.latest_list_view.model_ref.index(0, 0)
+        row_rect = QRect(0, 0, 760, 58)
+        entry0 = idx0.data(Qt.ItemDataRole.UserRole)
+        rects = win.latest_list_view.delegate_ref._layout_rects(row_rect, entry0, win.font())
+        hit_act, _, _ = win.latest_list_view.delegate_ref.hit_test(row_rect, idx0, rects["dest"].center())
+        assert hit_act == "move_menu"
+        hit_undo, _, _ = win.latest_list_view.delegate_ref.hit_test(row_rect, idx0, rects["undo"].center())
+        assert hit_undo == "undo"
+
+        # Verify paint() completes cleanly on Latest & History
+        pm = QPixmap(760, 58)
+        from PySide6.QtGui import QPainter
+
+        painter = QPainter(pm)
+        opt = QStyleOptionViewItem()
+        opt.rect = row_rect
+        opt.font = win.font()
+        win.latest_list_view.delegate_ref.paint(painter, opt, idx0)
+        painter.end()
+
+        # 3. Preview click-to-toggle + click Ignore via real viewport hit-test
+        (dl / "pending_track.mp3").write_bytes(b"mp3")
+        plans = win.organizer.scan_plans()
+        win._all_plans = plans
+        win._render_dry_run_plans(plans)
+        app.processEvents()
+        assert win.preview_list_view.model_ref.rowCount() == 1
+        assert win._preview_rows[0].is_checked() is True
+        win.preview_list_view.model_ref.toggle(0)
+        assert win._preview_rows[0].is_checked() is False
+
+        # 4. Theme toggle re-themes delegates in place cleanly
+        win._toggle_theme_quick()
+        assert win.latest_list_view.delegate_ref.palette.name == "dark"
+        assert win.history_list_view.delegate_ref.palette.name == "dark"
+
+        # 5. Quick click-undo via History hit-test rect
+        h_idx = win.history_list_view.model_ref.index(1, 0)  # BatchGroupHeader row
+        h_rect = QRect(0, 0, 760, 40)
+        h_act, h_br, _ = win.history_list_view.delegate_ref.hit_test(h_rect, h_idx, QRect(h_rect).center())
+        assert h_act == ""
+        h_act2, _, _ = win.history_list_view.delegate_ref.hit_test(h_rect, h_idx, h_br.center() if h_br.isValid() else QPointF(700, 20).toPoint())
+        # Verify batch undo hit rect directly
+        br = win.history_list_view.delegate_ref._batch_btn_rect(h_rect)
+        h_act3, _, _ = win.history_list_view.delegate_ref.hit_test(h_rect, h_idx, br.center())
+        assert h_act3 == "undo_batch"
+
+        win._quitting = True
+        win.close()
+        app.processEvents()
+
+
+def test_analytics_ask_before_trash_and_full_customization(tmp_path: Path) -> None:
+    import time
+    from unittest.mock import MagicMock
+
+    os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    from PySide6.QtWidgets import QApplication
+
+    from dropsort.ui.main_window import DropSortMainWindow
+
+    app = QApplication.instance() or QApplication([])
+    dl = tmp_path / "Downloads"
+    tools = dl / "Tools & Installers"
+    tools.mkdir(parents=True)
+
+    old_installer = tools / "legacy_setup.dmg"
+    old_installer.write_bytes(b"dmg-payload-12345")
+    old_ts = time.time() - (40 * 86400)
+    os.utime(old_installer, (old_ts, old_ts))
+
+    (dl / "photo.png").write_bytes(b"png-bytes")
+    _make_sample_pdf(dl / "invoice_acme.pdf", "Invoice Number 42 Total Due")
+
+    cfg_file = tmp_path / "cfg.json"
+    cfg = DropSortConfig(
+        watch_dirs=[str(dl)],
+        onboarding_completed=True,
+        auto_watch=False,
+        start_at_login=False,
+        auto_clean_installers_days=30,
+        use_ocr_fallback=False,
+        stability_wait_seconds=0,
+    )
+    store = HistoryStore(db_path=tmp_path / "analytics.db")
+    with patch.object(DropSortConfig, "config_path", return_value=cfg_file):
+        win = DropSortMainWindow(cfg, store, skip_splash=True)
+        records = win.organizer.organize_all()
+        assert len(records) == 2
+
+        # 1. Analytics summary accuracy & UI update
+        summary = store.get_analytics_summary(days=14)
+        assert summary["total_sorted"] == 2
+        assert int(summary["total_bytes"]) > 0
+        assert len(summary["daily_series"]) == 14
+        assert any(cat == "PDFs" for cat, _, _ in summary["by_category"])
+
+        win._switch_page(3)  # Analytics page
+        assert win.analytics_page.kpi_total.count_lbl._value == 2
+        assert "0 restored" in win.analytics_page.kpi_total.sub_lbl.text()
+        assert win.analytics_page.kpi_top.count_lbl.text() in ("Images", "PDFs")
+
+        # 2. Never delete without user permission: declining keeps old installer intact
+        with patch("dropsort.ui.main_window.ConfirmDialog.ask", return_value=False) as mock_ask:
+            win._run_auto_installer_cleanup()
+            mock_ask.assert_called_once()
+        assert old_installer.exists()
+
+        # 3. Confirming moves old installer ONLY to OS Trash (never permanent unlink)
+        with patch("dropsort.ui.main_window.ConfirmDialog.ask", return_value=True), patch(
+            "dropsort.platform_utils.get_os_name", return_value="macos"
+        ), patch("dropsort.platform_utils.Path.home", return_value=tmp_path), patch(
+            "dropsort.platform_utils.subprocess.run",
+            return_value=MagicMock(returncode=1, stderr=""),
+        ):
+            win._clean_installers_now()
+        assert not old_installer.exists()
+        assert (tmp_path / ".Trash" / "legacy_setup.dmg").exists()
+
+        # 4. Trash organized record also requires confirmation and sends to Trash
+        img_rec = next(r for r in records if r.category == "Images")
+        with patch("dropsort.ui.main_window.ConfirmDialog.ask", return_value=False):
+            win._trash_organized_record(img_rec.id)
+        assert Path(img_rec.dest_path).exists()
+
+        with patch("dropsort.ui.main_window.ConfirmDialog.ask", return_value=True), patch(
+            "dropsort.platform_utils.get_os_name", return_value="macos"
+        ), patch("dropsort.platform_utils.Path.home", return_value=tmp_path), patch(
+            "dropsort.platform_utils.subprocess.run",
+            return_value=MagicMock(returncode=1, stderr=""),
+        ):
+            win._trash_organized_record(img_rec.id)
+        assert not Path(img_rec.dest_path).exists()
+        assert (tmp_path / ".Trash" / img_rec.filename).exists()
+
+        # 5. Customizable file extensions mode & destination folder names
+        win._switch_page(4)  # Rules
+        win._switch_rule_mode("extensions")
+        win.new_cat_input.setText("3D Models")
+        win._add_rule_category()
+        win.rule_keywords_input.setPlainText("stl, .obj")
+        win._save_rule_keywords()
+        assert win.config.category_extensions["3D Models"] == [".stl", ".obj"]
+
+        win.screenshots_dir_input.setText("Captures")
+        win.other_dir_input.setText("Misc")
+        win._save_settings("Saved custom folders")
+        assert win.config.screenshots_folder == "Captures"
+        assert win.config.other_folder == "Misc"
+
+        win._quitting = True
+        win.close()
+        app.processEvents()
+
+
+def test_cartoon_avatars_and_profile_onboarding(tmp_path: Path) -> None:
+    os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    from PySide6.QtWidgets import QApplication
+
+    from dropsort.ui.avatars import AVATAR_SPECS, render_cartoon_avatar
+    from dropsort.ui.main_window import DropSortMainWindow
+
+    app = QApplication.instance() or QApplication([])
+
+    # All 8 cartoon avatars render crisp non-null pixmaps across normal/happy/sad moods
+    assert len(AVATAR_SPECS) == 8
+    for aid, _, _ in AVATAR_SPECS:
+        for mood in ("normal", "happy", "sad"):
+            pm = render_cartoon_avatar(aid, size=64, mood=mood)
+            assert not pm.isNull()
+
+    dl = tmp_path / "Downloads"
+    dl.mkdir()
+    cfg_file = tmp_path / "cfg.json"
+    cfg = DropSortConfig(
+        watch_dirs=[str(dl)],
+        onboarding_completed=False,
+        auto_watch=False,
+        start_at_login=False,
+        stability_wait_seconds=0,
+    )
+    store = HistoryStore(db_path=tmp_path / "profile.db")
+    with patch.object(DropSortConfig, "config_path", return_value=cfg_file):
+        win = DropSortMainWindow(cfg, store, skip_splash=True)
+        # Clicking Get Started opens the Profile step (index 1)
+        win.onboarding_view._on_get_started()
+        assert win.onboarding_view.stack.currentIndex() == 1
+
+        # Pick cartoon avatar and type name
+        win.onboarding_view._select_avatar("panda")
+        win.onboarding_view.name_input.setText("Amit")
+        with patch.object(win.onboarding_view, "_start_folder_probe"):
+            win.onboarding_view._on_profile_continue()
+
+        assert win.config.user_name == "Amit"
+        assert win.config.user_avatar == "panda"
+        assert "Amit" in win.profile_btn.text()
+        assert "Welcome back, Amit" in win._latest_subtitle()
+
+        # Edit cartoon avatar directly from Settings
+        win._set_profile_avatar("robot")
+        reloaded = DropSortConfig.load(cfg_file)
+        assert reloaded.user_avatar == "robot"
+        assert reloaded.user_name == "Amit"
+
+        win._quitting = True
+        win.close()
+        app.processEvents()
+
+
+def test_bottom_right_avatar_popup_happy_sad_and_autoclose(tmp_path: Path) -> None:
+    os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    from PySide6.QtWidgets import QApplication
+
+    from dropsort.ui.main_window import DropSortMainWindow
+
+    app = QApplication.instance() or QApplication([])
+    dl = tmp_path / "Downloads"
+    dl.mkdir()
+    (dl / "photo.png").write_bytes(b"png")
+
+    cfg = DropSortConfig(
+        watch_dirs=[str(dl)],
+        onboarding_completed=True,
+        user_name="Amit",
+        user_avatar="fox",
+        show_popup_widget=True,
+        auto_watch=False,
+        start_at_login=False,
+        stability_wait_seconds=0,
+    )
+    store = HistoryStore(db_path=tmp_path / "popup.db")
+    win = DropSortMainWindow(cfg, store, skip_splash=True)
+
+    # Desk avatar button exists cleanly on main workspace header
+    assert not win.desk_avatar_btn.icon().isNull()
+
+    # Happy popup on successful organize
+    records = win.organizer.organize_all()
+    win._on_organize_finished(records)
+    assert win.popup_widget.isVisible()
+    assert win.popup_widget.mood_avatar._mood == "happy"
+    assert "Happy" in win.popup_widget.mood_badge.text()
+    assert "Amit" in win.popup_widget.title_lbl.text()
+
+    # Verify popup is positioned in bottom-right of screen available geometry
+    avail = app.primaryScreen().availableGeometry()
+    assert win.popup_widget.x() + win.popup_widget.width() <= avail.right() + 5
+    assert win.popup_widget.y() >= avail.height() // 2
+
+    # Render card + particles cleanly and verify hover pause + resume
+    assert win.popup_widget.grab().width() > 0
+    win.popup_widget.enterEvent(None)
+    assert win.popup_widget.timer_state_lbl.text() == "Paused"
+    win.popup_widget.leaveEvent(None)
+    assert win.popup_widget.timer_state_lbl.text() == ""
+
+    # Sad popup when organizer records failure
+    win.organizer.last_errors = ["locked.pdf: Permission denied"]
+    win._on_organize_finished([])
+    assert win.popup_widget.isVisible()
+    assert win.popup_widget.mood_avatar._mood == "sad"
+    assert "Sad" in win.popup_widget.mood_badge.text()
+    assert "locked.pdf" in win.popup_widget.body_lbl.text()
+    assert win.popup_widget.grab().width() > 0
+
+    # Auto-close timer completes and hides popup cleanly
+    win.popup_widget._finish_dismiss()
+    assert not win.popup_widget.isVisible()
+
+    win._quitting = True
+    win.close()
+    app.processEvents()
+
+
+
+def test_auto_organize_live_stage_notifications(tmp_path: Path) -> None:
+    os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    from PySide6.QtWidgets import QApplication
+
+    from dropsort.ui.main_window import DropSortMainWindow
+
+    app = QApplication.instance() or QApplication([])
+    dl = tmp_path / "Downloads"
+    dl.mkdir()
+    sample = dl / "song.mp3"
+    sample.write_bytes(b"mp3-bytes")
+
+    cfg = DropSortConfig(
+        watch_dirs=[str(dl)],
+        onboarding_completed=True,
+        user_name="Amit",
+        user_avatar="panda",
+        show_popup_widget=True,
+        auto_watch=False,
+        start_at_login=False,
+        stability_wait_seconds=0,
+    )
+    store = HistoryStore(db_path=tmp_path / "stages.db")
+    win = DropSortMainWindow(cfg, store, skip_splash=True)
+
+    seen_stages = []
+    rec = win.organizer.organize_file(
+        sample,
+        check_stability=False,
+        stage_cb=lambda st, detail: (seen_stages.append(st), win._on_organize_stage(st, detail)),
+    )
+    assert rec is not None
+    assert seen_stages == ["starting", "analyzing", "organizing", "cleaning"]
+    assert win.popup_widget.isVisible()
+    assert win.popup_widget.mood_badge.text() == "Cleaning up…"
+
+    # Simulate _on_file_organized finalizing into Happy auto-closing state
+    win._on_file_organized(rec)
+    assert win.popup_widget.isVisible()
+    assert win.popup_widget.mood_badge.text() == "Happy • Organized"
+    assert win.popup_widget._persistent is False
+
+    # Ignorable file (.crdownload) must NOT trigger stage popups
+    ign_stages = []
+    partial = dl / "movie.crdownload"
+    partial.write_bytes(b"part")
+    assert win.organizer.organize_file(partial, check_stability=False, stage_cb=lambda s, _: ign_stages.append(s)) is None
+    assert ign_stages == []
+
+    win._quitting = True
+    win.close()
+    app.processEvents()
+
+
+
+def test_chrome_download_on_modified_and_popup_overlay_flags(tmp_path: Path) -> None:
+    import sys
+
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QApplication
+    from watchdog.events import FileModifiedEvent
+
+    from dropsort.ui.popup_widget import AvatarNotificationWidget
+    from dropsort.ui.theme import get_palette
+    from dropsort.watcher import _DownloadsEventHandler
+
+    os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    _ = QApplication.instance() or QApplication([])
+
+    dl = tmp_path / "Downloads"
+    dl.mkdir()
+    enqueued = []
+    handler = _DownloadsEventHandler([dl], [".crdownload", ".part"], lambda p: enqueued.append(p))
+
+    # .crdownload chunks ignored cleanly without polluting queue
+    handler.on_modified(FileModifiedEvent(str(dl / "Unconfirmed 1.crdownload")))
+    assert enqueued == []
+
+    # Final file modified/renamed in Chrome triggers enqueue via on_modified too
+    final_file = dl / "report_2026.pdf"
+    final_file.write_bytes(b"pdf")
+    handler.on_modified(FileModifiedEvent(str(final_file)))
+    assert enqueued == [final_file]
+
+    # Popup must NOT use Tool (which hides when Chrome is active) or WindowDoesNotAcceptFocus (which blocks clicks on macOS)
+    popup = AvatarNotificationWidget(get_palette("light"))
+    flags = popup.windowFlags()
+    assert not bool(flags & Qt.WindowType.Tool) or bool(flags & Qt.WindowType.Window)
+    assert (flags & Qt.WindowType.WindowType_Mask) == Qt.WindowType.Window
+    assert bool(flags & Qt.WindowType.WindowStaysOnTopHint)
+    assert popup.testAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+    assert not bool(flags & Qt.WindowType.WindowDoesNotAcceptFocus)
+    popup.shutdown()
+
+    if sys.platform == "darwin":
+        import dropsort.ui.macos_native as mn
+
+        mn._OBJC_LIB = None
+        with patch.dict(os.environ, {"QT_QPA_PLATFORM": "cocoa"}):
+            lib = mn._load_objc()
+            assert lib is not None
+            assert lib.sel_registerName(b"setHidesOnDeactivate:")
+            assert lib.sel_registerName(b"setIgnoresMouseEvents:")
+            assert lib.sel_registerName(b"setCollectionBehavior:")
+            assert lib.sel_registerName(b"activateWithOptions:")
+        mn._OBJC_LIB = None
+
+    # Clicking Undo & Open DropSort on popup fires callbacks and suppresses immediate re-sort
+    from dropsort.ui.main_window import DropSortMainWindow
+
+    dl2 = tmp_path / "DlPopupActions"
+    dl2.mkdir()
+    sample = dl2 / "track.mp3"
+    sample.write_bytes(b"mp3")
+    cfg = DropSortConfig(
+        watch_dirs=[str(dl2)],
+        onboarding_completed=True,
+        auto_watch=False,
+        start_at_login=False,
+        stability_wait_seconds=0,
+        show_popup_widget=True,
+    )
+    store = HistoryStore(db_path=tmp_path / "popup_actions.db")
+    win = DropSortMainWindow(cfg, store, skip_splash=True)
+    rec = win.organizer.organize_file(sample, check_stability=False)
+    assert rec is not None
+    win._on_file_organized(rec)
+    assert not sample.exists()
+    assert not win.popup_widget.action_btn.isHidden()
+
+    # Click Undo on notification popup
+    win.popup_widget.action_btn.click()
+    assert sample.exists()
+    # Watcher must skip restored file during cooldown so it doesn't get immediately re-sorted
+    win.watcher._enqueue(sample)
+    assert str(sample) not in win.watcher._pending
+
+    # Click Open DropSort on notification popup
+    win.hide()
+    with patch.object(win, "_show_window") as show_mock:
+        win.popup_widget.open_btn.click()
+        show_mock.assert_called_once()
+
+    win._quitting = True
+    win.close()
+
+
+def test_drag_and_drop_sorting_and_undo(tmp_path: Path) -> None:
+    dl = tmp_path / "Downloads"
+    dl.mkdir()
+    outside_dir = tmp_path / "Staging"
+    outside_dir.mkdir()
+    drop_img = outside_dir / "photo.png"
+    drop_img.write_bytes(b"png")
+
+    drop_folder = tmp_path / "MessyFolder"
+    drop_folder.mkdir()
+    drop_song = drop_folder / "beat.mp3"
+    drop_song.write_bytes(b"mp3")
+
+    cfg = DropSortConfig(watch_dirs=[str(dl)], use_ocr_fallback=False, stability_wait_seconds=0)
+    store = HistoryStore(db_path=tmp_path / "drop.db")
+    org = Organizer(cfg, store)
+
+    records = org.organize_dropped_paths([drop_img, drop_folder])
+    assert len(records) == 2
+    assert (dl / "Images" / "photo.png").exists()
+    assert not drop_img.exists()
+    assert (drop_folder / "Music" / "beat.mp3").exists()
+    assert not drop_song.exists()
+
+    # Batch undo restores both dropped files back to original paths
+    restored, failed, _ = org.undo_batch(records[0].batch_id)
+    assert restored == 2
+    assert failed == 0
+    assert drop_img.exists()
+    assert drop_song.exists()
+
+
+def test_preview_badge_and_drop_overlay_ui(tmp_path: Path) -> None:
+    os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    from PySide6.QtCore import QMimeData, QPoint, Qt, QUrl
+    from PySide6.QtGui import QDragEnterEvent, QDropEvent
+    from PySide6.QtWidgets import QApplication
+
+    from dropsort.ui.main_window import DropSortMainWindow
+
+    app = QApplication.instance() or QApplication([])
+    dl = tmp_path / "Downloads"
+    dl.mkdir()
+    _make_sample_pdf(dl / "receipt.pdf", "Invoice Total Paid")
+    (dl / "clip.mp4").write_bytes(b"video")
+
+    cfg = DropSortConfig(
+        watch_dirs=[str(dl)],
+        onboarding_completed=True,
+        auto_watch=False,
+        start_at_login=False,
+        stability_wait_seconds=0,
+    )
+    store = HistoryStore(db_path=tmp_path / "badge.db")
+    win = DropSortMainWindow(cfg, store, skip_splash=True)
+    assert win.acceptDrops() is True
+
+    # Preview sidebar badge updates cleanly from scan plans
+    plans = win.organizer.scan_plans()
+    win._on_scan_finished(plans)
+    assert not win.preview_count_badge.isHidden()
+    assert win.preview_count_badge.text() == "2"
+    assert "2 pending" in win.nav_buttons[1].toolTip()
+
+    # Collapsed mode hides badge pill cleanly while keeping tooltip
+    with patch.object(DropSortConfig, "config_path", return_value=tmp_path / "cfg.json"):
+        win._toggle_sidebar()
+        assert win.preview_count_badge.isHidden()
+        assert "2 pending" in win.nav_buttons[1].toolTip()
+        win._toggle_sidebar()
+        assert not win.preview_count_badge.isHidden()
+
+    # Empty plans hide badge
+    win._on_scan_finished([])
+    assert win.preview_count_badge.isHidden()
+
+    # Drag-enter displays DropOverlay; drop delegates to _organize_dropped_paths
+    dropped_file = tmp_path / "random_track.wav"
+    dropped_file.write_bytes(b"wav")
+    mime = QMimeData()
+    mime.setUrls([QUrl.fromLocalFile(str(dropped_file))])
+    enter_ev = QDragEnterEvent(QPoint(50, 50), Qt.DropAction.CopyAction, mime, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+    win.dragEnterEvent(enter_ev)
+    assert enter_ev.isAccepted()
+    assert not win.drop_overlay.isHidden()
+
+    with patch.object(win, "_organize_dropped_paths") as org_drop_mock:
+        drop_ev = QDropEvent(QPoint(50, 50), Qt.DropAction.CopyAction, mime, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+        win.dropEvent(drop_ev)
+        assert drop_ev.isAccepted()
+        assert win.drop_overlay.isHidden()
+        org_drop_mock.assert_called_once()
+
+    win._quitting = True
+    win.close()
+    app.processEvents()
+
+
+
+def test_local_content_memory_search_fts5_and_backfill(tmp_path: Path) -> None:
+    from dropsort.ui.list_views import LatestModel
+    from dropsort.ui.workers import ContentBackfillWorker
+
+    dl = tmp_path / "Downloads"
+    dl.mkdir()
+    opaque_pdf = dl / "doc_99182.pdf"
+    _make_sample_pdf(opaque_pdf, "Uber Trip Receipt INR 480 Mumbai Airport GSTIN Invoice")
+
+    note = dl / "meeting_notes.txt"
+    note.write_text("Quarterly OKR discussion with Kubernetes cluster migration plan.", encoding="utf-8")
+
+    cfg = DropSortConfig(watch_dirs=[str(dl)], use_ocr_fallback=False, stability_wait_seconds=0)
+    store = HistoryStore(db_path=tmp_path / "memory_fts.db")
+    org = Organizer(cfg, store)
+
+    records = org.organize_all()
+    assert len(records) == 2
+    assert store.get_content_index_count() == 2
+
+    # Content search inside opaque PDF filename
+    hits = store.get_latest(search="Mumbai Airport")
+    assert len(hits) == 1
+    assert hits[0].filename == "doc_99182.pdf"
+    assert "Mumbai" in hits[0].content_snippet
+
+    # Prefix & punctuation-safe FTS queries should not fail
+    prefix_hits = store.get_latest(search="Kuber (migration)!")
+    assert len(prefix_hits) == 1
+    assert prefix_hits[0].filename == "meeting_notes.txt"
+    assert "Kubernetes" in prefix_hits[0].content_snippet
+
+    # LatestModel surfaces snippet cleanly under filename
+    model = LatestModel()
+    model.set_records(hits)
+    assert "Mumbai" in model.entries[0].sub_text
+
+    # Backfill indexes legacy records added without content_text
+    legacy_pdf = dl / "PDFs" / "General" / "legacy_statement.pdf"
+    legacy_pdf.parent.mkdir(parents=True, exist_ok=True)
+    _make_sample_pdf(legacy_pdf, "Indigo Flight PNR ZX99Q1 Bengaluru Terminal 2")
+    legacy_rec = store.record_move(
+        filename="legacy_statement.pdf",
+        original_path=dl / "legacy_statement.pdf",
+        dest_path=legacy_pdf,
+        category="PDFs",
+        subcategory="General",
+        method="rules",
+        confidence=0.8,
+        reason="General",
+        file_size=1234,
+        file_hash="abc",
+        source_root=dl,
+    )
+    assert store.get_latest(search="ZX99Q1") == []
+    unindexed = store.get_unindexed_records(limit=10)
+    assert any(r.id == legacy_rec.id for r in unindexed)
+
+    worker = ContentBackfillWorker(store, limit=10)
+    worker.run()
+    backfilled_hits = store.get_latest(search="ZX99Q1")
+    assert len(backfilled_hits) == 1
+    assert "ZX99Q1" in backfilled_hits[0].content_snippet
+
+
+def test_developer_coffee_studio_animation_and_notification(tmp_path: Path) -> None:
+    os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    from PySide6.QtWidgets import QApplication
+
+    from dropsort.ui.coffee_studio import CoffeeSupportDialog
+    from dropsort.ui.main_window import DropSortMainWindow
+
+    app = QApplication.instance() or QApplication([])
+    dl = tmp_path / "Downloads"
+    dl.mkdir()
+
+    cfg = DropSortConfig(
+        watch_dirs=[str(dl)],
+        onboarding_completed=True,
+        user_name="Amit",
+        auto_watch=False,
+        start_at_login=False,
+        stability_wait_seconds=0,
+    )
+    store = HistoryStore(db_path=tmp_path / "coffee.db")
+    win = DropSortMainWindow(cfg, store, skip_splash=True)
+
+    with patch.object(DropSortConfig, "config_path", return_value=tmp_path / "cfg.json"):
+        dlg = CoffeeSupportDialog(
+            palette=win.palette,
+            coffee_count=win.config.coffee_count,
+            coffee_url="",
+            on_donate=win._handle_coffee_donation,
+            parent=win,
+        )
+        assert dlg.room_canvas.current_stage() == "idle"
+        assert dlg.room_canvas.grab().width() > 0
+
+        # Click tier 2x and brew coffee
+        dlg._select_tier(2)
+        dlg._on_brew_clicked()
+        assert win.config.coffee_count == 2
+        assert "2 coffees today" in dlg.count_pill.text()
+        assert win.coffee_count_badge.text() == "2"
+        assert win.settings_coffee_lbl.text() == "2 brewed today"
+
+        # Notification widget pops up in coffee mood cleanly
+        assert win.popup_widget.isVisible()
+        assert win.popup_widget.mood_avatar._mood == "coffee"
+        assert "Developer Support" in win.popup_widget.mood_badge.text()
+        assert win.popup_widget.grab().width() > 0
+
+        # Step through all 5 animation phases (get up -> walk -> brew -> walk back -> sip)
+        seen_stages = []
+        for t in (0.05, 0.28, 0.56, 0.79, 0.94):
+            dlg.room_canvas._on_trip_tick(t)
+            seen_stages.append(dlg.room_canvas.current_stage())
+            assert dlg.room_canvas.grab().width() > 0
+        assert seen_stages == ["getting_up", "walking_to", "brewing", "walking_back", "sipping"]
+        dlg.room_canvas._on_trip_finished()
+        assert dlg.room_canvas.current_stage() == "idle"
+        assert dlg.room_canvas._mug_on_desk is True
+        dlg.close()
+
+        # Sidebar collapsed keeps coffee icon tile 40px wide
+        win._toggle_sidebar()
+        app.processEvents()
+        assert win.coffee_btn.width() == 40
+        assert win.coffee_count_badge.isHidden()
+
+        # Daily rollover resets coffee count to 0 when date changes
+        win._toggle_sidebar()
+        assert win.config.sync_daily_coffee(today_iso="2099-01-01") is True
+        assert win.config.coffee_count == 0
+        assert win.config.coffee_date == "2099-01-01"
+        win.config.coffee_count = 4
+        win.config.coffee_date = "2000-01-01"
+        win._check_coffee_day_rollover()
+        assert win.config.coffee_count == 0
+        assert win.coffee_count_badge.isHidden()
+        assert win.settings_coffee_lbl.text() == "0 brewed today"
+
+        # Loading a saved config from an older day resets coffee_count automatically
+        old_cfg_path = tmp_path / "old_coffee_cfg.json"
+        old_cfg = DropSortConfig(watch_dirs=[str(dl)], coffee_count=7, coffee_date="2001-05-01")
+        old_cfg.save(old_cfg_path)
+        reloaded = DropSortConfig.load(old_cfg_path)
+        assert reloaded.coffee_count == 0
+
+    win._quitting = True
+    win.close()
+    app.processEvents()
+
+
+
+def test_audit_polish_health_analytics_rules_tester_and_flow_chips(tmp_path: Path) -> None:
+    os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    from PySide6.QtWidgets import QApplication
+
+    from dropsort.classifier import preview_filename_route
+    from dropsort.ui.analytics import _FRIENDLY_METHODS
+    from dropsort.ui.main_window import DropSortMainWindow
+
+    assert _FRIENDLY_METHODS["rules"] == "PDF keyword rules"
+    assert _FRIENDLY_METHODS["ocr+rules"] == "OCR + PDF rules"
+
+    app = QApplication.instance() or QApplication([])
+    dl = tmp_path / "Downloads"
+    dl.mkdir()
+    cfg = DropSortConfig(
+        watch_dirs=[str(dl)],
+        onboarding_completed=True,
+        auto_watch=False,
+        start_at_login=False,
+        stability_wait_seconds=0,
+    )
+
+    assert preview_filename_route("Screenshot 2026-12-14.png", cfg).category == "Screenshots"
+    assert preview_filename_route("client_invoice.pdf", cfg).subcategory == "Invoices & Receipts"
+    assert preview_filename_route("installer.dmg", cfg).category == "Tools & Installers"
+    assert preview_filename_route("download.crdownload", cfg) is None
+
+    store = HistoryStore(db_path=tmp_path / "audit_polish.db")
+    win = DropSortMainWindow(cfg, store, skip_splash=True)
+
+    # Latest category chips include Code & Data inside FlowLayout
+    assert "Code & Data" in win.chip_buttons
+
+    # Live Rules filename tester updates label without touching disk
+    win.rule_test_filename_input.setText("acme_invoice.pdf")
+    assert "PDFs/Invoices & Receipts" in win.pdf_test_label.text()
+    win.rule_test_filename_input.setText("song.mp3")
+    assert "Destination: Music" in win.pdf_test_label.text()
+
+    # Settings System Health bar shows live status
+    assert "Folders: 1/1 ready" in win.health_folders_lbl.text()
+    assert "Login: Off" in win.health_autostart_lbl.text()
+    assert "Memory: 0 indexed" in win.health_search_lbl.text()
+
+    win._quitting = True
+    win.close()
+    app.processEvents()
+
+
+def test_download_origin_domain_routing_and_screenshot_ocr_search(tmp_path: Path) -> None:
+    import plistlib
+
+    from dropsort.platform_utils import get_download_origin_domains
+
+    dl = tmp_path / "Downloads"
+    dl.mkdir()
+    opaque_pdf = dl / "document_8812.pdf"
+    _make_sample_pdf(opaque_pdf, "Quarterly billing summary attached.")
+    shot = dl / "Screenshot 2026-12-14.png"
+    shot.write_bytes(b"pngdata")
+
+    raw_plist = plistlib.dumps(["https://billing.stripe.com/inv/9921", "https://dashboard.stripe.com/"])
+    with patch("dropsort.platform_utils.get_os_name", return_value="macos"), patch(
+        "dropsort.platform_utils._read_macos_xattr", return_value=raw_plist
+    ):
+        assert get_download_origin_domains(opaque_pdf) == ["billing.stripe.com", "dashboard.stripe.com"]
+
+    cfg = DropSortConfig(watch_dirs=[str(dl)], use_ocr_fallback=True, stability_wait_seconds=0)
+    store = HistoryStore(db_path=tmp_path / "origin_ocr.db")
+    org = Organizer(cfg, store)
+
+    with patch(
+        "dropsort.classifier.get_download_origin_domains",
+        side_effect=lambda p: ["billing.stripe.com"] if p.suffix == ".pdf" else [],
+    ), patch(
+        "dropsort.classifier.extract_image_text_with_ocr",
+        return_value="ConnectionRefusedError localhost 5432 PostgreSQL",
+    ):
+        recs = org.organize_all()
+
+    assert len(recs) == 2
+    # Generic PDF routed via stripe.com origin rule -> PDFs / Invoices & Receipts
+    pdf_rec = next(r for r in recs if r.filename.endswith(".pdf"))
+    assert pdf_rec.subcategory == "Invoices & Receipts"
+    assert pdf_rec.method == "origin-domain"
+    assert "stripe.com" in pdf_rec.reason
+
+    # Origin domain is indexed in FTS5 content memory
+    assert [r.filename for r in store.get_latest(search="stripe.com")] == ["document_8812.pdf"]
+
+    # Screenshot OCR text is indexed in FTS5 content memory
+    ocr_hits = store.get_latest(search="PostgreSQL")
+    assert len(ocr_hits) == 1
+    assert ocr_hits[0].filename == "Screenshot 2026-12-14.png"
+    assert "PostgreSQL" in ocr_hits[0].content_snippet
+
+
+def test_global_duplicate_radar_and_override_autolearn(tmp_path: Path) -> None:
+    os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    from PySide6.QtWidgets import QApplication
+
+    from dropsort.ui.duplicate_radar import DuplicateRadarDialog
+    from dropsort.ui.main_window import DropSortMainWindow
+
+    app = QApplication.instance() or QApplication([])
+    dl = tmp_path / "Downloads"
+    desk = tmp_path / "Desktop"
+    dl.mkdir()
+    desk.mkdir()
+
+    payload = b"%PDF-1.4\nidentical-binary-content-123456"
+    p1 = dl / "report.pdf"
+    p2 = dl / "report (1).pdf"
+    p3 = desk / "report.pdf"
+    p1.write_bytes(payload)
+    p2.write_bytes(payload)
+    p3.write_bytes(payload)
+
+    cfg = DropSortConfig(
+        watch_dirs=[str(dl), str(desk)],
+        onboarding_completed=True,
+        auto_watch=False,
+        start_at_login=False,
+        stability_wait_seconds=0,
+        duplicate_policy="rename",
+    )
+    store = HistoryStore(db_path=tmp_path / "dups.db")
+    win = DropSortMainWindow(cfg, store, skip_splash=True)
+    recs = win.organizer.organize_all()
+    assert len(recs) == 3
+
+    clusters = win.organizer.find_duplicate_clusters()
+    assert len(clusters) == 1
+    assert len(clusters[0].redundant_records) == 2
+    assert not clusters[0].keep_record.filename.endswith("(1).pdf")
+    assert clusters[0].reclaim_bytes == len(payload) * 2
+
+    dlg = DuplicateRadarDialog(palette=win.palette, clusters=clusters, parent=win)
+    selected = dlg.selected_records()
+    assert len(selected) == 2
+    dlg.close()
+
+    with patch("dropsort.organizer.move_to_trash", return_value=(True, "Trashed")) as trash_mock:
+        trashed, errs = win.organizer.trash_duplicate_records(selected)
+        assert trashed == 2
+        assert errs == []
+        assert trash_mock.call_count == 2
+
+    # Only 1 clean active copy remains
+    assert win.organizer.find_duplicate_clusters() == []
+
+    # Repeat override auto-learning (2 corrections with same keyword -> learns automatically)
+    with patch.object(DropSortConfig, "config_path", return_value=tmp_path / "cfg_learn.json"):
+        active = store.get_latest()
+        assert len(active) == 1
+        win._reclassify_record(active[0].id, "WorkDocs", None)
+        assert "report" not in win.config.custom_keyword_rules.get("WorkDocs", [])
+        extra = dl / "report_q4.txt"
+        extra.write_text("hi", encoding="utf-8")
+        extra_rec = win.organizer.organize_file(extra, check_stability=False)
+        assert extra_rec is not None
+        win._reclassify_record(extra_rec.id, "WorkDocs", None)
+        assert "report" in win.config.custom_keyword_rules.get("WorkDocs", [])
+
+        # Sources rules tab updates domain_rules cleanly
+        win._switch_rule_mode("domains")
+        assert win.rule_mode_domains_btn.property("active") == "true"
+        win.new_cat_input.setText("Design")
+        win._add_rule_category()
+        win.rule_keywords_input.setPlainText("dribbble.com, behance.net")
+        win._save_rule_keywords()
+        assert win.config.domain_rules["dribbble.com"] == "Design"
+        assert win.config.domain_rules["behance.net"] == "Design"
+
+    win._quitting = True
+    win.close()
+    app.processEvents()
+

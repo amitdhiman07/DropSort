@@ -1,0 +1,346 @@
+"""Configuration management and default rules for DropSort."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import asdict, dataclass, field
+from datetime import date
+from pathlib import Path
+from typing import Dict, List, Optional
+
+from dropsort.platform_utils import get_app_data_dir, get_downloads_dir
+
+DEFAULT_PDF_RULES: Dict[str, List[str]] = {
+    "Invoices & Receipts": [
+        "invoice",
+        "receipt",
+        "bill to",
+        "amount due",
+        "subtotal",
+        "tax invoice",
+        "payment due",
+        "order summary",
+        "paid in full",
+        "gst",
+        "vat",
+        "total amount",
+        "purchase order",
+    ],
+    "Finance & Tax": [
+        "bank statement",
+        "account summary",
+        "balance",
+        "transaction",
+        "tax return",
+        "form 16",
+        "w-2",
+        "1099",
+        "routing number",
+        "iban",
+        "credit card statement",
+        "dividend",
+        "portfolio",
+    ],
+    "Resumes & Career": [
+        "curriculum vitae",
+        "resume",
+        "work experience",
+        "education",
+        "skills",
+        "references",
+        "linkedin",
+        "github",
+        "bachelor of",
+        "master of",
+        "employment history",
+        "offer letter",
+    ],
+    "Tickets & Travel": [
+        "boarding pass",
+        "itinerary",
+        "flight",
+        "e-ticket",
+        "booking confirmation",
+        "pnr",
+        "departure",
+        "arrival",
+        "hotel reservation",
+        "check-in",
+        "seat",
+        "gate",
+    ],
+    "Contracts & Legal": [
+        "agreement",
+        "terms and conditions",
+        "hereby",
+        "party of the first",
+        "indemnify",
+        "confidentiality",
+        "non-disclosure",
+        "governing law",
+        "witnesseth",
+        "signature",
+        "lease",
+        "warranty",
+    ],
+    "Books & Papers": [
+        "abstract",
+        "introduction",
+        "references",
+        "bibliography",
+        "chapter 1",
+        "table of contents",
+        "preface",
+        "isbn",
+        "et al.",
+        "methodology",
+        "conclusion",
+        "university",
+    ],
+    "Manuals & Guides": [
+        "user manual",
+        "quick start",
+        "installation guide",
+        "troubleshooting",
+        "safety instructions",
+        "specifications",
+        "getting started",
+        "documentation",
+        "handbook",
+        "operating instructions",
+    ],
+}
+
+DEFAULT_CATEGORY_EXTENSIONS: Dict[str, List[str]] = {
+    "Images": [
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".webp",
+        ".heic",
+        ".heif",
+        ".gif",
+        ".svg",
+        ".bmp",
+        ".tiff",
+        ".tif",
+        ".avif",
+        ".ico",
+        ".raw",
+        ".dng",
+    ],
+    "Music": [
+        ".mp3",
+        ".wav",
+        ".flac",
+        ".m4a",
+        ".aac",
+        ".ogg",
+        ".opus",
+        ".wma",
+        ".aiff",
+        ".alac",
+    ],
+    "Videos": [
+        ".mp4",
+        ".mov",
+        ".mkv",
+        ".webm",
+        ".avi",
+        ".m4v",
+        ".wmv",
+        ".flv",
+        ".mpg",
+        ".mpeg",
+    ],
+    "Tools & Installers": [
+        ".dmg",
+        ".pkg",
+        ".exe",
+        ".msi",
+        ".appimage",
+        ".deb",
+        ".rpm",
+        ".apk",
+        ".ipa",
+        ".jar",
+        ".torrent",
+        ".zip",
+        ".tar",
+        ".gz",
+        ".tgz",
+        ".bz2",
+        ".xz",
+        ".7z",
+        ".rar",
+        ".iso",
+        ".whl",
+        ".vsix",
+    ],
+    "Documents": [
+        ".doc",
+        ".docx",
+        ".xls",
+        ".xlsx",
+        ".ppt",
+        ".pptx",
+        ".pages",
+        ".numbers",
+        ".key",
+        ".csv",
+        ".txt",
+        ".md",
+        ".rtf",
+        ".odt",
+        ".ods",
+        ".odp",
+        ".epub",
+        ".ics",
+    ],
+    "Code & Data": [
+        ".py",
+        ".js",
+        ".ts",
+        ".tsx",
+        ".jsx",
+        ".json",
+        ".yaml",
+        ".yml",
+        ".toml",
+        ".sql",
+        ".sh",
+        ".html",
+        ".css",
+        ".xml",
+        ".log",
+        ".tsv",
+        ".ipynb",
+        ".ini",
+    ],
+}
+
+DEFAULT_IGNORE_EXTENSIONS: List[str] = [
+    ".crdownload",
+    ".download",
+    ".part",
+    ".tmp",
+    ".partial",
+    ".opdownload",
+]
+
+DEFAULT_SCREENSHOT_PATTERNS: List[str] = [
+    "screenshot",
+    "screen shot",
+    "cleanshot",
+    "snip",
+    "flameshot",
+    "spectacle",
+    "screencapture",
+    "captura",
+]
+
+DEFAULT_DOMAIN_RULES: Dict[str, str] = {
+    "arxiv.org": "PDFs/Books & Papers",
+    "scholar.google.com": "PDFs/Books & Papers",
+    "stripe.com": "PDFs/Invoices & Receipts",
+    "razorpay.com": "PDFs/Invoices & Receipts",
+    "github.com": "Code & Data",
+    "figma.com": "Images",
+}
+
+
+@dataclass
+class DropSortConfig:
+    """User-configurable settings for DropSort."""
+
+    watch_dir: str = field(default_factory=lambda: str(get_downloads_dir()))
+    watch_dirs: List[str] = field(default_factory=list)
+    onboarding_completed: bool = False
+    user_name: str = ""
+    user_avatar: str = "fox"
+    coffee_count: int = 0
+    coffee_date: str = field(default_factory=lambda: date.today().isoformat())
+    coffee_url: str = ""
+    show_popup_widget: bool = True
+    auto_watch: bool = True
+    organize_on_startup: bool = False
+    start_at_login: bool = True
+    safe_desktop_documents_mode: bool = True
+    smart_pdf_rename: bool = False
+    auto_clean_installers_days: int = 0
+    confirm_large_batch_threshold: int = 15
+    ignore_filenames: List[str] = field(default_factory=list)
+    sidebar_collapsed: bool = False
+    theme: str = "light"  # "light" or "dark"
+    duplicate_policy: str = "rename"  # "rename" or "skip_exact"
+    screenshots_folder: str = "Screenshots"
+    pdfs_folder: str = "PDFs"
+    pdf_fallback_folder: str = "General"
+    other_folder: str = ""  # Empty means leave unmatched files in root Downloads
+    use_ollama_fallback: bool = False
+    ollama_url: str = "http://localhost:11434"
+    ollama_model: str = "llama3.2"
+    use_ocr_fallback: bool = True
+    stability_wait_seconds: float = 0.8
+    pdf_rules: Dict[str, List[str]] = field(
+        default_factory=lambda: {k: list(v) for k, v in DEFAULT_PDF_RULES.items()}
+    )
+    custom_keyword_rules: Dict[str, List[str]] = field(default_factory=dict)
+    domain_rules: Dict[str, str] = field(default_factory=lambda: dict(DEFAULT_DOMAIN_RULES))
+    category_extensions: Dict[str, List[str]] = field(
+        default_factory=lambda: {k: list(v) for k, v in DEFAULT_CATEGORY_EXTENSIONS.items()}
+    )
+    ignore_extensions: List[str] = field(default_factory=lambda: list(DEFAULT_IGNORE_EXTENSIONS))
+    screenshot_patterns: List[str] = field(default_factory=lambda: list(DEFAULT_SCREENSHOT_PATTERNS))
+
+    def __post_init__(self) -> None:
+        if not self.watch_dirs:
+            fallback = self.watch_dir or str(get_downloads_dir())
+            self.watch_dirs = [fallback]
+        self.watch_dir = self.watch_dirs[0]
+        self.sync_daily_coffee()
+
+    def sync_daily_coffee(self, today_iso: Optional[str] = None) -> bool:
+        """Reset daily coffee counter when the local calendar day changes. Returns True if changed."""
+        local_today = today_iso or date.today().isoformat()
+        if not self.coffee_date:
+            self.coffee_date = local_today
+            return True
+        if self.coffee_date != local_today:
+            self.coffee_count = 0
+            self.coffee_date = local_today
+            return True
+        return False
+
+    def managed_root_folders(self) -> List[str]:
+        """Return folder names created inside watch_dir that the watcher must never re-sort."""
+        names = [self.screenshots_folder, self.pdfs_folder]
+        names.extend(self.category_extensions.keys())
+        if self.other_folder:
+            names.append(self.other_folder)
+        return list(dict.fromkeys(names))
+
+    @classmethod
+    def config_path(cls) -> Path:
+        return get_app_data_dir() / "config.json"
+
+    @classmethod
+    def load(cls, path: Path | None = None) -> "DropSortConfig":
+        target = path or cls.config_path()
+        if not target.exists():
+            cfg = cls()
+            cfg.save(target)
+            return cfg
+        try:
+            raw = json.loads(target.read_text(encoding="utf-8"))
+            defaults = asdict(cls())
+            filtered = {k: v for k, v in raw.items() if k in defaults}
+            defaults.update(filtered)
+            return cls(**defaults)
+        except Exception:
+            return cls()
+
+    def save(self, path: Path | None = None) -> None:
+        target = path or self.config_path()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps(asdict(self), indent=2), encoding="utf-8")

@@ -1,0 +1,663 @@
+"""Bottom-right animated cartoon avatar popup notification widget (glass card, particles, spring motion)."""
+
+from __future__ import annotations
+
+import math
+from typing import Callable, Optional
+
+from PySide6.QtCore import (
+    QEasingCurve,
+    QPoint,
+    QPointF,
+    QPropertyAnimation,
+    QRect,
+    QRectF,
+    Qt,
+    QTimer,
+    QVariantAnimation,
+    Signal,
+)
+from PySide6.QtGui import (
+    QColor,
+    QCursor,
+    QLinearGradient,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QRadialGradient,
+)
+from PySide6.QtWidgets import (
+    QApplication,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QPushButton,
+    QVBoxLayout,
+    QWidget,
+)
+
+from dropsort.platform_utils import get_os_name
+from dropsort.ui.avatars import render_cartoon_avatar
+from dropsort.ui.macos_native import configure_macos_floating_popup
+from dropsort.ui.theme import Palette
+
+
+class AnimatedMoodAvatar(QWidget):
+    """Animated cartoon avatar with ambient aura, pulsing halo, and mood particle effects."""
+
+    def __init__(self, avatar_id: str = "fox", mood: str = "happy") -> None:
+        super().__init__()
+        self._avatar_id = avatar_id
+        self._mood = mood
+        self._is_live_stage = False
+        self._phase = 0.0
+        self.setFixedSize(76, 76)
+
+        self._anim = QVariantAnimation(self)
+        self._anim.setStartValue(0.0)
+        self._anim.setEndValue(2.0 * math.pi)
+        self._anim.setDuration(1400)
+        self._anim.setLoopCount(-1)
+        self._anim.valueChanged.connect(self._on_tick)
+
+    def _on_tick(self, val) -> None:
+        self._phase = float(val)
+        self.update()
+
+    def set_state(self, avatar_id: str, mood: str, is_live_stage: bool = False) -> None:
+        self._avatar_id = avatar_id
+        self._mood = mood
+        self._is_live_stage = is_live_stage
+        self._anim.setDuration(1150 if is_live_stage else (1300 if mood == "happy" else 1600))
+        if self.isVisible() and self._anim.state() != QVariantAnimation.State.Running:
+            self._anim.start()
+        self.update()
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        if self._anim.state() != QVariantAnimation.State.Running:
+            self._anim.start()
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        self._anim.stop()
+        super().hideEvent(event)
+
+    def stop(self) -> None:
+        self._anim.stop()
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+
+        cx = self.width() / 2.0
+        cy = self.height() / 2.0
+        pulse = 0.5 + 0.5 * math.sin(self._phase)
+
+        # Ambient radial glow behind avatar
+        if self._is_live_stage:
+            aura_col = QColor("#1680FB")
+        elif self._mood == "coffee":
+            aura_col = QColor("#D97706")
+        elif self._mood == "happy":
+            aura_col = QColor("#10B981")
+        else:
+            aura_col = QColor("#F97316")
+
+        glow = QRadialGradient(cx, cy, 36.0)
+        glow_c1 = QColor(aura_col)
+        glow_c1.setAlpha(int(48 + 26 * pulse))
+        glow_c2 = QColor(aura_col)
+        glow_c2.setAlpha(0)
+        glow.setColorAt(0.0, glow_c1)
+        glow.setColorAt(1.0, glow_c2)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(glow)
+        p.drawEllipse(QPointF(cx, cy), 36.0, 36.0)
+
+        # Mood-specific orbital/halo rings + particles
+        if self._is_live_stage:
+            # Smooth orbital scanner arc
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            ring_col = QColor("#1680FB")
+            ring_col.setAlpha(190)
+            p.setPen(QPen(ring_col, 2.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            arc_rect = QRectF(cx - 30.0, cy - 30.0, 60.0, 60.0)
+            start_deg = (self._phase / (2.0 * math.pi)) * 360.0
+            p.drawArc(arc_rect, int(start_deg * 16), int(125 * 16))
+            rad = math.radians(-start_deg)
+            dot_x = cx + 30.0 * math.cos(rad)
+            dot_y = cy + 30.0 * math.sin(rad)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor("#60A5FA"))
+            p.drawEllipse(QPointF(dot_x, dot_y), 3.0, 3.0)
+        elif self._mood == "coffee":
+            # Warm espresso glow + floating steam/heart motes
+            ripple_t = (self._phase / (2.0 * math.pi)) % 1.0
+            ripple_r = 25.0 + 10.0 * ripple_t
+            ripple_col = QColor("#F59E0B")
+            ripple_col.setAlpha(int(125 * (1.0 - ripple_t)))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.setPen(QPen(ripple_col, 1.7))
+            p.drawEllipse(QPointF(cx, cy), ripple_r, ripple_r)
+
+            coffee_specs = [
+                (0.0, -27.0, "#FBBF24", 2.9),
+                (1.4, 26.0, "#FB7185", 2.8),
+                (2.9, -22.0, "#FDE68A", 2.5),
+                (4.3, 22.0, "#F59E0B", 2.6),
+            ]
+            p.setPen(Qt.PenStyle.NoPen)
+            for offset, base_dx, col_hex, radius in coffee_specs:
+                prog = ((self._phase + offset) / (2.0 * math.pi)) % 1.0
+                px = cx + base_dx + math.sin(prog * 2.0 * math.pi + offset) * 2.8
+                py = cy + 16.0 - prog * 44.0
+                c = QColor(col_hex)
+                c.setAlpha(int(230 * math.sin(prog * math.pi)))
+                p.setBrush(c)
+                p.drawEllipse(QPointF(px, py), radius, radius)
+        elif self._mood == "happy":
+            # Expanding gentle celebration ripple
+            ripple_t = (self._phase / (2.0 * math.pi)) % 1.0
+            ripple_r = 25.0 + 11.0 * ripple_t
+            ripple_col = QColor("#10B981")
+            ripple_col.setAlpha(int(120 * (1.0 - ripple_t)))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.setPen(QPen(ripple_col, 1.6))
+            p.drawEllipse(QPointF(cx, cy), ripple_r, ripple_r)
+
+            # Floating multi-color celebration sparkles
+            confetti_specs = [
+                (0.0, -29.0, "#FBBF24", 3.1),
+                (1.3, 27.0, "#34D399", 2.7),
+                (2.6, -24.0, "#38BDF8", 2.8),
+                (3.9, 25.0, "#FB7185", 2.5),
+                (5.1, -12.0, "#A78BFA", 2.4),
+            ]
+            p.setPen(Qt.PenStyle.NoPen)
+            for offset, base_dx, col_hex, radius in confetti_specs:
+                prog = ((self._phase + offset) / (2.0 * math.pi)) % 1.0
+                px = cx + base_dx + math.sin(prog * 2.0 * math.pi + offset) * 3.0
+                py = cy + 16.0 - prog * 46.0
+                c = QColor(col_hex)
+                c.setAlpha(int(235 * math.sin(prog * math.pi)))
+                p.setBrush(c)
+                p.drawEllipse(QPointF(px, py), radius, radius)
+        else:
+            # Soft pulse + gently falling mist/teardrop motes
+            pulse_col = QColor("#EF4444")
+            pulse_col.setAlpha(int(55 + 45 * pulse))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.setPen(QPen(pulse_col, 1.5))
+            p.drawEllipse(QPointF(cx, cy), 28.0 + pulse * 2.0, 28.0 + pulse * 2.0)
+
+            drop_specs = [
+                (0.2, -25.0, 2.3),
+                (2.1, 25.0, 2.5),
+                (4.0, -17.0, 2.0),
+                (5.2, 19.0, 2.1),
+            ]
+            p.setPen(Qt.PenStyle.NoPen)
+            for offset, base_dx, rad in drop_specs:
+                prog = ((self._phase + offset) / (2.0 * math.pi)) % 1.0
+                px = cx + base_dx
+                py = cy - 22.0 + prog * 44.0
+                c = QColor("#60A5FA")
+                c.setAlpha(int(200 * math.sin(prog * math.pi)))
+                p.setBrush(c)
+                p.drawEllipse(QPointF(px, py), rad * 0.85, rad * 1.25)
+
+        # Avatar sprite transform (playful tilt+bounce when happy, tremor when sad, float when live)
+        sprite_mood = "happy" if self._mood == "coffee" else self._mood
+        pm = render_cartoon_avatar(self._avatar_id, size=54, mood=sprite_mood)
+        dx = 0.0
+        dy = 0.0
+        rot = 0.0
+        if self._is_live_stage:
+            dy = math.sin(self._phase) * 2.5
+        elif self._mood in ("happy", "coffee"):
+            dy = -abs(math.sin(self._phase)) * 5.0
+            rot = math.sin(self._phase) * 4.2
+        elif self._mood == "sad":
+            dx = math.sin(self._phase * 2.2) * 2.2
+            dy = 1.8
+            rot = math.sin(self._phase * 2.2) * 2.0
+
+        p.save()
+        p.translate(cx + dx, cy + dy)
+        if abs(rot) > 0.01:
+            p.rotate(rot)
+        p.drawPixmap(QRectF(-27.0, -27.0, 54.0, 54.0), pm, QRectF(0.0, 0.0, pm.width(), pm.height()))
+        p.restore()
+
+        if self._mood == "coffee":
+            mx, my = cx + 19.0, cy + 18.0
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor("#FFFBEB"))
+            p.drawRoundedRect(QRectF(mx - 8.0, my - 7.0, 15.0, 13.0), 4.0, 4.0)
+            p.setBrush(QColor("#92400E"))
+            p.drawEllipse(QPointF(mx - 0.5, my - 5.8), 6.0, 2.0)
+            p.setPen(QPen(QColor("#D97706"), 1.6))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRoundedRect(QRectF(mx - 8.0, my - 7.0, 15.0, 13.0), 4.0, 4.0)
+            p.drawArc(QRectF(mx + 4.5, my - 4.5, 6.0, 7.0), -90 * 16, 180 * 16)
+        p.end()
+
+
+class _GlassNotificationCard(QFrame):
+    """Floating notification card with custom shadow, mood ambient glow, and live timer bar."""
+
+    def __init__(self, palette: Palette) -> None:
+        super().__init__()
+        self.palette = palette
+        self._mood = "happy"
+        self._is_live_stage = False
+        self._progress = 1.0
+        self._paused = False
+
+    def set_visual_state(self, mood: str, is_live_stage: bool) -> None:
+        self._mood = mood
+        self._is_live_stage = is_live_stage
+        self.update()
+
+    def set_countdown(self, value: float, paused: bool = False) -> None:
+        self._progress = max(0.0, min(1.0, float(value)))
+        self._paused = paused
+        self.update()
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        rect = QRectF(self.rect()).adjusted(6.0, 5.0, -6.0, -9.0)
+        radius = 18.0
+
+        # Soft layered ambient shadow
+        for i, alpha in enumerate((20, 14, 8), start=1):
+            sh = rect.adjusted(-i * 1.1, i * 1.5, i * 1.1, i * 2.2)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(0, 0, 0, alpha if self.palette.name == "light" else alpha + 18))
+            p.drawRoundedRect(sh, radius + i, radius + i)
+
+        # Card body fill clipped cleanly for glow + countdown bar
+        card_path = QPainterPath()
+        card_path.addRoundedRect(rect, radius, radius)
+
+        bg_col = QColor(self.palette.bg_surface)
+        bg_col.setAlpha(248)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(bg_col)
+        p.drawPath(card_path)
+
+        p.save()
+        p.setClipPath(card_path)
+
+        if self._is_live_stage:
+            accent_c1, accent_c2 = QColor("#1680FB"), QColor("#60A5FA")
+        elif self._mood == "coffee":
+            accent_c1, accent_c2 = QColor("#D97706"), QColor("#F59E0B")
+        elif self._mood == "happy":
+            accent_c1, accent_c2 = QColor("#10B981"), QColor("#1680FB")
+        else:
+            accent_c1, accent_c2 = QColor("#F59E0B"), QColor("#EF4444")
+
+        # Subtle radial mood wash near left avatar zone
+        wash = QRadialGradient(rect.left() + 52.0, rect.center().y(), 175.0)
+        w1 = QColor(accent_c1)
+        w1.setAlpha(26 if self.palette.name == "light" else 42)
+        w2 = QColor(accent_c1)
+        w2.setAlpha(0)
+        wash.setColorAt(0.0, w1)
+        wash.setColorAt(1.0, w2)
+        p.setBrush(wash)
+        p.drawRect(rect)
+
+        # Bottom countdown progress ribbon
+        if self._progress > 0.005:
+            bar_h = 2.6
+            bar_y = rect.bottom() - bar_h
+            track_col = QColor(self.palette.border_subtle)
+            p.setBrush(track_col)
+            p.drawRect(QRectF(rect.left(), bar_y, rect.width(), bar_h))
+
+            fill_w = rect.width() * self._progress
+            grad = QLinearGradient(rect.left(), bar_y, rect.left() + max(24.0, fill_w), bar_y)
+            c_left = QColor("#94A3B8") if self._paused else accent_c1
+            c_right = QColor("#CBD5E1") if self._paused else accent_c2
+            grad.setColorAt(0.0, c_left)
+            grad.setColorAt(1.0, c_right)
+            p.setBrush(grad)
+            p.drawRect(QRectF(rect.left(), bar_y, fill_w, bar_h))
+
+        p.restore()
+
+        # Crisp border rim + faint top highlight
+        border_col = QColor(self.palette.border)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(border_col, 1.0))
+        p.drawPath(card_path)
+
+        rim_col = QColor("#FFFFFF")
+        rim_col.setAlpha(135 if self.palette.name == "light" else 24)
+        p.setPen(QPen(rim_col, 1.0))
+        p.drawLine(
+            QPointF(rect.left() + radius, rect.top() + 0.8),
+            QPointF(rect.right() - radius, rect.top() + 0.8),
+        )
+        p.end()
+
+
+class AvatarNotificationWidget(QWidget):
+    """Floating bottom-right desktop notification widget showing animated cartoon avatar."""
+
+    open_app_requested = Signal()
+
+    def __init__(self, palette: Palette) -> None:
+        super().__init__(
+            None,
+            Qt.WindowType.Window
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint,
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self._mac_popup_configured = False
+
+        self.palette = palette
+        self._action_cb: Optional[Callable[[], None]] = None
+        self._persistent = False
+        self._current_duration_ms = 4400
+        self._slide_anim: Optional[QPropertyAnimation] = None
+        self._fade_anim: Optional[QPropertyAnimation] = None
+
+        self._countdown_anim = QVariantAnimation(self)
+        self._countdown_anim.setEasingCurve(QEasingCurve.Type.Linear)
+        self._countdown_anim.valueChanged.connect(self._on_countdown_tick)
+
+        self.setFixedWidth(392)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+
+        self.card = _GlassNotificationCard(palette)
+        self.card.setFrameShape(QFrame.Shape.NoFrame)
+        self.card.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        c_lay = QHBoxLayout(self.card)
+        c_lay.setContentsMargins(18, 16, 16, 18)
+        c_lay.setSpacing(12)
+
+        self.mood_avatar = AnimatedMoodAvatar("fox", "happy")
+        c_lay.addWidget(self.mood_avatar, alignment=Qt.AlignmentFlag.AlignVCenter)
+
+        text_col = QVBoxLayout()
+        text_col.setSpacing(4)
+
+        top_line = QHBoxLayout()
+        top_line.setSpacing(6)
+        self.mood_badge = QLabel("Happy • Organized")
+        top_line.addWidget(self.mood_badge)
+
+        self.timer_state_lbl = QLabel("")
+        top_line.addWidget(self.timer_state_lbl)
+        top_line.addStretch()
+
+        self.close_btn = QPushButton("×")
+        self.close_btn.setFixedSize(22, 22)
+        self.close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.close_btn.setToolTip("Dismiss notification")
+        self.close_btn.clicked.connect(self.dismiss)
+        top_line.addWidget(self.close_btn)
+        text_col.addLayout(top_line)
+
+        self.title_lbl = QLabel("All sorted!")
+        self.title_lbl.setWordWrap(True)
+        text_col.addWidget(self.title_lbl)
+
+        self.body_lbl = QLabel("")
+        self.body_lbl.setWordWrap(True)
+        text_col.addWidget(self.body_lbl)
+
+        btn_line = QHBoxLayout()
+        btn_line.setSpacing(8)
+        self.action_btn = QPushButton("Undo")
+        self.action_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.action_btn.clicked.connect(self._on_action_clicked)
+        self.action_btn.hide()
+        btn_line.addWidget(self.action_btn)
+
+        self.open_btn = QPushButton("Open DropSort")
+        self.open_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.open_btn.clicked.connect(self._on_open_clicked)
+        btn_line.addWidget(self.open_btn)
+        btn_line.addStretch()
+        text_col.addLayout(btn_line)
+
+        c_lay.addLayout(text_col, stretch=1)
+        outer.addWidget(self.card)
+
+        self._dismiss_timer = QTimer(self)
+        self._dismiss_timer.setSingleShot(True)
+        self._dismiss_timer.setInterval(4400)
+        self._dismiss_timer.timeout.connect(self.dismiss)
+
+        self.apply_palette(palette)
+
+    def _on_countdown_tick(self, val) -> None:
+        self.card.set_countdown(float(val), paused=False)
+
+    def apply_palette(self, palette: Palette) -> None:
+        self.palette = palette
+        self.card.palette = palette
+        self.card.update()
+        if self._mac_popup_configured and get_os_name() == "macos":
+            from dropsort.ui.macos_native import sync_macos_appearance
+
+            sync_macos_appearance(int(self.winId()), dark_mode=(palette.name == "dark"))
+        self.title_lbl.setStyleSheet(
+            f"color: {palette.text_primary}; font-size: 13.5px; font-weight: 700; background: transparent;"
+        )
+        self.body_lbl.setStyleSheet(
+            f"color: {palette.text_secondary}; font-size: 12px; background: transparent;"
+        )
+        self.timer_state_lbl.setStyleSheet(
+            f"color: {palette.text_muted}; font-size: 10.5px; font-weight: 500; background: transparent;"
+        )
+        self.close_btn.setStyleSheet(
+            f"QPushButton {{ background: transparent; color: {palette.text_muted}; border: none; "
+            "border-radius: 11px; font-size: 15px; font-weight: 600; padding-bottom: 1px; } "
+            f"QPushButton:hover {{ background-color: {palette.bg_hover}; color: {palette.text_primary}; }}"
+        )
+        self.action_btn.setStyleSheet(
+            f"QPushButton {{ background-color: {palette.bg_pill_active}; color: {palette.text_pill_active}; "
+            "border: none; border-radius: 9px; font-size: 11.5px; font-weight: 600; padding: 4px 11px; } "
+            f"QPushButton:hover {{ background-color: {palette.accent}; color: {palette.accent_text_on}; }}"
+        )
+        self.open_btn.setStyleSheet(
+            f"QPushButton {{ background-color: {palette.bg_surface_alt}; color: {palette.text_primary}; "
+            f"border: 1px solid {palette.border}; border-radius: 9px; font-size: 11.5px; font-weight: 600; padding: 4px 11px; }} "
+            f"QPushButton:hover {{ background-color: {palette.bg_hover}; }}"
+        )
+
+    def _target_geometry(self) -> QRect:
+        screen = None
+        active = QApplication.activeWindow()
+        if active is not None and active.screen() is not None:
+            screen = active.screen()
+        if screen is None:
+            screen = QApplication.screenAt(QCursor.pos())
+        if screen is None:
+            screen = QApplication.primaryScreen()
+        avail = screen.availableGeometry() if screen is not None else QRect(0, 0, 1280, 800)
+        self.adjustSize()
+        w = self.width()
+        h = max(124, self.sizeHint().height())
+        x = avail.right() - w - 16
+        y = avail.bottom() - h - 16
+        return QRect(x, y, w, h)
+
+    def show_notification(
+        self,
+        avatar_id: str,
+        mood: str,
+        title: str,
+        message: str,
+        action_label: str = "",
+        action_cb: Optional[Callable[[], None]] = None,
+        duration_ms: int = 4400,
+        stage_badge: str = "",
+        persistent: bool = False,
+    ) -> None:
+        self._dismiss_timer.stop()
+        self._countdown_anim.stop()
+        if self._fade_anim:
+            self._fade_anim.stop()
+        if self._slide_anim:
+            self._slide_anim.stop()
+
+        self._persistent = bool(persistent)
+        is_live = bool(stage_badge) and mood != "coffee"
+        norm_mood = mood if mood in ("happy", "sad", "coffee") else "happy"
+        self.mood_avatar.set_state(avatar_id, norm_mood, is_live_stage=is_live)
+        self.card.set_visual_state(norm_mood, is_live_stage=is_live)
+
+        if norm_mood == "coffee":
+            self.mood_badge.setText(stage_badge or "Developer Coffee • Brewed!")
+            self.mood_badge.setStyleSheet(
+                "background-color: #FEF3C7; color: #B45309; "
+                "border-radius: 7px; padding: 2px 8px; font-size: 10.5px; font-weight: 700;"
+                if self.palette.name == "light"
+                else "background-color: #3D2B14; color: #FBBF24; "
+                "border-radius: 7px; padding: 2px 8px; font-size: 10.5px; font-weight: 700;"
+            )
+            self.timer_state_lbl.setText("")
+        elif stage_badge:
+            self.mood_badge.setText(stage_badge)
+            self.mood_badge.setStyleSheet(
+                f"background-color: {self.palette.bg_pill_active}; color: {self.palette.text_pill_active}; "
+                "border-radius: 7px; padding: 2px 8px; font-size: 10.5px; font-weight: 700;"
+            )
+            self.timer_state_lbl.setText("Live")
+        elif norm_mood == "happy":
+            self.mood_badge.setText("Happy • Organized")
+            self.mood_badge.setStyleSheet(
+                f"background-color: {self.palette.success_bg}; color: {self.palette.success}; "
+                "border-radius: 7px; padding: 2px 8px; font-size: 10.5px; font-weight: 700;"
+            )
+            self.timer_state_lbl.setText("")
+        else:
+            self.mood_badge.setText("Sad • Needs attention")
+            self.mood_badge.setStyleSheet(
+                f"background-color: {self.palette.warning_bg}; color: {self.palette.warning}; "
+                "border-radius: 7px; padding: 2px 8px; font-size: 10.5px; font-weight: 700;"
+            )
+            self.timer_state_lbl.setText("")
+
+        self.title_lbl.setText(title)
+        self.body_lbl.setText(message)
+        self._action_cb = action_cb
+        if action_cb and action_label:
+            self.action_btn.setText(action_label.replace("&", "&&"))
+            self.action_btn.show()
+        else:
+            self.action_btn.hide()
+
+        was_visible = self.isVisible()
+        target = self._target_geometry()
+        self.setWindowOpacity(1.0)
+        if was_visible:
+            self.setGeometry(target)
+            if get_os_name() == "macos":
+                self._mac_popup_configured = configure_macos_floating_popup(int(self.winId()))
+            self.raise_()
+        else:
+            start_x = target.x()
+            start_y = target.y() + 28
+            self.setGeometry(start_x, start_y, target.width(), target.height())
+            self.show()
+            if get_os_name() == "macos":
+                self._mac_popup_configured = configure_macos_floating_popup(int(self.winId()))
+            self.raise_()
+
+            slide = QPropertyAnimation(self, b"pos", self)
+            slide.setDuration(260)
+            slide.setStartValue(QPoint(start_x, start_y))
+            slide.setEndValue(QPoint(target.x(), target.y()))
+            curve = QEasingCurve(QEasingCurve.Type.OutBack)
+            curve.setOvershoot(1.08)
+            slide.setEasingCurve(curve)
+            self._slide_anim = slide
+            slide.start()
+
+        self._current_duration_ms = 15000 if self._persistent else max(1200, duration_ms)
+        self._dismiss_timer.setInterval(self._current_duration_ms)
+        self._dismiss_timer.start()
+
+        if self._persistent:
+            self.card.set_countdown(1.0, paused=False)
+        else:
+            self._countdown_anim.setDuration(self._current_duration_ms)
+            self._countdown_anim.setStartValue(1.0)
+            self._countdown_anim.setEndValue(0.0)
+            self._countdown_anim.start()
+
+    def dismiss(self) -> None:
+        self._dismiss_timer.stop()
+        self._countdown_anim.stop()
+        if not self.isVisible():
+            self.mood_avatar.stop()
+            return
+        if self._slide_anim:
+            self._slide_anim.stop()
+        cur_pos = self.pos()
+        slide = QPropertyAnimation(self, b"pos", self)
+        slide.setDuration(170)
+        slide.setStartValue(cur_pos)
+        slide.setEndValue(QPoint(cur_pos.x(), cur_pos.y() + 28))
+        slide.setEasingCurve(QEasingCurve.Type.InCubic)
+        slide.finished.connect(self._finish_dismiss)
+        self._slide_anim = slide
+        slide.start()
+
+    def _finish_dismiss(self) -> None:
+        self._countdown_anim.stop()
+        self.mood_avatar.stop()
+        self.hide()
+
+    def enterEvent(self, event) -> None:  # noqa: N802
+        self._dismiss_timer.stop()
+        if self._countdown_anim.state() == QVariantAnimation.State.Running:
+            self._countdown_anim.pause()
+        self.card.set_countdown(self.card._progress, paused=True)
+        if not self._persistent:
+            self.timer_state_lbl.setText("Paused")
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        if self.isVisible() and not self._persistent:
+            remaining_ms = max(600, int(self.card._progress * self._current_duration_ms))
+            self._dismiss_timer.start(remaining_ms)
+            if self._countdown_anim.state() == QVariantAnimation.State.Paused:
+                self._countdown_anim.resume()
+            self.card.set_countdown(self.card._progress, paused=False)
+            self.timer_state_lbl.setText("")
+        super().leaveEvent(event)
+
+    def _on_action_clicked(self) -> None:
+        cb = self._action_cb
+        self._action_cb = None
+        self.dismiss()
+        if cb:
+            cb()
+
+    def _on_open_clicked(self) -> None:
+        self.dismiss()
+        self.open_app_requested.emit()
+
+    def shutdown(self) -> None:
+        self._dismiss_timer.stop()
+        self._countdown_anim.stop()
+        if self._fade_anim:
+            self._fade_anim.stop()
+        if self._slide_anim:
+            self._slide_anim.stop()
+        self.mood_avatar.stop()
+        self.hide()

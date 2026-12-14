@@ -1,0 +1,495 @@
+"""Settings & personalization page builder for DropSort."""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Dict
+
+from PySide6.QtCore import QSize, Qt
+from PySide6.QtWidgets import (
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QPushButton,
+    QScrollArea,
+    QVBoxLayout,
+    QWidget,
+)
+
+from dropsort.ui.avatars import AVATAR_SPECS, render_cartoon_avatar_icon
+from dropsort.ui.widgets import MaterialSwitch, SettingRow
+
+if TYPE_CHECKING:
+    from dropsort.ui.main_window import DropSortMainWindow
+
+
+def build_settings_page(win: DropSortMainWindow) -> QWidget:
+    """Build the scrollable Settings & Personalization page."""
+    page = QWidget()
+    outer = QVBoxLayout(page)
+    outer.setContentsMargins(0, 0, 0, 0)
+    outer.setSpacing(12)
+
+    scroll = QScrollArea()
+    scroll.setWidgetResizable(True)
+    scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+    body = QWidget()
+    body.setObjectName("ScrollContainer")
+    b_lay = QVBoxLayout(body)
+    b_lay.setContentsMargins(0, 4, 8, 16)
+    b_lay.setSpacing(12)
+
+    def _section_hdr(title: str) -> QLabel:
+        lbl = QLabel(title)
+        lbl.setObjectName("SidebarHeading")
+        lbl.setContentsMargins(2, 10, 0, 2)
+        return lbl
+
+    b_lay.addWidget(_section_hdr("SYSTEM HEALTH"))
+    health_sheet = QFrame()
+    health_sheet.setObjectName("SurfaceSheet")
+    h_lay = QHBoxLayout(health_sheet)
+    h_lay.setContentsMargins(20, 16, 20, 16)
+    h_lay.setSpacing(18)
+
+    win.health_folders_lbl = QLabel("Folders: checking…")
+    win.health_autostart_lbl = QLabel("Login: checking…")
+    win.health_search_lbl = QLabel("Content Index: 0")
+    win.health_ocr_lbl = QLabel("OCR: checking…")
+    for cap, hlbl in (
+        ("WATCHED FOLDERS", win.health_folders_lbl),
+        ("OS LOGIN", win.health_autostart_lbl),
+        ("CONTENT MEMORY", win.health_search_lbl),
+        ("OCR ENGINE", win.health_ocr_lbl),
+    ):
+        col_lay = QVBoxLayout()
+        col_lay.setContentsMargins(0, 0, 0, 0)
+        col_lay.setSpacing(4)
+        cap_lbl = QLabel(cap)
+        cap_lbl.setObjectName("SidebarHeading")
+        hlbl.setObjectName("SettingTitle")
+        col_lay.addWidget(cap_lbl)
+        col_lay.addWidget(hlbl)
+        h_lay.addLayout(col_lay, stretch=1)
+
+    health_refresh_btn = QPushButton("Refresh")
+    health_refresh_btn.setObjectName("OutlinedBtn")
+    health_refresh_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+    health_refresh_btn.clicked.connect(win._refresh_system_health)
+    h_lay.addWidget(health_refresh_btn, alignment=Qt.AlignmentFlag.AlignVCenter)
+    b_lay.addWidget(health_sheet)
+
+    b_lay.addWidget(_section_hdr("PROFILE & NOTIFICATIONS"))
+    profile_sheet = QFrame()
+    profile_sheet.setObjectName("SurfaceSheet")
+    p_lay = QVBoxLayout(profile_sheet)
+    p_lay.setContentsMargins(0, 0, 0, 0)
+    p_lay.setSpacing(0)
+
+    win.user_name_input = QLineEdit(win.config.user_name)
+    win.user_name_input.setFixedSize(232, 32)
+    win.user_name_input.setPlaceholderText("Your name")
+    rp1 = SettingRow(
+        "Display name",
+        "Shown in your workspace sidebar and personalized greetings.",
+        win.user_name_input,
+        win.palette,
+    )
+
+    av_ctrl = QWidget()
+    av_h = QHBoxLayout(av_ctrl)
+    av_h.setContentsMargins(0, 0, 0, 0)
+    av_h.setSpacing(6)
+    win._settings_avatar_btns = {}
+    for aid, label, _bg in AVATAR_SPECS:
+        abtn = QPushButton()
+        abtn.setFixedSize(34, 34)
+        abtn.setIconSize(QSize(26, 26))
+        abtn.setIcon(render_cartoon_avatar_icon(aid, size=26))
+        abtn.setToolTip(label)
+        abtn.setCursor(Qt.CursorShape.PointingHandCursor)
+        abtn.clicked.connect(lambda _c=False, a=aid: win._set_profile_avatar(a))
+        win._settings_avatar_btns[aid] = abtn
+        av_h.addWidget(abtn)
+    rp2 = SettingRow(
+        "Cartoon avatar",
+        "Pick an illustrated avatar for your DropSort profile.",
+        av_ctrl,
+        win.palette,
+    )
+
+    pop_ctrl = QWidget()
+    pop_h = QHBoxLayout(pop_ctrl)
+    pop_h.setContentsMargins(0, 0, 0, 0)
+    pop_h.setSpacing(8)
+    test_happy_btn = QPushButton("Test Happy")
+    test_happy_btn.setObjectName("OutlinedBtn")
+    test_happy_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+    test_happy_btn.clicked.connect(
+        lambda: win._show_avatar_popup(
+            "happy",
+            f"All sorted{', ' + win.config.user_name.strip() if win.config.user_name.strip() else ''}!",
+            "Moved 3 new downloads into Screenshots, PDFs/Invoices, and Images.",
+            action_label="Undo",
+            action_cb=lambda: win._show_toast("Preview action: Undo clicked"),
+            force=True,
+        )
+    )
+    test_sad_btn = QPushButton("Test Sad")
+    test_sad_btn.setObjectName("OutlinedBtn")
+    test_sad_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+    test_sad_btn.clicked.connect(
+        lambda: win._show_avatar_popup(
+            "sad",
+            "Couldn't move Invoice_Q4.pdf",
+            "File is still open in another app — DropSort left it safely in Downloads.",
+            action_label="Retry",
+            action_cb=lambda: win._organize_now(),
+            force=True,
+        )
+    )
+    win.sw_popup_widget = MaterialSwitch(win.config.show_popup_widget, win.palette)
+    win.sw_popup_widget.toggled.connect(lambda _v: win._save_settings(toast_text="Popup widget updated"))
+    pop_h.addWidget(test_happy_btn)
+    pop_h.addWidget(test_sad_btn)
+    pop_h.addWidget(win.sw_popup_widget)
+    rp3 = SettingRow(
+        "Bottom-right avatar popup",
+        "Shows happy celebration or sad error alert in the corner, then auto-closes.",
+        pop_ctrl,
+        win.palette,
+    )
+
+    coffee_ctrl = QWidget()
+    coffee_h = QHBoxLayout(coffee_ctrl)
+    coffee_h.setContentsMargins(0, 0, 0, 0)
+    coffee_h.setSpacing(8)
+    win.settings_coffee_lbl = QLabel(f"{max(0, int(win.config.coffee_count))} brewed today")
+    win.settings_coffee_lbl.setObjectName("SettingDesc")
+    win.coffee_url_input = QLineEdit(win.config.coffee_url)
+    win.coffee_url_input.setFixedSize(164, 32)
+    win.coffee_url_input.setPlaceholderText("Sponsor URL (optional)")
+    coffee_open_btn = QPushButton("Open studio")
+    coffee_open_btn.setObjectName("OutlinedBtn")
+    coffee_open_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+    coffee_open_btn.clicked.connect(win._open_coffee_studio)
+    coffee_h.addWidget(win.settings_coffee_lbl)
+    coffee_h.addWidget(win.coffee_url_input)
+    coffee_h.addWidget(coffee_open_btn)
+    rp4 = SettingRow(
+        "Support DropSort",
+        "Gift a coffee, watch the studio diorama break, and track today's coffees (resets daily).",
+        coffee_ctrl,
+        win.palette,
+        is_last=True,
+    )
+
+    for row in (rp1, rp2, rp3, rp4):
+        p_lay.addWidget(row)
+        win._setting_rows.append(row)
+    win._switches.append(win.sw_popup_widget)
+    b_lay.addWidget(profile_sheet)
+
+    b_lay.addWidget(_section_hdr("ORGANIZATION & STARTUP"))
+    general_sheet = QFrame()
+    general_sheet.setObjectName("SurfaceSheet")
+    g_lay = QVBoxLayout(general_sheet)
+    g_lay.setContentsMargins(0, 0, 0, 0)
+    g_lay.setSpacing(0)
+
+    dir_ctrl = QWidget()
+    dir_h = QHBoxLayout(dir_ctrl)
+    dir_h.setContentsMargins(0, 0, 0, 0)
+    dir_h.setSpacing(10)
+    win.watch_dirs_summary = QLabel(win._format_watch_dirs_summary())
+    win.watch_dirs_summary.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+    choose_dirs_btn = QPushButton("Choose folders")
+    choose_dirs_btn.setObjectName("OutlinedBtn")
+    choose_dirs_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+    choose_dirs_btn.clicked.connect(win._reopen_folder_picker)
+    dir_h.addWidget(win.watch_dirs_summary)
+    dir_h.addWidget(choose_dirs_btn)
+    r1 = SettingRow("Watched folders", "DropSort monitors and organizes all selected folders.", dir_ctrl, win.palette)
+
+    win.sw_auto_watch = MaterialSwitch(win.config.auto_watch, win.palette)
+    r2 = SettingRow("Auto-sort in background", "Watch for new files and organize them automatically.", win.sw_auto_watch, win.palette)
+
+    win.sw_safe_mode = MaterialSwitch(win.config.safe_desktop_documents_mode, win.palette)
+    r_safe = SettingRow("Safe mode for Desktop & Documents", "Leave personal notes and code untouched on Desktop & Documents while sorting media, PDFs, and installers.", win.sw_safe_mode, win.palette)
+
+    win.sw_smart_rename = MaterialSwitch(win.config.smart_pdf_rename, win.palette)
+    r_ren = SettingRow("Smart PDF filename cleanup", "Rename generic downloads like 'document(1).pdf' using the PDF title when available.", win.sw_smart_rename, win.palette)
+
+    win.sw_startup_org = MaterialSwitch(win.config.organize_on_startup, win.palette)
+    r3 = SettingRow("Organize on launch", "Automatically sort pending files when DropSort opens.", win.sw_startup_org, win.palette)
+
+    autostart_ctrl = QWidget()
+    autostart_h = QHBoxLayout(autostart_ctrl)
+    autostart_h.setContentsMargins(0, 0, 0, 0)
+    autostart_h.setSpacing(10)
+    win.autostart_status_lbl = QLabel("")
+    win.autostart_status_lbl.setObjectName("SettingDesc")
+    win.autostart_status_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+    win.autostart_repair_btn = QPushButton("Repair")
+    win.autostart_repair_btn.setObjectName("OutlinedBtn")
+    win.autostart_repair_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+    win.autostart_repair_btn.setVisible(False)
+    win.autostart_repair_btn.clicked.connect(win._repair_autostart)
+    win.sw_autostart = MaterialSwitch(win.config.start_at_login, win.palette)
+    autostart_h.addWidget(win.autostart_status_lbl)
+    autostart_h.addWidget(win.autostart_repair_btn)
+    autostart_h.addWidget(win.sw_autostart)
+    r4 = SettingRow("Start at OS login", "Launch silently in your menu bar / tray when your computer starts.", autostart_ctrl, win.palette)
+
+    win.dup_combo = win._make_combo()
+    win.dup_combo.setFixedWidth(232)
+    win.dup_combo.addItem("Rename safely (file (2).ext)", "rename")
+    win.dup_combo.addItem("Skip exact SHA-256 duplicates", "skip_exact")
+    idx = win.dup_combo.findData(win.config.duplicate_policy)
+    if idx >= 0:
+        win.dup_combo.setCurrentIndex(idx)
+    r5 = SettingRow("Duplicate files", "Choose how matching filenames in destination folders are handled.", win.dup_combo, win.palette)
+
+    win.theme_combo = win._make_combo()
+    win.theme_combo.setFixedWidth(232)
+    win.theme_combo.addItem("Light (Apple Bright)", "light")
+    win.theme_combo.addItem("Dark (Obsidian)", "dark")
+    t_idx = win.theme_combo.findData(win.config.theme)
+    if t_idx >= 0:
+        win.theme_combo.setCurrentIndex(t_idx)
+    r6 = SettingRow("Appearance", "Adapts cleanly to macOS, Windows 11, and Linux.", win.theme_combo, win.palette)
+
+    ign_ctrl = QWidget()
+    ign_h = QHBoxLayout(ign_ctrl)
+    ign_h.setContentsMargins(0, 0, 0, 0)
+    ign_h.setSpacing(10)
+    win.ignored_lbl = QLabel(f"{len(win.config.ignore_filenames)} ignored")
+    win.ignored_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+    clear_ign_btn = QPushButton("Clear")
+    clear_ign_btn.setObjectName("OutlinedBtn")
+    clear_ign_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+    clear_ign_btn.clicked.connect(win._clear_ignored_files)
+    ign_h.addWidget(win.ignored_lbl)
+    ign_h.addWidget(clear_ign_btn)
+    r_ign = SettingRow("Ignored files", "Files ignored from Preview are skipped during sorting.", ign_ctrl, win.palette, is_last=True)
+
+    for row in (r1, r2, r_safe, r_ren, r3, r4, r5, r6, r_ign):
+        g_lay.addWidget(row)
+        win._setting_rows.append(row)
+    win._switches.extend([
+        win.sw_auto_watch,
+        win.sw_safe_mode,
+        win.sw_smart_rename,
+        win.sw_startup_org,
+        win.sw_autostart,
+    ])
+    b_lay.addWidget(general_sheet)
+
+    b_lay.addWidget(_section_hdr("PDF AI & OCR"))
+    ai_sheet = QFrame()
+    ai_sheet.setObjectName("SurfaceSheet")
+    a_lay = QVBoxLayout(ai_sheet)
+    a_lay.setContentsMargins(0, 0, 0, 0)
+    a_lay.setSpacing(0)
+
+    win.sw_ocr = MaterialSwitch(win.config.use_ocr_fallback, win.palette)
+    ra1 = SettingRow("OCR for scanned PDFs", "Use open-source Tesseract OCR when a PDF has no embedded text.", win.sw_ocr, win.palette)
+
+    win.sw_ollama = MaterialSwitch(win.config.use_ollama_fallback, win.palette)
+    ra2 = SettingRow("Local Ollama AI fallback", "Use an offline Ollama model when keyword rules are uncertain.", win.sw_ollama, win.palette)
+
+    ol_ctrl = QWidget()
+    ol_h = QHBoxLayout(ol_ctrl)
+    ol_h.setContentsMargins(0, 0, 0, 0)
+    ol_h.setSpacing(8)
+    win.ollama_url_input = QLineEdit(win.config.ollama_url)
+    win.ollama_url_input.setFixedSize(176, 32)
+    win.ollama_model_input = QLineEdit(win.config.ollama_model)
+    win.ollama_model_input.setFixedSize(104, 32)
+    test_ol_btn = QPushButton("Test")
+    test_ol_btn.setObjectName("OutlinedBtn")
+    test_ol_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+    test_ol_btn.clicked.connect(win._test_ollama)
+    ol_h.addWidget(win.ollama_url_input)
+    ol_h.addWidget(win.ollama_model_input)
+    ol_h.addWidget(test_ol_btn)
+    ra3 = SettingRow("Ollama endpoint & model", "Local server URL and model name (e.g. llama3.2).", ol_ctrl, win.palette, is_last=True)
+
+    for row in (ra1, ra2, ra3):
+        a_lay.addWidget(row)
+        win._setting_rows.append(row)
+    win._switches.extend([win.sw_ocr, win.sw_ollama])
+    b_lay.addWidget(ai_sheet)
+
+    b_lay.addWidget(_section_hdr("MAINTENANCE & SAFETY"))
+    tools_sheet = QFrame()
+    tools_sheet.setObjectName("SurfaceSheet")
+    t_lay = QVBoxLayout(tools_sheet)
+    t_lay.setContentsMargins(0, 0, 0, 0)
+    t_lay.setSpacing(0)
+
+    smart_btn = QPushButton("Create Smart Folder")
+    smart_btn.setObjectName("OutlinedBtn")
+    smart_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+    smart_btn.clicked.connect(win._create_smart_folder)
+    rt1 = SettingRow(
+        "Latest Smart Folder",
+        "Create a native Finder / Explorer view showing recently sorted files newest first.",
+        smart_btn,
+        win.palette,
+    )
+
+    win.installer_clean_combo = win._make_combo()
+    win.installer_clean_combo.setFixedWidth(232)
+    win.installer_clean_combo.addItem("Manual only", 0)
+    win.installer_clean_combo.addItem("Ask on launch (30d+ old)", 30)
+    win.installer_clean_combo.addItem("Ask on launch (60d+ old)", 60)
+    c_idx = win.installer_clean_combo.findData(win.config.auto_clean_installers_days)
+    if c_idx >= 0:
+        win.installer_clean_combo.setCurrentIndex(c_idx)
+    rt2 = SettingRow(
+        "Old installer prompt",
+        "Checks Tools & Installers on launch and asks permission before sending old files to Trash.",
+        win.installer_clean_combo,
+        win.palette,
+    )
+
+    clean_now_btn = QPushButton("Review 30d+ installers")
+    clean_now_btn.setObjectName("OutlinedBtn")
+    clean_now_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+    clean_now_btn.clicked.connect(win._clean_installers_now)
+    rt3 = SettingRow(
+        "Safe Trash hygiene (no permanent delete)",
+        "Never deletes anything automatically or permanently — approved items go to OS Trash.",
+        clean_now_btn,
+        win.palette,
+    )
+
+    dup_btn = QPushButton("Scan duplicates")
+    dup_btn.setObjectName("OutlinedBtn")
+    dup_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+    dup_btn.clicked.connect(win._review_global_duplicates)
+    rt4 = SettingRow(
+        "Duplicate Radar",
+        "Find exact SHA-256 duplicate copies across sorted folders and safely move extras to OS Trash.",
+        dup_btn,
+        win.palette,
+        is_last=True,
+    )
+
+    for row in (rt1, rt2, rt3, rt4):
+        t_lay.addWidget(row)
+        win._setting_rows.append(row)
+    b_lay.addWidget(tools_sheet)
+
+    b_lay.addWidget(_section_hdr("CUSTOM PATHS & THRESHOLDS"))
+    custom_sheet = QFrame()
+    custom_sheet.setObjectName("SurfaceSheet")
+    c_lay = QVBoxLayout(custom_sheet)
+    c_lay.setContentsMargins(0, 0, 0, 0)
+    c_lay.setSpacing(0)
+
+    win.confirm_thresh_combo = win._make_combo()
+    win.confirm_thresh_combo.setFixedWidth(232)
+    win.confirm_thresh_combo.addItem("Always ask before organizing", 1)
+    win.confirm_thresh_combo.addItem("Ask for 10+ files", 10)
+    win.confirm_thresh_combo.addItem("Ask for 15+ files", 15)
+    win.confirm_thresh_combo.addItem("Ask for 25+ files", 25)
+    win.confirm_thresh_combo.addItem("Ask for 50+ files", 50)
+    ct_idx = win.confirm_thresh_combo.findData(win.config.confirm_large_batch_threshold)
+    if ct_idx >= 0:
+        win.confirm_thresh_combo.setCurrentIndex(ct_idx)
+    rc1 = SettingRow(
+        "Batch confirmation threshold",
+        "Ask confirmation before organizing batches above this size.",
+        win.confirm_thresh_combo,
+        win.palette,
+    )
+
+    win.screenshots_dir_input = QLineEdit(win.config.screenshots_folder)
+    win.screenshots_dir_input.setFixedSize(210, 32)
+    rc2 = SettingRow(
+        "Screenshots folder name",
+        "Destination folder created for detected screen captures.",
+        win.screenshots_dir_input,
+        win.palette,
+    )
+
+    win.pdfs_dir_input = QLineEdit(win.config.pdfs_folder)
+    win.pdfs_dir_input.setFixedSize(210, 32)
+    rc3 = SettingRow(
+        "PDFs folder name",
+        "Root folder holding content-sorted PDF subfolders.",
+        win.pdfs_dir_input,
+        win.palette,
+    )
+
+    win.other_dir_input = QLineEdit(win.config.other_folder)
+    win.other_dir_input.setFixedSize(210, 32)
+    win.other_dir_input.setPlaceholderText("Leave empty to keep in root")
+    rc4 = SettingRow(
+        "Unmatched files folder",
+        "Optional folder for unrecognized extensions (blank leaves them untouched).",
+        win.other_dir_input,
+        win.palette,
+    )
+
+    win.ignore_patterns_input = QLineEdit(", ".join(win.config.ignore_filenames))
+    win.ignore_patterns_input.setFixedSize(232, 32)
+    win.ignore_patterns_input.setPlaceholderText("e.g. *.tmp, *draft*")
+    rc5 = SettingRow(
+        "Ignore filename patterns",
+        "Comma-separated filenames or wildcards skipped across all folders.",
+        win.ignore_patterns_input,
+        win.palette,
+        is_last=True,
+    )
+
+    for row in (rc1, rc2, rc3, rc4, rc5):
+        c_lay.addWidget(row)
+        win._setting_rows.append(row)
+    b_lay.addWidget(custom_sheet)
+
+    b_lay.addWidget(_section_hdr("KEYBOARD SHORTCUTS"))
+    sc_sheet = QFrame()
+    sc_sheet.setObjectName("SurfaceSheet")
+    sc_lay = QHBoxLayout(sc_sheet)
+    sc_lay.setContentsMargins(18, 12, 18, 12)
+    sc_lbl = QLabel(
+        "⌘O  Organize now   •   ⌘F  Search filenames & PDF contents   •   "
+        "⌘Z  Undo last move   •   ⌘\\  Toggle sidebar   •   Space  Quick Look"
+    )
+    sc_lbl.setObjectName("SettingDesc")
+    sc_lbl.setWordWrap(True)
+    sc_lay.addWidget(sc_lbl)
+    b_lay.addWidget(sc_sheet)
+    b_lay.addStretch()
+
+    scroll.setWidget(body)
+    outer.addWidget(scroll, stretch=1)
+
+    # Auto-save all settings immediately on interaction
+    win.sw_auto_watch.toggled.connect(lambda _v: win._save_settings(toast_text="Auto-sort updated"))
+    win.sw_safe_mode.toggled.connect(lambda _v: win._save_settings(toast_text="Safe mode updated"))
+    win.sw_smart_rename.toggled.connect(lambda _v: win._save_settings(toast_text="Smart PDF rename updated"))
+    win.sw_startup_org.toggled.connect(lambda _v: win._save_settings(toast_text="Launch preference updated"))
+    win.sw_autostart.toggled.connect(lambda _v: win._save_settings(toast_text="Login startup updated"))
+    win.sw_ocr.toggled.connect(lambda _v: win._save_settings(toast_text="OCR preference updated"))
+    win.sw_ollama.toggled.connect(lambda _v: win._save_settings(toast_text="Ollama fallback updated"))
+    win.dup_combo.activated.connect(lambda _i: win._save_settings(toast_text="Duplicate policy updated"))
+    win.theme_combo.activated.connect(lambda _i: win._save_settings(toast_text="Theme updated"))
+    win.installer_clean_combo.activated.connect(
+        lambda _i: win._save_settings(toast_text="Installer cleanup updated")
+    )
+    win.confirm_thresh_combo.activated.connect(
+        lambda _i: win._save_settings(toast_text="Confirmation threshold updated")
+    )
+    win.ollama_url_input.editingFinished.connect(lambda: win._save_settings(toast_text="Ollama URL saved"))
+    win.ollama_model_input.editingFinished.connect(lambda: win._save_settings(toast_text="Ollama model saved"))
+    win.screenshots_dir_input.editingFinished.connect(lambda: win._save_settings(toast_text="Folder name updated"))
+    win.pdfs_dir_input.editingFinished.connect(lambda: win._save_settings(toast_text="Folder name updated"))
+    win.other_dir_input.editingFinished.connect(lambda: win._save_settings(toast_text="Unmatched folder updated"))
+    win.ignore_patterns_input.editingFinished.connect(lambda: win._save_settings(toast_text="Ignore patterns saved"))
+    win.user_name_input.editingFinished.connect(lambda: win._save_settings(toast_text="Profile name updated"))
+    win.coffee_url_input.editingFinished.connect(lambda: win._save_settings(toast_text="Support link saved"))
+    return page
