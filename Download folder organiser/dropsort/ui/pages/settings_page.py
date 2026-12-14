@@ -285,7 +285,7 @@ def build_settings_page(win: DropSortMainWindow) -> QWidget:
     ])
     b_lay.addWidget(general_sheet)
 
-    b_lay.addWidget(_section_hdr("PDF AI & OCR"))
+    b_lay.addWidget(_section_hdr("LOCAL AI, NESTING & OCR"))
     ai_sheet = QFrame()
     ai_sheet.setObjectName("SurfaceSheet")
     a_lay = QVBoxLayout(ai_sheet)
@@ -297,6 +297,37 @@ def build_settings_page(win: DropSortMainWindow) -> QWidget:
 
     win.sw_ollama = MaterialSwitch(win.config.use_ollama_fallback, win.palette)
     ra2 = SettingRow("Local Ollama AI fallback", "Use an offline Ollama model when keyword rules are uncertain.", win.sw_ollama, win.palette)
+
+    win.sw_ai_nesting = MaterialSwitch(win.config.ai_smart_nesting, win.palette)
+    ra_nest = SettingRow(
+        "Smart AI nested sorting",
+        "Use local Ollama AI to route PDFs, docs, archives & OCR screenshots into multi-level nested folders.",
+        win.sw_ai_nesting,
+        win.palette,
+    )
+
+    win.ai_depth_combo = win._make_combo()
+    win.ai_depth_combo.setFixedWidth(232)
+    win.ai_depth_combo.addItem("2 levels (Category / Topic)", 2)
+    win.ai_depth_combo.addItem("3 levels (Category / Topic / Subtopic)", 3)
+    win.ai_depth_combo.addItem("4 levels (Category / Topic / Subtopic / Year)", 4)
+    d_idx = win.ai_depth_combo.findData(win.config.ai_max_depth)
+    if d_idx >= 0:
+        win.ai_depth_combo.setCurrentIndex(d_idx)
+    ra_depth = SettingRow(
+        "Nested folder depth",
+        "Maximum subfolder depth local AI can create or reuse.",
+        win.ai_depth_combo,
+        win.palette,
+    )
+
+    win.sw_ai_rename = MaterialSwitch(win.config.ai_smart_rename, win.palette)
+    ra_ren = SettingRow(
+        "AI smart filename cleanup",
+        "Let local Ollama propose readable, dated filenames for messy downloads.",
+        win.sw_ai_rename,
+        win.palette,
+    )
 
     ol_ctrl = QWidget()
     ol_h = QHBoxLayout(ol_ctrl)
@@ -313,12 +344,24 @@ def build_settings_page(win: DropSortMainWindow) -> QWidget:
     ol_h.addWidget(win.ollama_url_input)
     ol_h.addWidget(win.ollama_model_input)
     ol_h.addWidget(test_ol_btn)
-    ra3 = SettingRow("Ollama endpoint & model", "Local server URL and model name (e.g. llama3.2).", ol_ctrl, win.palette, is_last=True)
+    ra3 = SettingRow("Ollama endpoint & model", "Local server URL and model name (e.g. llama3.2).", ol_ctrl, win.palette)
 
-    for row in (ra1, ra2, ra3):
+    ai_reorg_btn = QPushButton("Reorganize folder…")
+    ai_reorg_btn.setObjectName("OutlinedBtn")
+    ai_reorg_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+    ai_reorg_btn.clicked.connect(win._ai_reorganize_folder_dialog)
+    ra4 = SettingRow(
+        "AI folder reorganizer",
+        "Analyze a cluttered folder with local Ollama and preview a clean nested folder plan.",
+        ai_reorg_btn,
+        win.palette,
+        is_last=True,
+    )
+
+    for row in (ra1, ra2, ra_nest, ra_depth, ra_ren, ra3, ra4):
         a_lay.addWidget(row)
         win._setting_rows.append(row)
-    win._switches.extend([win.sw_ocr, win.sw_ollama])
+    win._switches.extend([win.sw_ocr, win.sw_ollama, win.sw_ai_nesting, win.sw_ai_rename])
     b_lay.addWidget(ai_sheet)
 
     b_lay.addWidget(_section_hdr("MAINTENANCE & SAFETY"))
@@ -476,6 +519,9 @@ def build_settings_page(win: DropSortMainWindow) -> QWidget:
     win.sw_autostart.toggled.connect(lambda _v: win._save_settings(toast_text="Login startup updated"))
     win.sw_ocr.toggled.connect(lambda _v: win._save_settings(toast_text="OCR preference updated"))
     win.sw_ollama.toggled.connect(lambda _v: win._save_settings(toast_text="Ollama fallback updated"))
+    win.sw_ai_nesting.toggled.connect(lambda _v: win._save_settings(toast_text="Smart AI nesting updated"))
+    win.sw_ai_rename.toggled.connect(lambda _v: win._save_settings(toast_text="AI smart rename updated"))
+    win.ai_depth_combo.activated.connect(lambda _i: win._save_settings(toast_text="Nested folder depth updated"))
     win.dup_combo.activated.connect(lambda _i: win._save_settings(toast_text="Duplicate policy updated"))
     win.theme_combo.activated.connect(lambda _i: win._save_settings(toast_text="Theme updated"))
     win.installer_clean_combo.activated.connect(

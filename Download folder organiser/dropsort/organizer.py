@@ -9,11 +9,18 @@ import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, List, Optional, Tuple, TypeVar
+from typing import Callable, Dict, List, Optional, Tuple, TypeVar
 
-from dropsort.classifier import ClassificationResult, classify_file, is_ignorable_file
+from dropsort.ai_sorter import (
+    _SKIP_DIR_NAMES,
+    classify_with_ollama_structured,
+    discover_existing_folders,
+    extract_file_ai_context,
+    propose_folder_taxonomy_with_ollama,
+)
+from dropsort.classifier import ClassificationResult, _combine_content_signals, classify_file, is_ignorable_file
 from dropsort.config import DropSortConfig
-from dropsort.platform_utils import move_to_trash
+from dropsort.platform_utils import get_download_origin_domains, move_to_trash
 from dropsort.storage import HistoryStore, MoveRecord
 
 _T = TypeVar("_T")
@@ -144,7 +151,12 @@ class Organizer:
                 unique.append(p)
         return unique
 
-    def plan_file(self, path: Path, target_root: Optional[Path] = None) -> Optional[MovePlan]:
+    def plan_file(
+        self,
+        path: Path,
+        target_root: Optional[Path] = None,
+        existing_folders: Optional[List[str]] = None,
+    ) -> Optional[MovePlan]:
         """Compute where a file would move without changing the filesystem."""
         if is_ignorable_file(path, self.config):
             return None
@@ -162,7 +174,16 @@ class Organizer:
         if matched_root is None:
             return None
 
-        classification = classify_file(path, self.config)
+        folders_hint = existing_folders
+        if folders_hint is None and self.config.ai_smart_nesting:
+            folders_hint = discover_existing_folders(matched_root, max_depth=self.config.ai_max_depth)
+
+        classification = classify_file(
+            path,
+            self.config,
+            existing_folders=folders_hint,
+            store=self.store,
+        )
         if not classification:
             return None
 
@@ -200,21 +221,149 @@ class Organizer:
         progress_cb: Optional[Callable[[int, int, str], None]] = None,
     ) -> List[MovePlan]:
         """Scan all configured watch_dirs and return plans sorted newest modified first."""
-        entries: List[Path] = []
+        entries: List[Tuple[Path, Path]] = []
+        folder_hints: Dict[str, List[str]] = {}
         for root in self.watch_dirs:
             if root.exists():
-                entries.extend(e for e in root.iterdir() if not e.is_dir())
+                if self.config.ai_smart_nesting:
+                    folder_hints[str(root)] = discover_existing_folders(
+                        root, max_depth=self.config.ai_max_depth
+                    )
+                for e in root.iterdir():
+                    if not e.is_dir():
+                        entries.append((e, root))
         if not entries:
             return []
 
         total = len(entries)
         plans: List[MovePlan] = []
-        for idx, entry in enumerate(entries, start=1):
+        for idx, (entry, root) in enumerate(entries, start=1):
             if progress_cb:
                 progress_cb(idx, total, entry.name)
-            plan = self.plan_file(entry)
+            plan = self.plan_file(
+                entry,
+                target_root=root,
+                existing_folders=folder_hints.get(str(root)),
+            )
             if plan:
                 plans.append(plan)
+
+        plans.sort(key=lambda p: p.mtime, reverse=True)
+        return plans
+
+    def plan_ai_folder_reorganization(
+        self,
+        folder: Path,
+        progress_cb: Optional[Callable[[int, int, str], None]] = None,
+        max_files: int = 120,
+    ) -> List[MovePlan]:
+        """Recursively analyze a cluttered folder with local Ollama and propose nested MovePlans."""
+        target = Path(folder).expanduser()
+        if not target.exists() or not target.is_dir():
+            return []
+
+        files: List[Path] = []
+        for item in sorted(target.rglob("*"), key=lambda p: p.name.lower()):
+            if any(
+                part.startswith(".") or part.lower() in _SKIP_DIR_NAMES or part.lower().endswith(".app")
+                for part in item.relative_to(target).parts[:-1]
+            ):
+                continue
+            if item.is_file() and not is_ignorable_file(item, self.config):
+                files.append(item)
+                if len(files) >= max_files:
+                    break
+
+        if not files:
+            return []
+
+        existing_folders = discover_existing_folders(target, max_depth=self.config.ai_max_depth)
+        contexts: Dict[Path, Tuple[str, str, List[str]]] = {}
+        summaries: List[Dict[str, str]] = []
+        total = len(files)
+
+        for idx, fpath in enumerate(files, start=1):
+            if progress_cb:
+                progress_cb(idx, total * 2, f"Inspecting {fpath.name}")
+            kind, excerpt = extract_file_ai_context(fpath, use_ocr=self.config.use_ocr_fallback)
+            domains = get_download_origin_domains(fpath)
+            contexts[fpath] = (kind, excerpt, domains)
+            summaries.append(
+                {
+                    "name": fpath.name,
+                    "kind": kind,
+                    "domain": ", ".join(domains),
+                    "excerpt": excerpt[:260],
+                }
+            )
+
+        taxonomy = propose_folder_taxonomy_with_ollama(
+            summaries,
+            self.config,
+            existing_folders=existing_folders,
+        )
+
+        plans: List[MovePlan] = []
+        for idx, fpath in enumerate(files, start=1):
+            if progress_cb:
+                progress_cb(total + idx, total * 2, f"Planning {fpath.name}")
+            kind, excerpt, domains = contexts[fpath]
+            decision, _ = classify_with_ollama_structured(
+                path=fpath,
+                config=self.config,
+                existing_folders=taxonomy,
+                domains=domains,
+                context_override=(kind, excerpt),
+                store=self.store,
+            )
+            classification: Optional[ClassificationResult] = None
+            if decision is not None:
+                classification = ClassificationResult(
+                    category=decision.category,
+                    subcategory=decision.subcategory,
+                    relative_folder=Path(decision.relative_folder),
+                    method="ollama-nested",
+                    confidence=decision.confidence,
+                    reason=decision.reason,
+                    suggested_name=decision.suggested_name,
+                    content_text=_combine_content_signals(excerpt, domains),
+                )
+            else:
+                classification = classify_file(
+                    fpath,
+                    self.config,
+                    existing_folders=taxonomy,
+                    store=self.store,
+                )
+
+            if classification is None:
+                continue
+
+            dest_dir = target / classification.relative_folder
+            target_name = classification.suggested_name or fpath.name
+            try:
+                if fpath.parent.resolve() == dest_dir.resolve() and target_name == fpath.name:
+                    continue
+            except OSError:
+                pass
+
+            dest_path = unique_destination_path(dest_dir, target_name)
+            try:
+                st = fpath.stat()
+                fsize, fmtime = st.st_size, st.st_mtime
+            except OSError:
+                fsize, fmtime = 0, 0.0
+
+            plans.append(
+                MovePlan(
+                    source_path=fpath,
+                    dest_path=dest_path,
+                    classification=classification,
+                    file_size=fsize,
+                    mtime=fmtime,
+                    is_exact_duplicate=False,
+                )
+            )
 
         plans.sort(key=lambda p: p.mtime, reverse=True)
         return plans

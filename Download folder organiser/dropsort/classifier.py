@@ -10,8 +10,14 @@ from typing import Dict, List, Optional, Tuple
 
 from PIL import Image
 
+from dropsort.ai_sorter import classify_with_ollama_structured, extract_file_ai_context
 from dropsort.config import DropSortConfig
-from dropsort.pdf_analyzer import classify_pdf, extract_image_text_with_ocr, score_pdf_rules
+from dropsort.pdf_analyzer import (
+    classify_pdf,
+    extract_image_text_with_ocr,
+    suggest_clean_pdf_filename,
+    score_pdf_rules,
+)
 from dropsort.platform_utils import get_download_origin_domains, is_macos_screen_capture
 
 SCREENSHOT_SOFTWARE_HINTS = (
@@ -369,15 +375,74 @@ def preview_filename_route(filename: str, config: DropSortConfig) -> Optional[Cl
     return _classify_non_pdf(pseudo_path, config, allow_disk_metadata=False)
 
 
-def classify_file(path: Path, config: DropSortConfig) -> Optional[ClassificationResult]:
+def _try_ai_nested_classification(
+    path: Path,
+    config: DropSortConfig,
+    existing_folders: Optional[List[str]] = None,
+    domains: Optional[List[str]] = None,
+    context_override: Optional[Tuple[str, str]] = None,
+    skip_categories: Optional[set] = None,
+    store=None,
+) -> Optional[ClassificationResult]:
+    """Attempt structured local AI nested classification when ai_smart_nesting is enabled."""
+    if not config.ai_smart_nesting:
+        return None
+    decision, excerpt = classify_with_ollama_structured(
+        path=path,
+        config=config,
+        existing_folders=existing_folders,
+        domains=domains,
+        context_override=context_override,
+        store=store,
+    )
+    if decision is None:
+        return None
+    if decision.confidence < float(config.ai_confidence_threshold):
+        return None
+    if skip_categories and decision.category in skip_categories:
+        return None
+    return ClassificationResult(
+        category=decision.category,
+        subcategory=decision.subcategory,
+        relative_folder=Path(decision.relative_folder),
+        method="ollama-nested",
+        confidence=decision.confidence,
+        reason=decision.reason,
+        suggested_name=decision.suggested_name,
+        content_text=_combine_content_signals(excerpt, domains or []),
+    )
+
+
+def classify_file(
+    path: Path,
+    config: DropSortConfig,
+    existing_folders: Optional[List[str]] = None,
+    store=None,
+) -> Optional[ClassificationResult]:
     """Determine destination category and folder for a downloaded file."""
     if is_ignorable_file(path, config):
         return None
 
     domains = get_download_origin_domains(path)
 
-    # 1. PDFs -> content-based subfolder under PDFs/
+    # 1. PDFs -> content-based subfolder under PDFs/ (or AI nested path when enabled)
     if path.suffix.lower() == ".pdf":
+        if config.ai_smart_nesting:
+            kind, excerpt = extract_file_ai_context(path, use_ocr=config.use_ocr_fallback)
+            if kind == "pdf":
+                ai_res = _try_ai_nested_classification(
+                    path,
+                    config,
+                    existing_folders=existing_folders,
+                    domains=domains,
+                    context_override=(kind, excerpt),
+                    store=store,
+                )
+                if ai_res is not None:
+                    if not ai_res.suggested_name and config.smart_pdf_rename:
+                        ai_res.suggested_name = suggest_clean_pdf_filename(path, excerpt)
+                    return ai_res
+
         pdf_res = classify_pdf(
             path=path,
             rules=config.pdf_rules,
@@ -422,4 +487,26 @@ def classify_file(path: Path, config: DropSortConfig) -> Optional[Classification
             content_text=_combine_content_signals(pdf_res.content_text, domains),
         )
 
-    return _classify_non_pdf(path, config, allow_disk_metadata=True, domains=domains)
+    base_res = _classify_non_pdf(path, config, allow_disk_metadata=True, domains=domains)
+    if config.ai_smart_nesting and (base_res is None or base_res.method != "custom-keyword"):
+        parent_low = path.parent.name.lower()
+        skip_cats = (
+            {"Documents", "Code & Data"}
+            if (config.safe_desktop_documents_mode and parent_low in ("desktop", "documents"))
+            else set()
+        )
+        kind, excerpt = extract_file_ai_context(path, use_ocr=config.use_ocr_fallback)
+        # Only run AI on non-PDFs when we have textual/archive/OCR context or unmatched file
+        if excerpt or base_res is None:
+            ai_res = _try_ai_nested_classification(
+                path,
+                config,
+                existing_folders=existing_folders,
+                domains=domains,
+                context_override=(kind, excerpt),
+                skip_categories=skip_cats,
+                store=store,
+            )
+            if ai_res is not None:
+                return ai_res
+    return base_res

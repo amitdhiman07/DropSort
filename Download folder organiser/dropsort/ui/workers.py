@@ -115,6 +115,27 @@ class UndoBatchWorker(QThread):
         self.finished_batch.emit(restored, failed, msg)
 
 
+class AIFolderReorgWorker(QThread):
+    """Runs two-pass local Ollama folder taxonomy & nested move planning off the UI thread."""
+
+    progress = Signal(int, int, str)
+    finished_reorg = Signal(str, list)
+
+    def __init__(self, organizer: Organizer, folder: Path, max_files: int = 120) -> None:
+        super().__init__()
+        self.organizer = organizer
+        self.folder = Path(folder)
+        self.max_files = max_files
+
+    def run(self) -> None:
+        plans = self.organizer.plan_ai_folder_reorganization(
+            self.folder,
+            progress_cb=lambda c, t, fn: self.progress.emit(c, t, fn),
+            max_files=self.max_files,
+        )
+        self.finished_reorg.emit(str(self.folder), plans)
+
+
 class ContentBackfillWorker(QThread):
     """Silently indexes existing sorted PDFs and text files for FTS5 content search."""
 

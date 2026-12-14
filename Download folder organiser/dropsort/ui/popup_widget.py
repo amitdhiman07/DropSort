@@ -352,15 +352,17 @@ class AvatarNotificationWidget(QWidget):
 
     open_app_requested = Signal()
 
-    def __init__(self, palette: Palette) -> None:
+    def __init__(self, palette: Palette, host_window: Optional[QWidget] = None) -> None:
         super().__init__(
             None,
             Qt.WindowType.Window
             | Qt.WindowType.FramelessWindowHint
-            | Qt.WindowType.WindowStaysOnTopHint,
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.NoDropShadowWindowHint,
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self._host_window = host_window
         self._mac_popup_configured = False
 
         self.palette = palette
@@ -484,6 +486,8 @@ class AvatarNotificationWidget(QWidget):
             screen = active.screen()
         if screen is None:
             screen = QApplication.screenAt(QCursor.pos())
+        if screen is None and self._host_window is not None and self._host_window.isVisible():
+            screen = self._host_window.screen()
         if screen is None:
             screen = QApplication.primaryScreen()
         avail = screen.availableGeometry() if screen is not None else QRect(0, 0, 1280, 800)
@@ -565,17 +569,17 @@ class AvatarNotificationWidget(QWidget):
         self.setWindowOpacity(1.0)
         if was_visible:
             self.setGeometry(target)
+            self.raise_()
             if get_os_name() == "macos":
                 self._mac_popup_configured = configure_macos_floating_popup(int(self.winId()))
-            self.raise_()
         else:
             start_x = target.x()
-            start_y = target.y() + 28
+            start_y = target.y() + 20
             self.setGeometry(start_x, start_y, target.width(), target.height())
             self.show()
+            self.raise_()
             if get_os_name() == "macos":
                 self._mac_popup_configured = configure_macos_floating_popup(int(self.winId()))
-            self.raise_()
 
             slide = QPropertyAnimation(self, b"pos", self)
             slide.setDuration(260)

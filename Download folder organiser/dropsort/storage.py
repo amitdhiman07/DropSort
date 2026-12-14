@@ -149,6 +149,18 @@ class HistoryStore:
                 self._fts_enabled = True
             except sqlite3.OperationalError:
                 self._fts_enabled = False
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS ai_classification_cache (
+                    file_hash TEXT NOT NULL,
+                    model_name TEXT NOT NULL,
+                    cache_mode TEXT NOT NULL,
+                    result_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (file_hash, model_name, cache_mode)
+                )
+                """
+            )
             self._conn.commit()
 
     def _upsert_content_index_locked(self, record_id: int, filename: str, content_text: str) -> None:
@@ -645,6 +657,53 @@ class HistoryStore:
             )
             self._conn.commit()
             return int(cur.rowcount or 0)
+
+    def get_cached_ai_decision(
+        self,
+        file_hash: str,
+        model_name: str,
+        cache_mode: str = "nested",
+    ) -> Optional[str]:
+        """Return cached AI JSON classification payload for (file_hash, model_name, cache_mode)."""
+        if not file_hash:
+            return None
+        with self._lock:
+            if self._closed:
+                return None
+            row = self._conn.execute(
+                """
+                SELECT result_json FROM ai_classification_cache
+                WHERE file_hash = ? AND model_name = ? AND cache_mode = ?
+                """,
+                (file_hash, model_name, cache_mode),
+            ).fetchone()
+        return str(row["result_json"]) if row else None
+
+    def save_cached_ai_decision(
+        self,
+        file_hash: str,
+        model_name: str,
+        cache_mode: str,
+        result_json: str,
+    ) -> None:
+        """Persist AI JSON classification payload in SQLite to avoid redundant Ollama calls."""
+        if not file_hash or not result_json:
+            return
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            if self._closed:
+                return
+            self._conn.execute(
+                """
+                INSERT INTO ai_classification_cache (file_hash, model_name, cache_mode, result_json, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(file_hash, model_name, cache_mode) DO UPDATE SET
+                    result_json = excluded.result_json,
+                    updated_at = excluded.updated_at
+                """,
+                (file_hash, model_name, cache_mode, result_json, now_iso),
+            )
+            self._conn.commit()
 
     def close(self) -> None:
         with self._lock:

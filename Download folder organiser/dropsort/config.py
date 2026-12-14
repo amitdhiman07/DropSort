@@ -278,6 +278,10 @@ class DropSortConfig:
     pdf_fallback_folder: str = "General"
     other_folder: str = ""  # Empty means leave unmatched files in root Downloads
     use_ollama_fallback: bool = False
+    ai_smart_nesting: bool = False
+    ai_max_depth: int = 3
+    ai_confidence_threshold: float = 0.72
+    ai_smart_rename: bool = False
     ollama_url: str = "http://localhost:11434"
     ollama_model: str = "llama3.2"
     use_ocr_fallback: bool = True

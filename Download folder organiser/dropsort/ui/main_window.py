@@ -96,6 +96,7 @@ from dropsort.ui.widgets import (
     format_day_group,
 )
 from dropsort.ui.workers import (
+    AIFolderReorgWorker,
     ContentBackfillWorker,
     DropOrganizeWorker,
     OrganizeWorker,
@@ -151,6 +152,8 @@ class DropSortMainWindow(QMainWindow):
         self._drop_worker: Optional[DropOrganizeWorker] = None
         self._undo_batch_worker: Optional[UndoBatchWorker] = None
         self._backfill_worker: Optional[ContentBackfillWorker] = None
+        self._ai_reorg_worker: Optional[AIFolderReorgWorker] = None
+        self._ai_reorg_folder: Optional[Path] = None
         self.setAcceptDrops(True)
 
         self._snooze_remaining_secs = 0
@@ -175,7 +178,7 @@ class DropSortMainWindow(QMainWindow):
 
         self.setWindowTitle(__app_name__)
         self._mac_chrome_applied = False
-        self.popup_widget = AvatarNotificationWidget(self.palette)
+        self.popup_widget = AvatarNotificationWidget(self.palette, host_window=self)
         self.popup_widget.open_app_requested.connect(self._show_window)
         icon_file = Path(__file__).resolve().parent / "dropsort_icon.png"
         if icon_file.exists():
@@ -666,6 +669,13 @@ class DropSortMainWindow(QMainWindow):
         rescan_btn.clicked.connect(self._start_background_scan)
         top_bar.addWidget(rescan_btn)
 
+        self.ai_reorg_btn = QPushButton("AI Organize Folder…")
+        self.ai_reorg_btn.setObjectName("OutlinedBtn")
+        self.ai_reorg_btn.setToolTip("Use local Ollama AI to cluster a messy folder into clean nested subfolders")
+        self.ai_reorg_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.ai_reorg_btn.clicked.connect(self._ai_reorganize_folder_dialog)
+        top_bar.addWidget(self.ai_reorg_btn)
+
         self.apply_selected_btn = QPushButton("Organize selected")
         self.apply_selected_btn.setObjectName("PrimaryBtn")
         self.apply_selected_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -1027,6 +1037,7 @@ class DropSortMainWindow(QMainWindow):
             self._drop_worker,
             self._undo_batch_worker,
             self._backfill_worker,
+            self._ai_reorg_worker,
         ):
             if worker and worker.isRunning():
                 worker.requestInterruption()
@@ -1494,6 +1505,7 @@ class DropSortMainWindow(QMainWindow):
     def _start_background_scan(self) -> None:
         if self._scan_worker and self._scan_worker.isRunning():
             return
+        self._ai_reorg_folder = None
         self.dry_run_summary.setText("Scanning your watched folders...")
         self.progress_strip.update_progress("Scanning folders", 0, 0, "")
         self._scan_worker = ScanWorker(self.organizer)
@@ -1502,6 +1514,57 @@ class DropSortMainWindow(QMainWindow):
         )
         self._scan_worker.finished_plans.connect(self._on_scan_finished)
         self._scan_worker.start()
+
+    def _ai_reorganize_folder_dialog(self) -> None:
+        if self._ai_reorg_worker and self._ai_reorg_worker.isRunning():
+            return
+        chosen = QFileDialog.getExistingDirectory(
+            self,
+            "Select Folder to Reorganize with Local AI",
+            str(self.organizer.watch_dir),
+        )
+        if not chosen:
+            return
+        self._start_ai_folder_reorg(Path(chosen))
+
+    def _start_ai_folder_reorg(self, folder: Path) -> None:
+        if self._ai_reorg_worker and self._ai_reorg_worker.isRunning():
+            return
+        self.dry_run_summary.setText(f"Analyzing {folder.name} with local AI...")
+        self.progress_strip.update_progress("AI Organizing", 0, 0, folder.name)
+        self._ai_reorg_worker = AIFolderReorgWorker(self.organizer, folder)
+        self._ai_reorg_worker.progress.connect(
+            lambda c, t, fn: self.progress_strip.update_progress("AI Organizing", c, t, fn)
+        )
+        self._ai_reorg_worker.finished_reorg.connect(self._on_ai_reorg_finished)
+        self._ai_reorg_worker.start()
+
+    def _on_ai_reorg_finished(self, folder_str: str, plans: List[MovePlan]) -> None:
+        self.progress_strip.finish()
+        folder = Path(folder_str)
+        if not plans:
+            self._ai_reorg_folder = None
+            ConfirmDialog.notify(
+                self,
+                self.palette,
+                "AI Folder Reorganizer",
+                f"No reorganizable moves found in '{folder.name}'. Make sure Ollama is running or check that the folder contains eligible files.",
+                tone="info",
+            )
+            self._render_dry_run_plans(self._all_plans)
+            return
+        self._ai_reorg_folder = folder
+        self._all_plans = plans
+        self._switch_page(1)
+        self._render_dry_run_plans(plans)
+        self._update_summary_tiles()
+        self._update_preview_badge()
+        self._show_toast(f"AI proposed {len(plans)} nested move(s) for {folder.name}")
+        self._show_avatar_popup(
+            "happy",
+            f"AI plan ready for {folder.name}",
+            f"Proposed {len(plans)} nested move(s) — review and apply in Preview.",
+        )
 
     def _on_scan_finished(self, plans: List[MovePlan]) -> None:
         self.progress_strip.finish()
@@ -2262,6 +2325,8 @@ class DropSortMainWindow(QMainWindow):
                 widget.deleteLater()
 
     def _filtered_plans(self, plans: List[MovePlan]) -> List[MovePlan]:
+        if self._ai_reorg_folder is not None:
+            return plans
         if self._active_folder == "All":
             return plans
         target_res = str(Path(self._active_folder).expanduser())
@@ -2398,11 +2463,12 @@ class DropSortMainWindow(QMainWindow):
     def _render_dry_run_plans(self, plans: List[MovePlan]) -> None:
         self._preview_dirty = False
         scoped = self._filtered_plans(plans)
-        scope_label = (
-            "all watched folders"
-            if self._active_folder == "All"
-            else Path(self._active_folder).name
-        )
+        if self._ai_reorg_folder is not None:
+            scope_label = f"AI plan: {self._ai_reorg_folder.name}"
+        elif self._active_folder == "All":
+            scope_label = "all watched folders"
+        else:
+            scope_label = Path(self._active_folder).name
         self.dry_run_summary.setText(f"{len(scoped)} pending file(s) in {scope_label}")
         if not scoped:
             self.preview_empty_lbl.setText(f"No pending files in {scope_label} — everything is clean.")
@@ -2681,6 +2747,9 @@ class DropSortMainWindow(QMainWindow):
         self.config.ignore_filenames = patterns
         self.ignored_lbl.setText(f"{len(patterns)} ignored")
         self.config.use_ollama_fallback = self.sw_ollama.isChecked()
+        self.config.ai_smart_nesting = self.sw_ai_nesting.isChecked()
+        self.config.ai_max_depth = int(self.ai_depth_combo.currentData() or 3)
+        self.config.ai_smart_rename = self.sw_ai_rename.isChecked()
         self.config.ollama_url = self.ollama_url_input.text().strip() or "http://localhost:11434"
         self.config.ollama_model = self.ollama_model_input.text().strip() or "llama3.2"
         self.config.save()
@@ -2707,6 +2776,9 @@ class DropSortMainWindow(QMainWindow):
             "Duplicate policy updated",
             "OCR preference updated",
             "Ollama fallback updated",
+            "Smart AI nesting updated",
+            "AI smart rename updated",
+            "Nested folder depth updated",
             "Folder name updated",
             "Unmatched folder updated",
             "Ignore patterns saved",

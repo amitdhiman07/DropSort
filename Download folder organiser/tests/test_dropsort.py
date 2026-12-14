@@ -317,6 +317,10 @@ def test_pyside6_ui_offscreen_smoke(tmp_path: Path) -> None:
     win.onboarding_view._populate_folder_rows([("Downloads", dl_dir, 1), ("Desktop", desk_dir, 0)])
     win.onboarding_view.stack.setCurrentIndexAnimated(3)
 
+    import sys
+
+    from PySide6.QtCore import Qt
+
     from dropsort.ui.dialogs import ConfirmDialog
 
     dlg = ConfirmDialog(
@@ -328,12 +332,22 @@ def test_pyside6_ui_offscreen_smoke(tmp_path: Path) -> None:
         detail_pill="Folders: Downloads, Desktop",
         tone="info",
     )
+    assert bool(dlg.windowFlags() & Qt.WindowType.FramelessWindowHint)
+    assert bool(dlg.windowFlags() & Qt.WindowType.NoDropShadowWindowHint)
+    assert dlg.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+    with patch("dropsort.ui.dialogs.configure_macos_frameless_dialog", return_value=True) as mock_cfg:
+        dlg.show()
+        app.processEvents()
+        if sys.platform == "darwin":
+            mock_cfg.assert_called_once()
     dlg.accept()
     assert dlg.result() == dlg.DialogCode.Accepted
 
     win._quitting = True
     win.close()
     app.processEvents()
+
+
 
 
 
@@ -672,6 +686,8 @@ def test_phase1_to_3_ui_controls(tmp_path: Path) -> None:
     win._quitting = True
     win.close()
     app.processEvents()
+
+
 
 
 
@@ -1242,6 +1258,8 @@ def test_bottom_right_avatar_popup_happy_sad_and_autoclose(tmp_path: Path) -> No
 
 
 
+
+
 def test_auto_organize_live_stage_notifications(tmp_path: Path) -> None:
     os.environ["QT_QPA_PLATFORM"] = "offscreen"
     from PySide6.QtWidgets import QApplication
@@ -1297,6 +1315,8 @@ def test_auto_organize_live_stage_notifications(tmp_path: Path) -> None:
 
 
 
+
+
 def test_chrome_download_on_modified_and_popup_overlay_flags(tmp_path: Path) -> None:
     import sys
 
@@ -1332,6 +1352,7 @@ def test_chrome_download_on_modified_and_popup_overlay_flags(tmp_path: Path) -> 
     assert not bool(flags & Qt.WindowType.Tool) or bool(flags & Qt.WindowType.Window)
     assert (flags & Qt.WindowType.WindowType_Mask) == Qt.WindowType.Window
     assert bool(flags & Qt.WindowType.WindowStaysOnTopHint)
+    assert bool(flags & Qt.WindowType.NoDropShadowWindowHint)
     assert popup.testAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
     assert not bool(flags & Qt.WindowType.WindowDoesNotAcceptFocus)
     popup.shutdown()
@@ -1485,6 +1506,8 @@ def test_preview_badge_and_drop_overlay_ui(tmp_path: Path) -> None:
     win._quitting = True
     win.close()
     app.processEvents()
+
+
 
 
 
@@ -1643,6 +1666,8 @@ def test_developer_coffee_studio_animation_and_notification(tmp_path: Path) -> N
 
 
 
+
+
 def test_audit_polish_health_analytics_rules_tester_and_flow_chips(tmp_path: Path) -> None:
     os.environ["QT_QPA_PLATFORM"] = "offscreen"
     from PySide6.QtWidgets import QApplication
@@ -1690,6 +1715,8 @@ def test_audit_polish_health_analytics_rules_tester_and_flow_chips(tmp_path: Pat
     win._quitting = True
     win.close()
     app.processEvents()
+
+
 
 
 def test_download_origin_domain_routing_and_screenshot_ocr_search(tmp_path: Path) -> None:
@@ -1821,3 +1848,173 @@ def test_global_duplicate_radar_and_override_autolearn(tmp_path: Path) -> None:
     win.close()
     app.processEvents()
 
+
+
+
+
+def test_local_ai_nested_sorting_cache_and_folder_reorg(tmp_path: Path) -> None:
+    import zipfile
+
+    os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    from PySide6.QtWidgets import QApplication
+
+    from dropsort.ai_sorter import (
+        discover_existing_folders,
+        extract_file_ai_context,
+        sanitize_nested_folder,
+    )
+    from dropsort.classifier import classify_file
+    from dropsort.ui.main_window import DropSortMainWindow
+
+    dl = tmp_path / "Downloads"
+    dl.mkdir()
+    (dl / "PDFs" / "Finance" / "Invoices").mkdir(parents=True)
+    (dl / ".venv" / "lib").mkdir(parents=True)
+    (dl / "DropSort.app" / "Contents").mkdir(parents=True)
+
+    discovered = discover_existing_folders(dl, max_depth=3)
+    assert "PDFs/Finance/Invoices" in discovered
+    assert not any(".venv" in p or "DropSort.app" in p for p in discovered)
+
+    # Path sanitization prevents traversal and enforces max_depth
+    safe_p = sanitize_nested_folder("../PDFs/Finance/Invoices/2026/Extra", ["PDFs", "Documents"], max_depth=3)
+    assert safe_p == Path("PDFs/Finance/Invoices")
+    assert sanitize_nested_folder("../../etc/passwd", ["PDFs"], max_depth=3, default_root="PDFs") == Path("PDFs/etc/passwd")
+
+    # Multi-format extraction for .zip manifests & .docx XML
+    zpath = dl / "project_bundle.zip"
+    with zipfile.ZipFile(zpath, "w") as zf:
+        zf.writestr("src/app.py", "print('hi')")
+        zf.writestr("README.md", "# Project")
+    z_kind, z_ctx = extract_file_ai_context(zpath, use_ocr=False)
+    assert z_kind == "zip-archive"
+    assert "src/app.py" in z_ctx
+
+    docx_path = dl / "proposal.docx"
+    with zipfile.ZipFile(docx_path, "w") as zf:
+        zf.writestr(
+            "word/document.xml",
+            '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+            "<w:body><w:p><w:r><w:t>Q4 Enterprise Cloud Proposal</w:t></w:r></w:p></w:body></w:document>",
+        )
+    d_kind, d_ctx = extract_file_ai_context(docx_path, use_ocr=False)
+    assert d_kind == "office-doc"
+    assert "Q4 Enterprise Cloud Proposal" in d_ctx
+
+    # Structured AI nested sorting + SQLite SHA-256 cache reuse
+    inv_pdf = dl / "document(99).pdf"
+    _make_sample_pdf(inv_pdf, "AWS Cloud Billing Invoice December 2026 Total $142.00")
+
+    cfg = DropSortConfig(
+        watch_dirs=[str(dl)],
+        onboarding_completed=True,
+        auto_watch=False,
+        start_at_login=False,
+        stability_wait_seconds=0,
+        use_ocr_fallback=False,
+        ai_smart_nesting=True,
+        ai_max_depth=4,
+        ai_smart_rename=True,
+        ollama_model="llama3.2",
+    )
+    store = HistoryStore(db_path=tmp_path / "ai_sort.db")
+
+    ai_payload = json.dumps(
+        {
+            "category": "PDFs",
+            "nested_path": "PDFs/Finance/Invoices/2026",
+            "suggested_filename": "2026-12_AWS_Invoice.pdf",
+            "confidence": 0.92,
+            "reason": "AWS monthly cloud billing statement",
+            "tags": ["aws", "invoice"],
+        }
+    )
+    with patch("dropsort.ai_sorter._post_ollama_generate", return_value=ai_payload) as mock_ol:
+        res1 = classify_file(inv_pdf, cfg, existing_folders=discovered, store=store)
+        res2 = classify_file(inv_pdf, cfg, existing_folders=discovered, store=store)
+
+    assert res1 is not None
+    assert res1.method == "ollama-nested"
+    assert res1.relative_folder == Path("PDFs/Finance/Invoices/2026")
+    assert res1.subcategory == "Finance/Invoices/2026"
+    assert res1.suggested_name == "2026-12_AWS_Invoice.pdf"
+    assert res2 is not None and res2.relative_folder == res1.relative_folder
+    assert mock_ol.call_count == 1  # second call served from SQLite AI cache
+
+    # Two-pass AI folder reorganizer across messy nested folder + batch undo
+    messy = tmp_path / "MessyFolder"
+    (messy / "random_sub").mkdir(parents=True)
+    m_pdf = messy / "random_sub" / "scan_01.pdf"
+    _make_sample_pdf(m_pdf, "Annual Tax Return Form 1040 Summary 2026")
+    m_doc = messy / "notes_alpha.docx"
+    with zipfile.ZipFile(m_doc, "w") as zf:
+        zf.writestr(
+            "word/document.xml",
+            '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+            "<w:body><w:p><w:r><w:t>Architecture Roadmap</w:t></w:r></w:p></w:body></w:document>",
+        )
+
+    org = Organizer(cfg, store)
+
+    def _fake_ollama(_url: str, _model: str, prompt: str, timeout: float = 15.0) -> str:
+        if '"folders"' in prompt:
+            return json.dumps({"folders": ["PDFs/Tax/2026", "Documents/Engineering"]})
+        if "scan_01.pdf" in prompt:
+            return json.dumps(
+                {
+                    "category": "PDFs",
+                    "nested_path": "PDFs/Tax/2026",
+                    "suggested_filename": "2026_Tax_Return.pdf",
+                    "confidence": 0.9,
+                    "reason": "Tax filing summary",
+                    "tags": ["tax"],
+                }
+            )
+        return json.dumps(
+            {
+                "category": "Documents",
+                "nested_path": "Documents/Engineering",
+                "suggested_filename": "",
+                "confidence": 0.88,
+                "reason": "Engineering roadmap doc",
+                "tags": ["roadmap"],
+            }
+        )
+
+    with patch("dropsort.ai_sorter._post_ollama_generate", side_effect=_fake_ollama):
+        reorg_plans = org.plan_ai_folder_reorganization(messy)
+
+    assert len(reorg_plans) == 2
+    dests = {p.dest_path.relative_to(messy).as_posix() for p in reorg_plans}
+    assert "PDFs/Tax/2026/2026_Tax_Return.pdf" in dests
+    assert "Documents/Engineering/notes_alpha.docx" in dests
+
+    moved = org.organize_plans(reorg_plans)
+    assert len(moved) == 2
+    assert (messy / "PDFs/Tax/2026/2026_Tax_Return.pdf").exists()
+    assert (messy / "Documents/Engineering/notes_alpha.docx").exists()
+
+    restored, failed, _ = org.undo_batch(moved[0].batch_id)
+    assert restored == 2 and failed == 0
+    assert m_pdf.exists() and m_doc.exists()
+
+    # Settings UI + Preview AI Organize integration
+    app = QApplication.instance() or QApplication([])
+    win = DropSortMainWindow(cfg, store, skip_splash=True)
+    with patch.object(DropSortConfig, "config_path", return_value=tmp_path / "ai_ui_cfg.json"):
+        win.sw_ai_nesting.setChecked(True)
+        win.sw_ai_rename.setChecked(True)
+        win.ai_depth_combo.setCurrentIndex(2)  # 4 levels
+        win._save_settings(toast_text="Smart AI nesting updated")
+        assert win.config.ai_smart_nesting is True
+        assert win.config.ai_smart_rename is True
+        assert win.config.ai_max_depth == 4
+
+        win._on_ai_reorg_finished(str(messy), reorg_plans)
+        assert win.pages.currentIndex() == 1
+        assert "AI plan: MessyFolder" in win.dry_run_summary.text()
+        assert len(win._preview_rows) == 2
+
+    win._quitting = True
+    win.close()
+    app.processEvents()

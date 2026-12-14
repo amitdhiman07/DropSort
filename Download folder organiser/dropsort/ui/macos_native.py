@@ -127,6 +127,26 @@ def apply_native_macos_window(win_id: int, dark_mode: bool = False) -> bool:
         return False
 
 
+def _apply_borderless_translucent_style(lib, nswin: int) -> None:
+    """Apply borderless AppKit style and disable native window shadow on translucent overlays."""
+    sel_set_mask = lib.sel_registerName(b"setStyleMask:")
+    _fn(lib, None, ctypes.c_uint64)(nswin, sel_set_mask, 0)
+
+    sel_shadow = lib.sel_registerName(b"setHasShadow:")
+    _fn(lib, None, ctypes.c_bool)(nswin, sel_shadow, False)
+
+    sel_opaque = lib.sel_registerName(b"setOpaque:")
+    _fn(lib, None, ctypes.c_bool)(nswin, sel_opaque, False)
+
+    ns_color_cls = lib.objc_getClass(b"NSColor")
+    sel_clear = lib.sel_registerName(b"clearColor")
+    sel_set_bg = lib.sel_registerName(b"setBackgroundColor:")
+    if ns_color_cls and sel_clear and sel_set_bg:
+        clear_col = _fn(lib, ctypes.c_void_p)(ns_color_cls, sel_clear)
+        if clear_col:
+            _fn(lib, None, ctypes.c_void_p)(nswin, sel_set_bg, clear_col)
+
+
 def configure_macos_floating_popup(win_id: int) -> bool:
     """Keep floating popup notifications visible over Chrome/other apps without stealing focus."""
     lib = _load_objc()
@@ -136,6 +156,8 @@ def configure_macos_floating_popup(win_id: int) -> bool:
         nswin = _nswindow_from_win_id(lib, win_id)
         if not nswin:
             return False
+
+        _apply_borderless_translucent_style(lib, nswin)
 
         # Never hide when DropSort is in background (Chrome is active)
         sel_hide = lib.sel_registerName(b"setHidesOnDeactivate:")
@@ -156,6 +178,22 @@ def configure_macos_floating_popup(win_id: int) -> bool:
         # Explicitly order front at level 25 without activating/stealing focus
         sel_order = lib.sel_registerName(b"orderFrontRegardless")
         _fn(lib, None)(nswin, sel_order)
+        return True
+    except Exception:
+        return False
+
+
+def configure_macos_frameless_dialog(win_id: int) -> bool:
+    """Use borderless AppKit style and disable native window shadow on translucent dialogs."""
+    lib = _load_objc()
+    if lib is None:
+        return False
+    try:
+        nswin = _nswindow_from_win_id(lib, win_id)
+        if not nswin:
+            return False
+
+        _apply_borderless_translucent_style(lib, nswin)
         return True
     except Exception:
         return False

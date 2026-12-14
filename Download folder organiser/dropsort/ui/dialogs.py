@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from typing import Optional
 
 from PySide6.QtCore import QEasingCurve, QPropertyAnimation, Qt
@@ -18,6 +19,7 @@ from PySide6.QtWidgets import (
 )
 
 from dropsort.ui.icons import render_svg_pixmap
+from dropsort.ui.macos_native import configure_macos_frameless_dialog
 from dropsort.ui.theme import Palette
 
 
@@ -38,8 +40,13 @@ class ConfirmDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         self.palette = palette
+        self._mac_dialog_configured = False
         self.setModal(True)
-        self.setWindowFlags(Qt.WindowType.Dialog | Qt.WindowType.FramelessWindowHint)
+        self.setWindowFlags(
+            Qt.WindowType.Dialog
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.NoDropShadowWindowHint
+        )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setMinimumWidth(420)
 
@@ -144,6 +151,8 @@ class ConfirmDialog(QDialog):
 
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
+        if not self._mac_dialog_configured and sys.platform == "darwin":
+            self._mac_dialog_configured = configure_macos_frameless_dialog(int(self.winId()))
         self._fade.start()
 
     @classmethod
