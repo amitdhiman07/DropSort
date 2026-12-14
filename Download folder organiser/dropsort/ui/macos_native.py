@@ -147,7 +147,7 @@ def _apply_borderless_translucent_style(lib, nswin: int) -> None:
             _fn(lib, None, ctypes.c_void_p)(nswin, sel_set_bg, clear_col)
 
 
-def configure_macos_floating_popup(win_id: int) -> bool:
+def configure_macos_floating_popup(win_id: int, order_front: bool = True) -> bool:
     """Keep floating popup notifications visible over Chrome/other apps without stealing focus."""
     lib = _load_objc()
     if lib is None:
@@ -163,9 +163,9 @@ def configure_macos_floating_popup(win_id: int) -> bool:
         sel_hide = lib.sel_registerName(b"setHidesOnDeactivate:")
         _fn(lib, None, ctypes.c_bool)(nswin, sel_hide, False)
 
-        # NSStatusWindowLevel (25) floats above active browser/IDE windows
+        # NSPopUpMenuWindowLevel (101) floats above active browser/IDE and full-screen spaces
         sel_level = lib.sel_registerName(b"setLevel:")
-        _fn(lib, None, ctypes.c_long)(nswin, sel_level, 25)
+        _fn(lib, None, ctypes.c_long)(nswin, sel_level, 101)
 
         # Never ignore clicks on floating action buttons
         sel_ign = lib.sel_registerName(b"setIgnoresMouseEvents:")
@@ -175,9 +175,10 @@ def configure_macos_floating_popup(win_id: int) -> bool:
         sel_beh = lib.sel_registerName(b"setCollectionBehavior:")
         _fn(lib, None, ctypes.c_uint64)(nswin, sel_beh, 1 | 64 | 256)
 
-        # Explicitly order front at level 25 without activating/stealing focus
-        sel_order = lib.sel_registerName(b"orderFrontRegardless")
-        _fn(lib, None)(nswin, sel_order)
+        if order_front:
+            # Explicitly order front without activating/stealing focus
+            sel_order = lib.sel_registerName(b"orderFrontRegardless")
+            _fn(lib, None)(nswin, sel_order)
         return True
     except Exception:
         return False

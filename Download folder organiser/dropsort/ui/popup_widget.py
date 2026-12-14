@@ -569,17 +569,22 @@ class AvatarNotificationWidget(QWidget):
         self.setWindowOpacity(1.0)
         if was_visible:
             self.setGeometry(target)
-            self.raise_()
             if get_os_name() == "macos":
-                self._mac_popup_configured = configure_macos_floating_popup(int(self.winId()))
+                self._mac_popup_configured = configure_macos_floating_popup(int(self.winId()), order_front=True)
+            else:
+                self.raise_()
         else:
             start_x = target.x()
             start_y = target.y() + 20
             self.setGeometry(start_x, start_y, target.width(), target.height())
-            self.show()
-            self.raise_()
             if get_os_name() == "macos":
-                self._mac_popup_configured = configure_macos_floating_popup(int(self.winId()))
+                # Configure FullScreenAuxiliary & level before mapping into WindowServer Space
+                configure_macos_floating_popup(int(self.winId()), order_front=False)
+            self.show()
+            if get_os_name() == "macos":
+                self._mac_popup_configured = configure_macos_floating_popup(int(self.winId()), order_front=True)
+            else:
+                self.raise_()
 
             slide = QPropertyAnimation(self, b"pos", self)
             slide.setDuration(260)
