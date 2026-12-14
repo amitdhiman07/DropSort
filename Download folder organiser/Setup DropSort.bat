@@ -40,13 +40,23 @@ if not exist ".venv\Scripts\pythonw.exe" (
 )
 
 echo [3/3] Creating Desktop shortcut...
-powershell -NoProfile -ExecutionPolicy Bypass -Command ^
-  "$ws = New-Object -ComObject WScript.Shell; " ^
-  "$s = $ws.CreateShortcut([Environment]::GetFolderPath('Desktop') + '\DropSort.lnk'); " ^
-  "$s.TargetPath = '%~dp0Launch DropSort.vbs'; " ^
-  "$s.WorkingDirectory = '%~dp0'; " ^
-  "$s.IconLocation = '%~dp0dropsort\ui\dropsort_icon.ico'; " ^
-  "$s.Save()" >nul 2>&1
+set "SHORTCUT_VBS=%TEMP%\dropsort_shortcut_%RANDOM%.vbs"
+> "%SHORTCUT_VBS%" echo Set ws = CreateObject("WScript.Shell")
+>> "%SHORTCUT_VBS%" echo Set fso = CreateObject("Scripting.FileSystemObject")
+>> "%SHORTCUT_VBS%" echo rootDir = fso.GetAbsolutePathName(WScript.Arguments(0))
+>> "%SHORTCUT_VBS%" echo desktopDir = ws.SpecialFolders("Desktop")
+>> "%SHORTCUT_VBS%" echo Set sc = ws.CreateShortcut(desktopDir ^& "\DropSort.lnk")
+>> "%SHORTCUT_VBS%" echo sc.TargetPath = rootDir ^& "\Launch DropSort.vbs"
+>> "%SHORTCUT_VBS%" echo sc.WorkingDirectory = rootDir
+>> "%SHORTCUT_VBS%" echo sc.IconLocation = rootDir ^& "\dropsort\ui\dropsort_icon.ico,0"
+>> "%SHORTCUT_VBS%" echo sc.Description = "DropSort - Smart Downloads Organizer"
+>> "%SHORTCUT_VBS%" echo sc.Save
+cscript //nologo "%SHORTCUT_VBS%" "%~dp0."
+if errorlevel 1 (
+    echo Warning: Could not create Desktop shortcut automatically.
+    echo Right-click "Launch DropSort.vbs" -^> Send to -^> Desktop ^(create shortcut^).
+)
+del /q "%SHORTCUT_VBS%" >nul 2>&1
 
 echo Launching DropSort...
 start "" wscript.exe "%~dp0Launch DropSort.vbs"
