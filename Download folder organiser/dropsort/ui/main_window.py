@@ -226,7 +226,7 @@ class DropSortMainWindow(QMainWindow):
         if self.config.auto_check_updates:
             QTimer.singleShot(2500, lambda: self._check_for_updates(manual=False))
         self._update_check_timer = QTimer(self)
-        self._update_check_timer.setInterval(10 * 60 * 1000)
+        self._update_check_timer.setInterval(60 * 1000)
         self._update_check_timer.timeout.connect(
             lambda: self._check_for_updates(manual=False) if self.config.auto_check_updates else None
         )
@@ -3083,12 +3083,32 @@ class DropSortMainWindow(QMainWindow):
                     info.summary or summary_title,
                     action_label="Update now",
                     action_cb=self._apply_pending_update,
-                    force=manual,
+                    force=True,
                     stage_badge="UPDATE",
                     persistent=True,
                     secondary_label="Later",
                     secondary_cb=self._pin_update_banner,
                 )
+                if manual and self.isVisible():
+                    install_now = ConfirmDialog.ask(
+                        parent=self,
+                        palette=self.palette,
+                        title=f"Update Available ({info.short_id})",
+                        message=(
+                            f"{info.summary or summary_title}\n\n"
+                            "Choose Update now to install in-place and restart, or Later to pin a "
+                            "yellow reminder bar at the top of DropSort."
+                        ),
+                        confirm_text="Update now",
+                        cancel_text="Later",
+                        detail_pill=f"Release / Commit {info.short_id}",
+                        tone="info",
+                    )
+                    self.popup_widget.dismiss()
+                    if install_now:
+                        self._apply_pending_update()
+                    else:
+                        self._pin_update_banner()
         else:
             self._pending_update = None
             rev = info.short_id or __version__

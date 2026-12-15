@@ -407,7 +407,7 @@ class AvatarNotificationWidget(QWidget):
         self.close_btn.setFixedSize(22, 22)
         self.close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.close_btn.setToolTip("Dismiss notification")
-        self.close_btn.clicked.connect(self.dismiss)
+        self.close_btn.clicked.connect(self._on_auto_dismiss)
         top_line.addWidget(self.close_btn)
         text_col.addLayout(top_line)
 
@@ -446,7 +446,7 @@ class AvatarNotificationWidget(QWidget):
         self._dismiss_timer = QTimer(self)
         self._dismiss_timer.setSingleShot(True)
         self._dismiss_timer.setInterval(4400)
-        self._dismiss_timer.timeout.connect(self.dismiss)
+        self._dismiss_timer.timeout.connect(self._on_auto_dismiss)
 
         self.apply_palette(palette)
 
@@ -645,6 +645,14 @@ class AvatarNotificationWidget(QWidget):
             self._countdown_anim.setStartValue(1.0)
             self._countdown_anim.setEndValue(0.0)
             self._countdown_anim.start()
+
+    def _on_auto_dismiss(self) -> None:
+        cb = self._secondary_cb
+        self._action_cb = None
+        self._secondary_cb = None
+        self.dismiss()
+        if cb:
+            cb()
 
     def dismiss(self) -> None:
         self._dismiss_timer.stop()

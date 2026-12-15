@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import ssl
 import subprocess
@@ -22,6 +23,8 @@ from dropsort import __version__
 
 DEFAULT_GITHUB_REPO = "amitdhiman07/DropSort"
 UPDATE_SHA_FILENAME = ".dropsort_update_sha"
+_ETAG_CACHE: dict[str, str] = {}
+_JSON_CACHE: dict[str, dict] = {}
 
 
 @dataclass
@@ -100,21 +103,49 @@ def _ssl_context() -> ssl.SSLContext:
     return ssl.create_default_context()
 
 
-def _fetch_json(url: str, timeout: float = 5.0) -> Optional[dict]:
+def _fetch_json(url: str, timeout: float = 5.0, use_etag: bool = True) -> Optional[dict]:
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "User-Agent": f"DropSort/{__version__}",
+    }
+    if use_etag and url in _ETAG_CACHE:
+        headers["If-None-Match"] = _ETAG_CACHE[url]
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout, context=_ssl_context()) as resp:
+            etag = resp.headers.get("ETag")
+            data = json.loads(resp.read().decode("utf-8"))
+            if isinstance(data, dict):
+                if etag:
+                    _ETAG_CACHE[url] = etag
+                    _JSON_CACHE[url] = data
+                return data
+            return None
+    except urllib.error.HTTPError as exc:
+        if exc.code == 304 and url in _JSON_CACHE:
+            return _JSON_CACHE[url]
+        return None
+    except Exception:
+        return None
+
+
+def _github_http_head_sha(repo: str, timeout: float = 5.0) -> str:
+    """Query live refs/heads/main via Git Smart HTTP (no 60s API CDN cache or 60/hr rate limit)."""
+    url = f"https://github.com/{repo}.git/info/refs?service=git-upload-pack"
     req = urllib.request.Request(
         url,
-        headers={
-            "Accept": "application/vnd.github+json",
-            "User-Agent": f"DropSort/{__version__}",
-        },
+        headers={"User-Agent": f"git/2.39 DropSort/{__version__}"},
         method="GET",
     )
     try:
         with urllib.request.urlopen(req, timeout=timeout, context=_ssl_context()) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            return data if isinstance(data, dict) else None
+            raw = resp.read(65536)
+        m = re.search(rb"([0-9a-f]{40})\s+refs/heads/main(?:\x00|\s|$)", raw)
+        if m:
+            return m.group(1).decode("ascii")
     except Exception:
-        return None
+        pass
+    return ""
 
 
 def _is_ancestor(git_root: Path, remote_sha: str) -> bool:
@@ -197,9 +228,18 @@ def check_for_updates(
                 published_at=str(rel_data.get("published_at") or ""),
             )
 
-    # 2. Check main branch head commit
-    commit_data = _fetch_json(f"https://api.github.com/repos/{repo}/commits/main", timeout=timeout)
-    if not commit_data or not commit_data.get("sha"):
+    # 2. Check live main branch head commit (Git Smart HTTP -> REST API -> git ls-remote)
+    live_http_sha = _github_http_head_sha(repo, timeout=timeout)
+    commit_data = _fetch_json(
+        f"https://api.github.com/repos/{repo}/commits/main",
+        timeout=timeout,
+        use_etag=not bool(live_http_sha),
+    )
+
+    remote_sha = live_http_sha or (
+        str(commit_data["sha"]).strip() if commit_data and commit_data.get("sha") else ""
+    )
+    if not remote_sha:
         # Fallback for private repos or GitHub REST API rate limits when running inside a git clone
         if git_root is not None:
             remote_sha = _git_remote_head_sha(git_root, timeout=max(timeout, 8.0))
@@ -231,13 +271,17 @@ def check_for_updates(
             )
         return None
 
-    remote_sha = str(commit_data["sha"]).strip()
     short_sha = remote_sha[:7]
-    commit_obj = commit_data.get("commit") or {}
-    msg_lines = str(commit_obj.get("message") or "New DropSort improvements").strip().splitlines()
-    summary = msg_lines[0][:120] if msg_lines else "New DropSort improvements"
-    committer = commit_obj.get("committer") or commit_obj.get("author") or {}
-    published_at = str(committer.get("date") or "")
+    commit_obj = (commit_data or {}).get("commit") or {}
+    api_sha = str((commit_data or {}).get("sha") or "").strip()
+    if api_sha == remote_sha and commit_obj:
+        msg_lines = str(commit_obj.get("message") or "New DropSort improvements").strip().splitlines()
+        summary = msg_lines[0][:120] if msg_lines else "New DropSort improvements"
+        committer = commit_obj.get("committer") or commit_obj.get("author") or {}
+        published_at = str(committer.get("date") or "")
+    else:
+        summary = f"New DropSort changes pushed ({short_sha})"
+        published_at = ""
 
     is_newer = False
     if local_sha:
@@ -251,7 +295,7 @@ def check_for_updates(
         init_file = project_root / "dropsort" / "__init__.py"
         local_mtime = init_file.stat().st_mtime if init_file.exists() else 0.0
         remote_ts = _parse_iso_ts(published_at)
-        is_newer = remote_ts > local_mtime if (remote_ts and local_mtime) else False
+        is_newer = remote_ts > local_mtime if (remote_ts and local_mtime) else bool(live_http_sha)
 
     return UpdateInfo(
         available=is_newer,

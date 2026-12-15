@@ -2087,7 +2087,7 @@ def test_github_update_check_notification_and_inplace_apply(tmp_path: Path) -> N
     (proj / updater.UPDATE_SHA_FILENAME).write_text("11111111111111111111", encoding="utf-8")
 
     # 1. Release-based update detection
-    def fake_fetch_release(url: str, timeout: float = 5.0):
+    def fake_fetch_release(url: str, timeout: float = 5.0, **_kw):
         if url.endswith("/releases/latest"):
             return {
                 "tag_name": "v0.2.0",
@@ -2097,7 +2097,10 @@ def test_github_update_check_notification_and_inplace_apply(tmp_path: Path) -> N
             }
         return None
 
-    with patch.object(updater, "_fetch_json", side_effect=fake_fetch_release):
+    with (
+        patch.object(updater, "_github_http_head_sha", return_value=""),
+        patch.object(updater, "_fetch_json", side_effect=fake_fetch_release),
+    ):
         rel_info = updater.check_for_updates(proj, current_version="0.1.0")
     assert rel_info is not None
     assert rel_info.available is True
@@ -2107,7 +2110,7 @@ def test_github_update_check_notification_and_inplace_apply(tmp_path: Path) -> N
     # 2. Branch-commit update detection + up-to-date check
     remote_sha = "deadbeef1234567890abcdef"
 
-    def fake_fetch_branch(url: str, timeout: float = 5.0):
+    def fake_fetch_branch(url: str, timeout: float = 5.0, **_kw):
         if url.endswith("/releases/latest"):
             return None
         if url.endswith("/commits/main"):
@@ -2120,7 +2123,10 @@ def test_github_update_check_notification_and_inplace_apply(tmp_path: Path) -> N
             }
         return None
 
-    with patch.object(updater, "_fetch_json", side_effect=fake_fetch_branch):
+    with (
+        patch.object(updater, "_github_http_head_sha", return_value=""),
+        patch.object(updater, "_fetch_json", side_effect=fake_fetch_branch),
+    ):
         branch_info = updater.check_for_updates(proj, current_version="0.1.0")
     assert branch_info is not None
     assert branch_info.available is True
@@ -2162,7 +2168,10 @@ def test_github_update_check_notification_and_inplace_apply(tmp_path: Path) -> N
     assert (proj / updater.UPDATE_SHA_FILENAME).read_text(encoding="utf-8") == remote_sha
     assert any("Downloading" in m for m in progress_msgs)
 
-    with patch.object(updater, "_fetch_json", side_effect=fake_fetch_branch):
+    with (
+        patch.object(updater, "_github_http_head_sha", return_value=""),
+        patch.object(updater, "_fetch_json", side_effect=fake_fetch_branch),
+    ):
         up_to_date = updater.check_for_updates(proj, current_version="0.1.0")
     assert up_to_date is not None
     assert up_to_date.available is False
@@ -2172,6 +2181,7 @@ def test_github_update_check_notification_and_inplace_apply(tmp_path: Path) -> N
     (git_proj / "dropsort").mkdir(parents=True)
     with (
         patch.object(updater, "get_local_revision", return_value=("111111111111", git_proj)),
+        patch.object(updater, "_github_http_head_sha", return_value=""),
         patch.object(updater, "_fetch_json", return_value=None),
         patch.object(updater, "_git_remote_head_sha", return_value="cafebabe9876543210"),
         patch.object(updater, "_is_ancestor", return_value=False),
@@ -2181,6 +2191,17 @@ def test_github_update_check_notification_and_inplace_apply(tmp_path: Path) -> N
     assert git_info.available is True
     assert git_info.source == "git"
     assert git_info.short_id == "cafebab"
+
+    # 3c. Instant push detection via Git Smart HTTP even when REST API is cached/unavailable
+    with (
+        patch.object(updater, "get_local_revision", return_value=(remote_sha, None)),
+        patch.object(updater, "_github_http_head_sha", return_value="9999888877776666555544443333222211110000"),
+        patch.object(updater, "_fetch_json", return_value=None),
+    ):
+        live_info = updater.check_for_updates(proj, current_version="0.1.0")
+    assert live_info is not None
+    assert live_info.available is True
+    assert live_info.short_id == "9999888"
 
     # 4. MainWindow notification, Settings UI controls, periodic timer & tray action
     dl = tmp_path / "Downloads"
@@ -2221,6 +2242,19 @@ def test_github_update_check_notification_and_inplace_apply(tmp_path: Path) -> N
         assert "deadbee" in win.update_banner.title_lbl.text()
         assert win.update_banner.update_now_btn.text() == "Update now"
         assert "#FACC15" in win.update_banner.update_now_btn.styleSheet()
+
+        # Manual "Check now" while visible asks "Update now" vs "Later" and NEVER auto-updates
+        from dropsort.ui.dialogs import ConfirmDialog
+
+        win.show()
+        with (
+            patch.object(ConfirmDialog, "ask", return_value=False) as mock_ask,
+            patch.object(win, "_apply_pending_update") as mock_apply,
+        ):
+            win._on_update_check_finished(True, branch_info)
+        mock_ask.assert_called_once()
+        mock_apply.assert_not_called()
+        assert not win.update_banner.isHidden()
 
         win._on_update_check_finished(False, up_to_date)
         assert win._pending_update is None
