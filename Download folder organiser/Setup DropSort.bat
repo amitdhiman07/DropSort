@@ -21,44 +21,53 @@ if not exist ".venv\Scripts\pythonw.exe" (
 
 if not "!NEED_VENV!"=="1" goto :after_venv
 
-set "PY_CMD="
-for %%V in (3.12 3.11 3.13 3.10 3.9) do (
-    if "!PY_CMD!"=="" (
-        py -%%V -c "import sys" >nul 2>&1 && set "PY_CMD=py -%%V"
+set "PY_EXE="
+set "PY_ARG="
+call :find_python
+
+if "!PY_EXE!"=="" (
+    echo Compatible Python ^(3.9-3.14^) was not found.
+    echo [0/3] Installing Python 3.12.10 automatically...
+    where winget >nul 2>&1
+    if not errorlevel 1 (
+        winget install -e --id Python.Python.3.12 --scope user --accept-package-agreements --accept-source-agreements
+        call :find_python
     )
 )
-if "!PY_CMD!"=="" (
-    where py >nul 2>&1 && set "PY_CMD=py -3"
+
+if "!PY_EXE!"=="" (
+    echo Downloading official Python 3.12.10 installer...
+    set "PY_URL=https://www.python.org/ftp/python/3.12.10/python-3.12.10-amd64.exe"
+    if /i "%PROCESSOR_ARCHITECTURE%"=="x86" if not defined PROCESSOR_ARCHITEW6432 (
+        set "PY_URL=https://www.python.org/ftp/python/3.12.10/python-3.12.10.exe"
+    )
+    set "PY_INST=%TEMP%\python-3.12.10-setup.exe"
+    where curl.exe >nul 2>&1
+    if not errorlevel 1 (
+        curl.exe -fsSL "!PY_URL!" -o "!PY_INST!"
+    )
+    if not exist "!PY_INST!" (
+        powershell -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; Invoke-WebRequest -Uri '!PY_URL!' -OutFile '!PY_INST!'"
+    )
+    if exist "!PY_INST!" (
+        echo Running silent Python 3.12.10 setup ^(this may take 1-2 minutes^)...
+        "!PY_INST!" /quiet InstallAllUsers=0 PrependPath=1 Include_launcher=1 Include_test=0
+        del /q "!PY_INST!" >nul 2>&1
+        call :find_python
+    )
 )
-if "!PY_CMD!"=="" (
-    where python >nul 2>&1 && set "PY_CMD=python"
-)
-if "!PY_CMD!"=="" (
-    echo Python 3.10-3.13 was not found on your system.
+
+if "!PY_EXE!"=="" (
+    echo.
+    echo Could not install Python 3.12 automatically.
     echo Please install Python 3.12 from https://www.python.org/downloads/windows/
     echo Make sure to check "Add python.exe to PATH" during installation.
     pause
     exit /b 1
 )
 
-set "PY_MAJ=0"
-set "PY_MIN=0"
-for /f "tokens=2 delims= " %%V in ('!PY_CMD! --version 2^>^&1') do (
-    for /f "tokens=1,2 delims=." %%A in ("%%V") do (
-        set "PY_MAJ=%%A"
-        set "PY_MIN=%%B"
-    )
-)
-if !PY_MAJ! EQU 3 if !PY_MIN! GEQ 15 (
-    echo Detected Python !PY_MAJ!.!PY_MIN!, which is too new for PySide6 prebuilt wheels.
-    echo Please install Python 3.12 or 3.11 from https://www.python.org/downloads/windows/
-    echo Then re-run Setup DropSort.bat.
-    pause
-    exit /b 1
-)
-
-echo [1/3] Creating virtual environment with !PY_CMD!...
-!PY_CMD! -m venv .venv
+echo [1/3] Creating virtual environment with "!PY_EXE!" !PY_ARG!...
+"!PY_EXE!" !PY_ARG! -m venv .venv
 if errorlevel 1 (
     echo Failed to create virtual environment.
     pause
@@ -102,3 +111,40 @@ del /q "%SHORTCUT_VBS%" >nul 2>&1
 echo Launching DropSort...
 start "" wscript.exe "%~dp0Launch DropSort.vbs"
 exit /b 0
+
+:find_python
+for %%V in (3.12 3.11 3.13 3.10 3.9 3.14) do (
+    call :try_py "py" "-%%V"
+)
+call :try_py "%LocalAppData%\Programs\Python\Launcher\py.exe" "-3.12"
+call :try_py "%LocalAppData%\Programs\Python\Python312\python.exe" ""
+call :try_py "%LocalAppData%\Programs\Python\Python311\python.exe" ""
+call :try_py "%LocalAppData%\Programs\Python\Python313\python.exe" ""
+call :try_py "%ProgramFiles%\Python312\python.exe" ""
+call :try_py "%ProgramFiles%\Python311\python.exe" ""
+call :try_py "py" "-3"
+call :try_py "python" ""
+goto :eof
+
+:try_py
+if not "!PY_EXE!"=="" goto :eof
+set "CAND=%~1"
+set "CAND_ARG=%~2"
+set "VER_TMP=%TEMP%\dropsort_pyver_%RANDOM%.txt"
+if "%CAND_ARG%"=="" (
+    "%CAND%" -c "import sys" >nul 2>&1 || goto :eof
+    "%CAND%" --version > "%VER_TMP%" 2>&1
+) else (
+    "%CAND%" %CAND_ARG% -c "import sys" >nul 2>&1 || goto :eof
+    "%CAND%" %CAND_ARG% --version > "%VER_TMP%" 2>&1
+)
+for /f "usebackq tokens=2 delims= " %%V in ("%VER_TMP%") do (
+    for /f "tokens=1,2 delims=." %%A in ("%%V") do (
+        if %%A EQU 3 if %%B GEQ 9 if %%B LEQ 14 (
+            set "PY_EXE=%CAND%"
+            set "PY_ARG=%CAND_ARG%"
+        )
+    )
+)
+del /q "%VER_TMP%" >nul 2>&1
+goto :eof
