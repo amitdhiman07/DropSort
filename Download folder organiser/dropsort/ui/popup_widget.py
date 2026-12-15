@@ -367,6 +367,7 @@ class AvatarNotificationWidget(QWidget):
 
         self.palette = palette
         self._action_cb: Optional[Callable[[], None]] = None
+        self._secondary_cb: Optional[Callable[[], None]] = None
         self._persistent = False
         self._current_duration_ms = 4400
         self._slide_anim: Optional[QPropertyAnimation] = None
@@ -426,6 +427,12 @@ class AvatarNotificationWidget(QWidget):
         self.action_btn.hide()
         btn_line.addWidget(self.action_btn)
 
+        self.secondary_btn = QPushButton("Later")
+        self.secondary_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.secondary_btn.clicked.connect(self._on_secondary_clicked)
+        self.secondary_btn.hide()
+        btn_line.addWidget(self.secondary_btn)
+
         self.open_btn = QPushButton("Open DropSort")
         self.open_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.open_btn.clicked.connect(self._on_open_clicked)
@@ -473,6 +480,11 @@ class AvatarNotificationWidget(QWidget):
             "border: none; border-radius: 9px; font-size: 11.5px; font-weight: 600; padding: 4px 11px; } "
             f"QPushButton:hover {{ background-color: {palette.accent}; color: {palette.accent_text_on}; }}"
         )
+        self.secondary_btn.setStyleSheet(
+            f"QPushButton {{ background-color: {palette.bg_surface_alt}; color: {palette.text_primary}; "
+            f"border: 1px solid {palette.border}; border-radius: 9px; font-size: 11.5px; font-weight: 600; padding: 4px 11px; }} "
+            f"QPushButton:hover {{ background-color: {palette.bg_hover}; }}"
+        )
         self.open_btn.setStyleSheet(
             f"QPushButton {{ background-color: {palette.bg_surface_alt}; color: {palette.text_primary}; "
             f"border: 1px solid {palette.border}; border-radius: 9px; font-size: 11.5px; font-weight: 600; padding: 4px 11px; }} "
@@ -509,6 +521,8 @@ class AvatarNotificationWidget(QWidget):
         duration_ms: int = 4400,
         stage_badge: str = "",
         persistent: bool = False,
+        secondary_label: str = "",
+        secondary_cb: Optional[Callable[[], None]] = None,
     ) -> None:
         self._dismiss_timer.stop()
         self._countdown_anim.stop()
@@ -558,11 +572,35 @@ class AvatarNotificationWidget(QWidget):
         self.title_lbl.setText(title)
         self.body_lbl.setText(message)
         self._action_cb = action_cb
+        self._secondary_cb = secondary_cb
+
+        if stage_badge == "UPDATE":
+            self.action_btn.setStyleSheet(
+                "QPushButton { "
+                "background: qlineargradient(x1:0, y1:0, x2:0, y2:1, "
+                "stop:0 #FEF08A, stop:0.45 #FACC15, stop:1 #EAB308); "
+                "color: #3F2000; border: 1px solid #CA8A04; border-top-color: #FEF9C3; "
+                "border-radius: 9px; font-size: 11.5px; font-weight: 700; padding: 4px 12px; } "
+                "QPushButton:hover { "
+                "background: qlineargradient(x1:0, y1:0, x2:0, y2:1, "
+                "stop:0 #FEF9C3, stop:0.45 #FDE047, stop:1 #FACC15); }"
+            )
+        else:
+            self.apply_palette(self.palette)
+
         if action_cb and action_label:
             self.action_btn.setText(action_label.replace("&", "&&"))
             self.action_btn.show()
         else:
             self.action_btn.hide()
+
+        if secondary_cb and secondary_label:
+            self.secondary_btn.setText(secondary_label.replace("&", "&&"))
+            self.secondary_btn.show()
+            self.open_btn.hide()
+        else:
+            self.secondary_btn.hide()
+            self.open_btn.show()
 
         was_visible = self.isVisible()
         target = self._target_geometry()
@@ -653,6 +691,15 @@ class AvatarNotificationWidget(QWidget):
     def _on_action_clicked(self) -> None:
         cb = self._action_cb
         self._action_cb = None
+        self._secondary_cb = None
+        self.dismiss()
+        if cb:
+            cb()
+
+    def _on_secondary_clicked(self) -> None:
+        cb = self._secondary_cb
+        self._action_cb = None
+        self._secondary_cb = None
         self.dismiss()
         if cb:
             cb()

@@ -2211,10 +2211,21 @@ def test_github_update_check_notification_and_inplace_apply(tmp_path: Path) -> N
         assert win.popup_widget.isVisible()
         assert win.popup_widget._persistent is True
         assert win.popup_widget.action_btn.text() == "Update now"
+        assert win.popup_widget.secondary_btn.text() == "Later"
+        assert not win.popup_widget.secondary_btn.isHidden()
+        assert win.update_banner.isHidden()
+
+        # Clicking "Later" dismisses popup and pins the yellow glossy banner above in the tool
+        win.popup_widget._on_secondary_clicked()
+        assert not win.update_banner.isHidden()
+        assert "deadbee" in win.update_banner.title_lbl.text()
+        assert win.update_banner.update_now_btn.text() == "Update now"
+        assert "#FACC15" in win.update_banner.update_now_btn.styleSheet()
 
         win._on_update_check_finished(False, up_to_date)
         assert win._pending_update is None
         assert win.install_update_btn.isHidden()
+        assert win.update_banner.isHidden()
         assert not win.tray_install_upd_act.isVisible()
         assert "Up to date" in win.update_status_lbl.text()
 

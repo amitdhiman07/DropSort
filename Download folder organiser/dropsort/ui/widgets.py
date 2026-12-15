@@ -466,6 +466,127 @@ class StatTile(QFrame):
         super().mouseReleaseEvent(event)
 
 
+class UpdatePinnedBanner(QFrame):
+    """Pinned top yellow glossy banner shown when user defers an update ('Later')."""
+
+    update_clicked = Signal()
+    dismiss_clicked = Signal()
+
+    def __init__(self, palette: Palette) -> None:
+        super().__init__()
+        self._palette = palette
+        self.setObjectName("UpdatePinnedBanner")
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(16, 9, 12, 9)
+        lay.setSpacing(12)
+
+        self.badge_lbl = QLabel("UPDATE")
+        lay.addWidget(self.badge_lbl)
+
+        text_col = QVBoxLayout()
+        text_col.setSpacing(1)
+        self.title_lbl = QLabel("Update available")
+        self.sub_lbl = QLabel("A newer version of DropSort is ready to install.")
+        self.sub_lbl.setWordWrap(True)
+        text_col.addWidget(self.title_lbl)
+        text_col.addWidget(self.sub_lbl)
+        lay.addLayout(text_col, stretch=1)
+
+        self.update_now_btn = QPushButton("Update now")
+        self.update_now_btn.setObjectName("YellowGlossyUpdateBtn")
+        self.update_now_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.update_now_btn.clicked.connect(self.update_clicked.emit)
+        lay.addWidget(self.update_now_btn)
+
+        self.dismiss_btn = QPushButton("×")
+        self.dismiss_btn.setFixedSize(24, 24)
+        self.dismiss_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.dismiss_btn.setToolTip("Hide reminder")
+        self.dismiss_btn.clicked.connect(self._on_dismiss)
+        lay.addWidget(self.dismiss_btn)
+
+        self.apply_palette(palette)
+        self.hide()
+
+    def _on_dismiss(self) -> None:
+        self.hide()
+        self.dismiss_clicked.emit()
+
+    def show_update(self, short_id: str, summary: str) -> None:
+        self.title_lbl.setText(f"Update available ({short_id})")
+        self.sub_lbl.setText(summary or "New DropSort features and fixes are ready on GitHub.")
+        self.update_now_btn.setText("Update now")
+        self.update_now_btn.setEnabled(True)
+        self.show()
+
+    def set_updating(self, msg: str) -> None:
+        self.update_now_btn.setText("Updating…")
+        self.update_now_btn.setEnabled(False)
+        self.sub_lbl.setText(msg)
+
+    def apply_palette(self, palette: Palette) -> None:
+        self._palette = palette
+        if palette.name == "light":
+            bg_grad = (
+                "qlineargradient(x1:0, y1:0, x2:0, y2:1, "
+                "stop:0 #FFFBEB, stop:0.55 #FEF3C7, stop:1 #FDE68A)"
+            )
+            border_col = "#F59E0B"
+            top_gloss = "#FEF9C3"
+            title_col = "#78350F"
+            sub_col = "#92400E"
+            badge_bg = "#F59E0B"
+            badge_fg = "#FFFFFF"
+            close_col = "#92400E"
+            close_hover = "rgba(146, 64, 14, 0.14)"
+        else:
+            bg_grad = (
+                "qlineargradient(x1:0, y1:0, x2:0, y2:1, "
+                "stop:0 #4A360B, stop:0.6 #382707, stop:1 #2A1D04)"
+            )
+            border_col = "#D97706"
+            top_gloss = "#FBBF24"
+            title_col = "#FEF3C7"
+            sub_col = "#FDE68A"
+            badge_bg = "#F59E0B"
+            badge_fg = "#271700"
+            close_col = "#FDE68A"
+            close_hover = "rgba(254, 243, 199, 0.15)"
+
+        self.setStyleSheet(
+            f"#UpdatePinnedBanner {{ background: {bg_grad}; border: 1.5px solid {border_col}; "
+            f"border-top: 1.5px solid {top_gloss}; border-radius: 14px; }}"
+        )
+        self.badge_lbl.setStyleSheet(
+            f"background-color: {badge_bg}; color: {badge_fg}; border: none; "
+            "border-radius: 8px; padding: 3px 8px; font-size: 10px; font-weight: 800; letter-spacing: 0.6px;"
+        )
+        self.title_lbl.setStyleSheet(
+            f"color: {title_col}; font-size: 13px; font-weight: 700; background: transparent; border: none;"
+        )
+        self.sub_lbl.setStyleSheet(
+            f"color: {sub_col}; font-size: 12px; font-weight: 500; background: transparent; border: none;"
+        )
+        self.update_now_btn.setStyleSheet(
+            "QPushButton { "
+            "background: qlineargradient(x1:0, y1:0, x2:0, y2:1, "
+            "stop:0 #FEF08A, stop:0.45 #FACC15, stop:1 #EAB308); "
+            "color: #3F2000; border: 1px solid #CA8A04; border-top-color: #FEF9C3; "
+            "border-radius: 14px; padding: 6px 16px; font-size: 12.5px; font-weight: 700; } "
+            "QPushButton:hover { "
+            "background: qlineargradient(x1:0, y1:0, x2:0, y2:1, "
+            "stop:0 #FEF9C3, stop:0.45 #FDE047, stop:1 #FACC15); } "
+            "QPushButton:pressed { background: #EAB308; } "
+            "QPushButton:disabled { background: #E5E7EB; color: #6B7280; border-color: #D1D5DB; }"
+        )
+        self.dismiss_btn.setStyleSheet(
+            f"QPushButton {{ background: transparent; color: {close_col}; border: none; "
+            "border-radius: 12px; font-size: 15px; font-weight: 700; } "
+            f"QPushButton:hover {{ background-color: {close_hover}; }}"
+        )
+
+
 class ToastBanner(QFrame):
     """Floating bottom pill toast with optional Undo action and auto-dismiss."""
 

@@ -92,6 +92,7 @@ from dropsort.ui.widgets import (
     StatTile,
     StatusBadge,
     ToastBanner,
+    UpdatePinnedBanner,
     format_bytes,
     format_clock_time,
     format_day_group,
@@ -416,6 +417,11 @@ class DropSortMainWindow(QMainWindow):
         main_layout = QVBoxLayout(main_col)
         main_layout.setContentsMargins(28, 22, 28, 18)
         main_layout.setSpacing(16)
+
+        # Pinned Yellow Glossy Update Banner (shown when update deferred via 'Later')
+        self.update_banner = UpdatePinnedBanner(self.palette)
+        self.update_banner.update_clicked.connect(self._apply_pending_update)
+        main_layout.addWidget(self.update_banner)
 
         # Top Command Bar
         top_bar = QHBoxLayout()
@@ -2019,6 +2025,8 @@ class DropSortMainWindow(QMainWindow):
                     self._onboarding_palette_dirty = True
 
             self.latest_list_view.apply_palette(self.palette)
+            if hasattr(self, "update_banner"):
+                self.update_banner.apply_palette(self.palette)
             self.preview_list_view.apply_palette(self.palette)
             self.history_list_view.apply_palette(self.palette)
             self.analytics_page.apply_palette(self.palette)
@@ -2217,6 +2225,8 @@ class DropSortMainWindow(QMainWindow):
         force: bool = False,
         stage_badge: str = "",
         persistent: bool = False,
+        secondary_label: str = "",
+        secondary_cb: Optional[Callable[[], None]] = None,
     ) -> None:
         if not force and not self.config.show_popup_widget:
             if not persistent and hasattr(self, "tray") and self.tray.isVisible():
@@ -2236,6 +2246,8 @@ class DropSortMainWindow(QMainWindow):
             action_cb=action_cb,
             stage_badge=stage_badge,
             persistent=persistent,
+            secondary_label=secondary_label,
+            secondary_cb=secondary_cb,
         )
 
     def _undo_move_direct(self, record_id: int) -> None:
@@ -3063,6 +3075,8 @@ class DropSortMainWindow(QMainWindow):
             if manual or info.remote_id != self.config.last_notified_update:
                 self.config.last_notified_update = info.remote_id
                 self.config.save()
+                if not self.config.show_popup_widget and not manual:
+                    self._pin_update_banner()
                 self._show_avatar_popup(
                     "happy",
                     f"DropSort update ready ({info.short_id})",
@@ -3072,6 +3086,8 @@ class DropSortMainWindow(QMainWindow):
                     force=manual,
                     stage_badge="UPDATE",
                     persistent=True,
+                    secondary_label="Later",
+                    secondary_cb=self._pin_update_banner,
                 )
         else:
             self._pending_update = None
@@ -3082,8 +3098,19 @@ class DropSortMainWindow(QMainWindow):
                 self.install_update_btn.setVisible(False)
             if hasattr(self, "tray_install_upd_act"):
                 self.tray_install_upd_act.setVisible(False)
+            if hasattr(self, "update_banner"):
+                self.update_banner.hide()
             if manual:
                 self._show_toast(f"DropSort is up to date ({rev})")
+
+    def _pin_update_banner(self) -> None:
+        if not self._pending_update or not self._pending_update.available:
+            return
+        if hasattr(self, "update_banner"):
+            self.update_banner.show_update(
+                self._pending_update.short_id,
+                self._pending_update.summary or self._pending_update.title,
+            )
 
     def _apply_pending_update(self) -> None:
         if not self._pending_update or not self._pending_update.available:
@@ -3095,6 +3122,8 @@ class DropSortMainWindow(QMainWindow):
             self.install_update_btn.setEnabled(False)
         if hasattr(self, "check_updates_btn"):
             self.check_updates_btn.setEnabled(False)
+        if hasattr(self, "update_banner") and self.update_banner.isVisible():
+            self.update_banner.set_updating(f"Updating to {self._pending_update.short_id}...")
         if hasattr(self, "update_status_lbl"):
             self.update_status_lbl.setText(f"Updating to {self._pending_update.short_id}...")
         self._show_toast(f"Installing DropSort update {self._pending_update.short_id}...")
@@ -3106,6 +3135,8 @@ class DropSortMainWindow(QMainWindow):
     def _on_update_apply_progress(self, msg: str) -> None:
         if hasattr(self, "update_status_lbl"):
             self.update_status_lbl.setText(msg)
+        if hasattr(self, "update_banner") and self.update_banner.isVisible():
+            self.update_banner.set_updating(msg)
 
     def _on_update_apply_finished(self, ok: bool, msg: str) -> None:
         if hasattr(self, "check_updates_btn"):
@@ -3116,6 +3147,8 @@ class DropSortMainWindow(QMainWindow):
                 self.install_update_btn.setVisible(False)
             if hasattr(self, "tray_install_upd_act"):
                 self.tray_install_upd_act.setVisible(False)
+            if hasattr(self, "update_banner"):
+                self.update_banner.hide()
             if hasattr(self, "update_status_lbl"):
                 self.update_status_lbl.setText(msg)
             self._relaunch_on_quit = True
@@ -3130,6 +3163,11 @@ class DropSortMainWindow(QMainWindow):
         else:
             if hasattr(self, "install_update_btn"):
                 self.install_update_btn.setEnabled(True)
+            if hasattr(self, "update_banner") and self._pending_update:
+                self.update_banner.show_update(
+                    self._pending_update.short_id,
+                    f"Update failed: {msg}",
+                )
             if hasattr(self, "update_status_lbl"):
                 self.update_status_lbl.setText(f"Update failed: {msg}")
             ConfirmDialog.notify(self, self.palette, "Update Failed", msg, tone="warning")
