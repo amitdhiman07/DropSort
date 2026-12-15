@@ -8,10 +8,12 @@ export PATH="/opt/homebrew/bin:/usr/local/bin:/Library/Frameworks/Python.framewo
 
 SETUP_ONLY=0
 NON_INTERACTIVE=0
+FORCE_SETUP=0
 for arg in "$@"; do
     case "$arg" in
         --setup-only) SETUP_ONLY=1 ;;
         --non-interactive) NON_INTERACTIVE=1 ;;
+        --setup) FORCE_SETUP=1 ;;
     esac
 done
 
@@ -76,18 +78,18 @@ find_python3() {
 
 install_python_macos() {
     if command -v brew >/dev/null 2>&1; then
-        echo "[DropSort] Installing Python 3.12 via Homebrew..."
+        echo "  Installing Python 3.12 via Homebrew..."
         brew install python@3.12 && return 0
     fi
 
-    echo "[DropSort] Downloading official universal macOS Python 3.12 installer..."
+    echo "  Downloading official universal macOS Python 3.12 installer..."
     local pkg_path="/tmp/python-3.12.10-macos11.pkg"
     if ! curl -fSL --connect-timeout 15 -o "$pkg_path" "https://www.python.org/ftp/python/3.12.10/python-3.12.10-macos11.pkg"; then
-        echo "[DropSort] Failed to download Python installer. Check your internet connection or install Python 3.12 from https://www.python.org/downloads/macos/"
+        echo "  Failed to download Python installer. Install Python 3.12 from https://www.python.org/downloads/macos/"
         return 1
     fi
 
-    echo "[DropSort] Launching macOS Python installer (approve prompt if asked)..."
+    echo "  Opening macOS Python installer (approve prompt if asked)..."
     if ! open -W "$pkg_path"; then
         rm -f "$pkg_path"
         return 1
@@ -96,68 +98,32 @@ install_python_macos() {
     return 0
 }
 
-if ! venv_is_healthy; then
-    if [ "$NON_INTERACTIVE" -eq 0 ] && [ "$SETUP_ONLY" -eq 0 ] && [ -t 0 ] && [ ! -f "$PROJECT_DIR/.venv/.consent_accepted" ]; then
-        echo "------------------------------------------------------------"
-        echo "  PRIVACY & LOCAL DATA DISCLAIMER"
-        echo "------------------------------------------------------------"
-        echo "  DropSort runs 100% locally on your Mac."
-        echo "  All file sorting, PDF/OCR analysis, history, and optional"
-        echo "  local AI stay strictly on your device — no files or user"
-        echo "  data are ever uploaded or shared with external servers."
-        echo "------------------------------------------------------------"
-        echo ""
-        printf "Do you understand and consent to proceed with local setup? (Y/N): "
-        read -r CONSENT_REPLY
-        case "$CONSENT_REPLY" in
-            [Yy]|[Yy][Ee][Ss]) ;;
-            *)
-                echo ""
-                echo "Setup cancelled because consent was not provided."
-                exit 1
-                ;;
-        esac
-        echo ""
-    fi
-
-    LOG_FILE="/tmp/dropsort_setup.log"
-    if [ "$NON_INTERACTIVE" -eq 1 ]; then
-        exec > "$LOG_FILE" 2>&1
-    else
-        exec > >(tee "$LOG_FILE") 2>&1
-    fi
-    if [ -r /etc/ssl/cert.pem ]; then
-        export SSL_CERT_FILE="${SSL_CERT_FILE:-/etc/ssl/cert.pem}"
-    fi
-
-    echo "[DropSort] Checking Python 3.9+..."
+if [ "$FORCE_SETUP" -eq 1 ] || ! venv_is_healthy; then
     PYTHON_BIN="$(find_python3 || true)"
 
     if [ -z "$PYTHON_BIN" ]; then
         if [ "$NON_INTERACTIVE" -eq 1 ]; then
-            echo "[DropSort] No Python 3.9+ found in non-interactive mode."
             exit 2
         fi
         install_python_macos || exit 1
         PYTHON_BIN="$(find_python3 || true)"
         if [ -z "$PYTHON_BIN" ]; then
-            echo "[DropSort] Python 3.9+ still not found after install. Please reopen Launch DropSort.command once Python finishes installing."
+            echo "  Python 3.9+ was not detected after install. Please reopen Launch DropSort.command."
             exit 1
         fi
     fi
 
-    echo "[DropSort] Setting up virtual environment using $PYTHON_BIN..."
-    rm -rf "$PROJECT_DIR/.venv"
-    "$PYTHON_BIN" -m venv "$PROJECT_DIR/.venv"
-    "$PROJECT_DIR/.venv/bin/python3" -m pip install --upgrade pip
-    "$PROJECT_DIR/.venv/bin/python3" -m pip install -r "$PROJECT_DIR/requirements.txt"
-
-    if ! venv_is_healthy; then
-        echo "[DropSort] Dependency verification failed. See $LOG_FILE for details."
-        exit 1
+    export PYTHONPATH="$PROJECT_DIR"
+    INSTALLER_ARGS=("--project-root" "$PROJECT_DIR")
+    if [ "$NON_INTERACTIVE" -eq 1 ]; then
+        INSTALLER_ARGS+=("--non-interactive")
     fi
-    touch "$PROJECT_DIR/.venv/.consent_accepted" 2>/dev/null || true
-    echo "[DropSort] Environment ready!"
+    if [ "$SETUP_ONLY" -eq 1 ]; then
+        INSTALLER_ARGS+=("--no-launch")
+    fi
+
+    "$PYTHON_BIN" -m dropsort.installer "${INSTALLER_ARGS[@]}"
+    exit $?
 fi
 
 if [ "$SETUP_ONLY" -eq 1 ]; then

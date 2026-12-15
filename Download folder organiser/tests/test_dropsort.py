@@ -889,10 +889,15 @@ def test_packaging_and_ci_files_valid() -> None:
     cmd_text = cmd_launcher.read_text(encoding="utf-8")
     assert "com.apple.quarantine" in cmd_text
     assert "xcode-select" in cmd_text
-    assert "PRIVACY & LOCAL DATA DISCLAIMER" in cmd_text
+    assert "dropsort.installer" in cmd_text
     bat_text = (repo_root / "Setup DropSort.bat").read_text(encoding="utf-8")
-    assert "PRIVACY ^& LOCAL DATA DISCLAIMER" in bat_text
-    assert "strictly on your device" in bat_text
+    assert "dropsort.installer" in bat_text
+    linux_text = (repo_root / "install_linux.sh").read_text(encoding="utf-8")
+    assert "dropsort.installer" in linux_text
+    inst_text = (repo_root / "dropsort" / "installer.py").read_text(encoding="utf-8")
+    assert "Privacy & Local Data Consent" in inst_text
+    assert "llama3.2:1b" in inst_text
+    assert "llama3.2" in inst_text
 
     if sys.platform == "darwin":
         syntax = subprocess.run(["bash", "-n", str(cmd_launcher)], capture_output=True, text=True, check=False)
@@ -2266,3 +2271,61 @@ def test_github_update_check_notification_and_inplace_apply(tmp_path: Path) -> N
     win._quitting = True
     win.close()
     app.processEvents()
+
+
+def test_interactive_installer_consent_ai_progress_and_config(tmp_path: Path) -> None:
+    import io
+    import dropsort.installer as installer
+
+    proj = tmp_path / "DropSortInst"
+    proj.mkdir()
+    cfg_file = tmp_path / "inst_cfg.json"
+
+    # 1. Pip progress parser + bar formatting
+    pct, msg = installer._pip_progress_parser("Downloading PySide6-6.10.3.whl", 15)
+    assert pct > 15 and "PySide6" in msg
+    assert "[#" in installer._format_bar(50)
+
+    # 2. Declining consent cancels cleanly without modifying project/config
+    with (
+        patch.object(DropSortConfig, "config_path", return_value=cfg_file),
+        patch("builtins.input", side_effect=["n"]),
+    ):
+        rc = installer.run_installer(proj, non_interactive=False, no_launch=True)
+    assert rc == 1
+    assert not (proj / ".venv" / ".consent_accepted").exists()
+    assert not cfg_file.exists()
+
+    # 3. Accepting consent + picking Lite AI (llama3.2:1b) installs Ollama/model and persists config
+    ansi = installer._Ansi(False)
+    pull_stream = io.BytesIO(
+        b'{"status":"pulling manifest"}\n'
+        b'{"status":"pulling layer","completed":52428800,"total":104857600}\n'
+        b'{"status":"success"}\n'
+    )
+    with patch("urllib.request.urlopen", return_value=pull_stream):
+        ok_pull, pull_msg = installer.pull_ollama_model("llama3.2:1b", ansi, tmp_path / "pull.log")
+    assert ok_pull is True, pull_msg
+
+    with (
+        patch.object(DropSortConfig, "config_path", return_value=cfg_file),
+        patch("builtins.input", side_effect=["y", "2"]),
+        patch.object(installer, "ensure_venv_and_deps", return_value=(True, "ok")),
+        patch.object(installer, "find_ollama_binary", return_value=None),
+        patch.object(installer, "install_ollama_binary", return_value=(True, "ok")) as mock_ol_inst,
+        patch.object(installer, "start_ollama_service", return_value=True),
+        patch.object(installer, "pull_ollama_model", return_value=(True, "ready")) as mock_pull,
+        patch.object(installer, "setup_os_shortcuts", return_value=(True, "shortcut")),
+    ):
+        rc_ok = installer.run_installer(proj, non_interactive=False, no_launch=True)
+    assert rc_ok == 0
+    mock_ol_inst.assert_called_once()
+    mock_pull.assert_called_once()
+    assert mock_pull.call_args[0][0] == "llama3.2:1b"
+    assert (proj / ".venv" / ".consent_accepted").exists()
+
+    saved = DropSortConfig.load(cfg_file)
+    assert saved.privacy_consent_accepted is True
+    assert saved.use_ollama_fallback is True
+    assert saved.ai_smart_nesting is True
+    assert saved.ollama_model == "llama3.2:1b"
