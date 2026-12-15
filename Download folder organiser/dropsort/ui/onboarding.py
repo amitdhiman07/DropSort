@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 from pathlib import Path
 from typing import Callable, List, Optional, Tuple
 
@@ -15,7 +14,7 @@ from PySide6.QtCore import (
     QVariantAnimation,
     Signal,
 )
-from PySide6.QtGui import QColor, QMouseEvent, QPainter, QPainterPath, QPen
+from PySide6.QtGui import QColor, QMouseEvent, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
     QFileDialog,
     QFrame,
@@ -44,79 +43,37 @@ from dropsort.ui.theme import Palette
 
 
 class AnimatedLogoWidget(QWidget):
-    """Crisp vector DropSort emblem with gentle breathing & floating arrow motion."""
+    """The DropSort app icon, drawn crisply at any DPI.
 
-    def __init__(self, palette: Palette) -> None:
+    (Name kept for compatibility; it is intentionally static.)
+    """
+
+    _ICON_PATH = Path(__file__).resolve().parent / "dropsort_icon.png"
+
+    def __init__(self, palette: Palette, icon_size: int = 64) -> None:
         super().__init__()
         self.palette = palette
-        self._phase = 0.0
-        self.setFixedSize(96, 96)
-
-        self._anim = QVariantAnimation(self)
-        self._anim.setStartValue(0.0)
-        self._anim.setEndValue(2.0 * math.pi)
-        self._anim.setDuration(2600)
-        self._anim.setLoopCount(-1)
-        self._anim.valueChanged.connect(self._on_tick)
-
-    def showEvent(self, event) -> None:  # noqa: N802
-        super().showEvent(event)
-        if self._anim.state() != QVariantAnimation.State.Running:
-            self._anim.start()
-
-    def hideEvent(self, event) -> None:  # noqa: N802
-        self._anim.stop()
-        super().hideEvent(event)
-
-    def _on_tick(self, value) -> None:
-        self._phase = float(value)
-        self.update()
+        self._icon_size = icon_size
+        self._pixmap = QPixmap(str(self._ICON_PATH))
+        self.setFixedSize(icon_size + 8, icon_size + 8)
 
     def stop_animation(self) -> None:
-        self._anim.stop()
+        return
 
     def apply_palette(self, palette: Palette) -> None:
         self.palette = palette
         self.update()
 
     def paintEvent(self, event) -> None:  # noqa: N802
+        if self._pixmap.isNull():
+            return
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-
-        cx, cy = self.width() / 2.0, self.height() / 2.0
-        pulse = math.sin(self._phase)
-
-        # Soft halo
-        halo_r = 40.0 + pulse * 2.5
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor(22, 128, 251, 22))
-        p.drawEllipse(QRectF(cx - halo_r, cy - halo_r, halo_r * 2, halo_r * 2))
-
-        # Editorial rounded card base (subtle dark or Cobalt accent cluster)
-        card_rect = QRectF(cx - 28, cy - 28, 56, 56)
-        p.setBrush(QColor("#1680FB"))
-        p.drawRoundedRect(card_rect, 16, 16)
-
-        # Small vibrant corner accents inspired by editorial geometric badges
-        p.setBrush(QColor("#F24E1E"))
-        p.drawEllipse(QRectF(cx + 14, cy - 32, 14, 14))
-        p.setBrush(QColor("#0B7A4B"))
-        p.drawEllipse(QRectF(cx - 32, cy + 16, 11, 11))
-
-        # Animated downward sort arrow + tray bar
-        y_shift = pulse * 2.2
-        pen = QPen(QColor("#FFFFFF"), 3.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
-        p.setPen(pen)
-
-        arrow = QPainterPath()
-        arrow.moveTo(cx, cy - 12 + y_shift)
-        arrow.lineTo(cx, cy + 5 + y_shift)
-        arrow.moveTo(cx - 7.5, cy - 2 + y_shift)
-        arrow.lineTo(cx, cy + 5.5 + y_shift)
-        arrow.lineTo(cx + 7.5, cy - 2 + y_shift)
-        p.drawPath(arrow)
-
-        p.drawLine(int(cx - 11), int(cy + 13), int(cx + 11), int(cy + 13))
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        side = self._icon_size
+        x = (self.width() - side) / 2.0
+        y = (self.height() - side) / 2.0
+        p.drawPixmap(QRectF(x, y, side, side), self._pixmap, QRectF(self._pixmap.rect()))
         p.end()
 
 
@@ -252,6 +209,8 @@ class _FolderProbeWorker(QThread):
 class _FolderOptionRow(QFrame):
     """Clean selectable folder card for Desktop, Downloads, Documents, etc."""
 
+    changed = Signal()
+
     def __init__(
         self,
         label: str,
@@ -271,7 +230,7 @@ class _FolderOptionRow(QFrame):
         lay.setSpacing(12)
 
         self.checkbox = ModernCheckBox(checked, palette)
-        self.checkbox.toggled.connect(lambda _: self._update_style())
+        self.checkbox.toggled.connect(lambda _: (self._update_style(), self.changed.emit()))
         lay.addWidget(self.checkbox)
 
         text_col = QVBoxLayout()
@@ -299,6 +258,7 @@ class _FolderOptionRow(QFrame):
         if event.button() == Qt.MouseButton.LeftButton:
             self.checkbox.setChecked(not self.checkbox.isChecked())
             self._update_style()
+            self.changed.emit()
         super().mouseReleaseEvent(event)
 
     def _update_style(self, hovered: bool = False) -> None:
@@ -354,6 +314,7 @@ class OnboardingView(QWidget):
         self._probe_worker: Optional[_FolderProbeWorker] = None
         self._probe_results: Optional[List[Tuple[str, Path, int]]] = None
         self._min_spin_elapsed = False
+        self._welcome_done = False  # True when privacy was already accepted in DropSort Setup
 
         root = QVBoxLayout(self)
         top_margin = 44 if get_os_name() == "macos" else 24
@@ -378,14 +339,28 @@ class OnboardingView(QWidget):
         self.stack.addWidget(self._build_folders_step())
         root.addWidget(self.stack, stretch=1)
 
-        self.stack.currentChanged.connect(lambda idx: self.back_btn.setVisible(idx > 0))
+        self.stack.currentChanged.connect(self._sync_back_button)
         self.apply_palette(palette)
+        self._sync_profile_state()
 
     def selected_name(self) -> str:
         return self.name_input.text().strip()
 
+    def start_after_consent(self) -> None:
+        """Open on the profile step: privacy consent was already given in DropSort Setup."""
+        self._welcome_done = True
+        self.stack.setCurrentIndex(1)
+        self._sync_back_button(1)
+        QTimer.singleShot(140, lambda: self.name_input.setFocus())
+
+    def _sync_back_button(self, idx: int) -> None:
+        first_step = 1 if self._welcome_done else 0
+        self.back_btn.setVisible(idx > first_step)
+
     def _on_back(self) -> None:
         idx = self.stack.currentIndex()
+        if idx == 1 and self._welcome_done:
+            return
         if idx == 3:
             self.stack.setCurrentIndexAnimated(1)
         elif idx == 2:
@@ -403,46 +378,46 @@ class OnboardingView(QWidget):
         self.anim_logo = AnimatedLogoWidget(self.palette)
         lay.addWidget(self.anim_logo, alignment=Qt.AlignmentFlag.AlignCenter)
 
-        self.badge_lbl = QLabel(f"{__app_name__.upper()}  •  SMART ORGANISER")
-        lay.addWidget(self.badge_lbl, alignment=Qt.AlignmentFlag.AlignCenter)
+        lay.addSpacing(4)
 
-        self.welcome_title = QLabel("Order, effortlessly.")
+        self.welcome_title = QLabel("Welcome to DropSort")
         self.welcome_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         lay.addWidget(self.welcome_title)
 
         self.welcome_sub = QLabel(
-            "Keep your Downloads, Desktop, and Documents spotless automatically.\n"
-            "Screenshots, images, music, tools, and content-sorted PDFs — newest always first."
+            "DropSort moves new downloads into tidy subfolders as soon as they arrive. "
+            "Next, you'll choose which folders it looks after."
         )
         self.welcome_sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.welcome_sub.setWordWrap(True)
-        self.welcome_sub.setFixedWidth(520)
+        self.welcome_sub.setFixedWidth(480)
         lay.addWidget(self.welcome_sub, alignment=Qt.AlignmentFlag.AlignCenter)
 
-        lay.addSpacing(8)
+        lay.addSpacing(10)
 
-        # Local-first Privacy Disclaimer & Explicit User Consent Card
+        # Privacy summary and consent
         self.privacy_card = QFrame()
-        self.privacy_card.setFixedWidth(540)
+        self.privacy_card.setObjectName("PrivacyCard")
+        self.privacy_card.setFixedWidth(480)
         pc_lay = QVBoxLayout(self.privacy_card)
-        pc_lay.setContentsMargins(18, 14, 18, 14)
-        pc_lay.setSpacing(8)
+        pc_lay.setContentsMargins(20, 18, 20, 18)
+        pc_lay.setSpacing(6)
 
-        self.privacy_title = QLabel("100% Local & Private — Your Data Stays on This Device")
+        self.privacy_title = QLabel("Your files stay on this computer")
         pc_lay.addWidget(self.privacy_title)
 
         self.privacy_body = QLabel(
-            "DropSort processes files, PDFs, OCR text, optional local Ollama AI, and history purely "
-            "on this computer. No files, filenames, folder structures, or personal data are ever "
-            "uploaded to external servers."
+            "DropSort reads and moves files only on this device, and nothing from your files is "
+            "uploaded. It goes online only to check for updates, which you can turn off in Settings."
         )
         self.privacy_body.setWordWrap(True)
         pc_lay.addWidget(self.privacy_body)
+        pc_lay.addSpacing(6)
 
         consent_row = QFrame()
         consent_row.setCursor(Qt.CursorShape.PointingHandCursor)
         consent_lay = QHBoxLayout(consent_row)
-        consent_lay.setContentsMargins(0, 4, 0, 0)
+        consent_lay.setContentsMargins(0, 0, 0, 0)
         consent_lay.setSpacing(10)
 
         self.privacy_consent_chk = ModernCheckBox(self._initial_consent, self.palette)
@@ -450,8 +425,7 @@ class OnboardingView(QWidget):
         consent_lay.addWidget(self.privacy_consent_chk, alignment=Qt.AlignmentFlag.AlignTop)
 
         self.privacy_consent_lbl = QLabel(
-            "I understand my data remains strictly local on this device, and I consent to DropSort "
-            "scanning and organizing the folders I select."
+            "Allow DropSort to sort files in the folders I choose"
         )
         self.privacy_consent_lbl.setWordWrap(True)
         consent_lay.addWidget(self.privacy_consent_lbl, stretch=1)
@@ -467,13 +441,13 @@ class OnboardingView(QWidget):
         pc_lay.addWidget(consent_row)
         lay.addWidget(self.privacy_card, alignment=Qt.AlignmentFlag.AlignCenter)
 
-        self.consent_hint_lbl = QLabel("Please confirm consent above before continuing.")
+        self.consent_hint_lbl = QLabel("Tick the box above to continue")
         self.consent_hint_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         lay.addWidget(self.consent_hint_lbl, alignment=Qt.AlignmentFlag.AlignCenter)
 
         lay.addSpacing(6)
 
-        self.get_started_btn = QPushButton("Get Started")
+        self.get_started_btn = QPushButton("Get started")
         self.get_started_btn.setFixedSize(220, 44)
         self.get_started_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.get_started_btn.clicked.connect(self._on_get_started)
@@ -545,6 +519,7 @@ class OnboardingView(QWidget):
         self.name_input.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.name_input.setPlaceholderText("Your name (e.g. Amit)")
         self.name_input.returnPressed.connect(self._on_profile_continue)
+        self.name_input.textChanged.connect(lambda _: self._sync_profile_state())
         lay.addWidget(self.name_input, alignment=Qt.AlignmentFlag.AlignCenter)
 
         lay.addSpacing(6)
@@ -578,7 +553,16 @@ class OnboardingView(QWidget):
                     f"QPushButton:hover {{ border-color: #1680FB; background-color: {self.palette.bg_hover}; }}"
                 )
 
+    def _sync_profile_state(self) -> None:
+        has_name = bool(self.selected_name())
+        self.profile_next_btn.setEnabled(has_name)
+        self.profile_next_btn.setToolTip("" if has_name else "Enter your name to continue")
+
     def _on_profile_continue(self) -> None:
+        if not self.selected_name():
+            self._sync_profile_state()
+            self.name_input.setFocus()
+            return
         self.profile_selected.emit(self.selected_name(), self.selected_avatar)
         self._start_folder_probe()
 
@@ -667,7 +651,7 @@ class OnboardingView(QWidget):
         self.get_started_btn.setEnabled(accepted)
         self.skip_btn.setEnabled(accepted)
         self.consent_hint_lbl.setVisible(not accepted)
-        tip = "" if accepted else "Please acknowledge the local data privacy disclaimer above to proceed."
+        tip = "" if accepted else "Tick the box above to continue"
         self.get_started_btn.setToolTip(tip)
         self.skip_btn.setToolTip(tip)
 
@@ -730,8 +714,10 @@ class OnboardingView(QWidget):
         for label, path, count in results:
             checked = str(path) in self.initial_dirs or (not self.initial_dirs and label == "Downloads")
             row = _FolderOptionRow(label, path, count, checked, self.palette)
+            row.changed.connect(self._sync_finish_state)
             self._folder_rows.append(row)
             self.folder_list_lay.addWidget(row)
+        self._sync_finish_state()
 
     def _add_custom_folder(self) -> None:
         chosen = QFileDialog.getExistingDirectory(self, "Select Folder to Organize", str(Path.home()))
@@ -742,18 +728,27 @@ class OnboardingView(QWidget):
             if row.path == p:
                 row.checkbox.setChecked(True)
                 row._update_style()
+                self._sync_finish_state()
                 return
         count = 0
         if p.exists():
             count = sum(1 for e in p.iterdir() if not e.is_dir() and not e.name.startswith("."))
         row = _FolderOptionRow(p.name, p, count, True, self.palette)
+        row.changed.connect(self._sync_finish_state)
         self._folder_rows.append(row)
         self.folder_list_lay.addWidget(row)
+        self._sync_finish_state()
+
+    def _sync_finish_state(self) -> None:
+        any_selected = any(r.is_selected() for r in self._folder_rows)
+        self.finish_btn.setEnabled(any_selected)
+        self.finish_btn.setToolTip("" if any_selected else "Select at least one folder")
 
     def _finish_selection(self) -> None:
         selected = [str(r.path) for r in self._folder_rows if r.is_selected()]
-        if not selected and self._folder_rows:
-            selected = [str(self._folder_rows[0].path)]
+        if not selected:
+            self._sync_finish_state()
+            return
         self.profile_selected.emit(self.selected_name(), self.selected_avatar)
         self.completed.emit(selected)
 
@@ -773,34 +768,32 @@ class OnboardingView(QWidget):
             f"border: 1px solid {palette.border}; border-radius: 18px; font-size: 20px; padding-bottom: 2px; }} "
             f"QPushButton:hover {{ background-color: {palette.bg_hover}; }}"
         )
-        self.badge_lbl.setStyleSheet(
-            f"background-color: {palette.text_primary}; color: {palette.bg_canvas}; "
-            "border-radius: 10px; padding: 4px 11px; font-size: 10px; font-weight: 700; letter-spacing: 0.7px;"
-        )
         self.welcome_title.setStyleSheet(
-            f"color: {palette.text_primary}; font-size: 32px; font-weight: 700; letter-spacing: -0.8px;"
+            f"color: {palette.text_primary}; font-size: 30px; font-weight: 700; letter-spacing: -0.6px;"
         )
         self.welcome_sub.setStyleSheet(
-            f"color: {palette.text_muted}; font-size: 14px;"
+            f"color: {palette.text_secondary}; font-size: 14.5px; line-height: 140%;"
         )
+        # Scoped by objectName so the border doesn't cascade onto child frames
         self.privacy_card.setStyleSheet(
-            f"QFrame {{ background-color: {palette.bg_surface}; border: 1.5px solid {palette.border}; "
-            "border-radius: 14px; }"
+            f"QFrame#PrivacyCard {{ background-color: {palette.bg_surface}; border: 1px solid {palette.border}; "
+            "border-radius: 12px; } "
+            "QFrame#PrivacyCard QFrame { background: transparent; border: none; }"
         )
         self.privacy_title.setStyleSheet(
-            f"color: {palette.text_primary}; font-size: 13.5px; font-weight: 700; "
+            f"color: {palette.text_primary}; font-size: 14px; font-weight: 600; "
             "background: transparent; border: none;"
         )
         self.privacy_body.setStyleSheet(
-            f"color: {palette.text_secondary}; font-size: 12px; background: transparent; border: none;"
+            f"color: {palette.text_secondary}; font-size: 13px; background: transparent; border: none;"
         )
         self.privacy_consent_chk.apply_palette(palette)
         self.privacy_consent_lbl.setStyleSheet(
-            f"color: {palette.text_primary}; font-size: 12.5px; font-weight: 600; "
+            f"color: {palette.text_primary}; font-size: 13.5px; font-weight: 500; "
             "background: transparent; border: none;"
         )
         self.consent_hint_lbl.setStyleSheet(
-            f"color: {palette.warning}; font-size: 11.5px; font-weight: 600;"
+            f"color: {palette.text_muted}; font-size: 12px;"
         )
         pill_cta = (
             f"QPushButton {{ background-color: {palette.accent}; color: {palette.accent_text_on}; "

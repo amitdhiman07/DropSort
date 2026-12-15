@@ -2610,3 +2610,92 @@ def test_installer_falls_back_to_terminal_when_no_browser(tmp_path: Path) -> Non
         rc = installer.main(["--project-root", str(tmp_path), "--no-launch"])
     assert rc == 0
     mock_term.assert_called_once()
+
+
+# ---------------------------------------------------------------- First-run onboarding after DropSort Setup
+
+
+def _onboarding_window(tmp_path: Path, consent: bool):
+    from PySide6.QtWidgets import QApplication
+
+    from dropsort.ui.main_window import DropSortMainWindow
+
+    app = QApplication.instance() or QApplication([])
+    dl = tmp_path / "Downloads"
+    dl.mkdir(exist_ok=True)
+    cfg = DropSortConfig(
+        watch_dirs=[str(dl)],
+        onboarding_completed=False,
+        privacy_consent_accepted=consent,
+        auto_watch=False,
+        start_at_login=False,
+        auto_check_updates=False,
+        stability_wait_seconds=0,
+    )
+    store = HistoryStore(db_path=tmp_path / "onb.db")
+    win = DropSortMainWindow(cfg, store, skip_splash=True)
+    return app, win, store, dl
+
+
+def test_onboarding_skips_welcome_when_setup_already_got_consent(tmp_path: Path) -> None:
+    with patch.object(DropSortConfig, "config_path", return_value=tmp_path / "cfg.json"):
+        app, win, store, _ = _onboarding_window(tmp_path, consent=True)
+        view = win.onboarding_view
+        assert view.stack.currentIndex() == 1  # straight to name + avatar
+        assert not view.back_btn.isVisibleTo(view)  # nothing to go back to
+        view._on_back()
+        assert view.stack.currentIndex() == 1
+        win._quitting = True
+        win.close()
+        app.processEvents()
+        store.close()
+
+
+def test_onboarding_still_shows_welcome_without_prior_consent(tmp_path: Path) -> None:
+    with patch.object(DropSortConfig, "config_path", return_value=tmp_path / "cfg.json"):
+        app, win, store, _ = _onboarding_window(tmp_path, consent=False)
+        assert win.onboarding_view.stack.currentIndex() == 0
+        win._quitting = True
+        win.close()
+        app.processEvents()
+        store.close()
+
+
+def test_onboarding_requires_name_and_at_least_one_folder(tmp_path: Path) -> None:
+    with patch.object(DropSortConfig, "config_path", return_value=tmp_path / "cfg.json"):
+        app, win, store, dl = _onboarding_window(tmp_path, consent=True)
+        view = win.onboarding_view
+
+        # Name is required
+        view.name_input.setText("   ")
+        assert not view.profile_next_btn.isEnabled()
+        with patch.object(view, "_start_folder_probe") as probe:
+            view._on_profile_continue()
+            probe.assert_not_called()
+        view.name_input.setText("Sam")
+        assert view.profile_next_btn.isEnabled()
+        with patch.object(view, "_start_folder_probe") as probe:
+            view._on_profile_continue()
+            probe.assert_called_once()
+
+        # At least one folder is required
+        done = []
+        view.completed.connect(done.append)
+        view._populate_folder_rows([("Downloads", dl, 0), ("Desktop", tmp_path / "Desktop", 0)])
+        assert view.finish_btn.isEnabled()  # Downloads pre-selected
+        for row in view._folder_rows:
+            row.checkbox.setChecked(False)
+            row.changed.emit()
+        assert not view.finish_btn.isEnabled()
+        view._finish_selection()
+        assert done == []  # no silent fallback to the first folder
+        view._folder_rows[1].checkbox.setChecked(True)
+        view._folder_rows[1].changed.emit()
+        assert view.finish_btn.isEnabled()
+        view._finish_selection()
+        assert done == [[str(tmp_path / "Desktop")]]
+
+        win._quitting = True
+        win.close()
+        app.processEvents()
+        store.close()

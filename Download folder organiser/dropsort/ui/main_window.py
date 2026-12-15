@@ -253,6 +253,9 @@ class DropSortMainWindow(QMainWindow):
         self.onboarding_view.consent_accepted.connect(self._on_privacy_consent_updated)
         self.onboarding_view.completed.connect(self._on_onboarding_completed)
         self.onboarding_view.skipped.connect(self._on_onboarding_skipped)
+        if not self.config.onboarding_completed and self.config.privacy_consent_accepted:
+            # Privacy was already accepted in DropSort Setup: don't ask again
+            self.onboarding_view.start_after_consent()
         self.root_stack.addWidget(self.onboarding_view)
 
         workspace = QWidget()
