@@ -450,11 +450,13 @@ class Organizer:
         check_stability: bool = True,
         stage_cb: Optional[Callable[[str, str], None]] = None,
         outcome: Optional[Dict[str, str]] = None,
+        should_continue: Optional[Callable[[], bool]] = None,
     ) -> Optional[MoveRecord]:
         """Plan and execute organization for a single newly arrived file.
 
         If ``outcome`` is given, ``outcome["status"]`` is set to one of: ``ignored``,
         ``unstable`` (still being written; worth retrying), ``unplanned``, ``duplicate``,
+        ``cancelled`` (``should_continue`` said stop, e.g. auto-sort was paused),
         ``missing`` or ``moved``.
         """
         def _status(value: str) -> None:
@@ -484,6 +486,12 @@ class Organizer:
             if plan.classification.subcategory
             else plan.classification.category
         )
+        if should_continue is not None and not should_continue():
+            # Paused while this file was being analysed: leave it where it is.
+            _status("cancelled")
+            if stage_cb:
+                stage_cb("idle", path.name)
+            return None
         if stage_cb:
             stage_cb("organizing", f"{path.name} → {dest}")
         rec = self.execute_plan(plan, check_stability=False)

@@ -166,6 +166,9 @@ class DropSortMainWindow(QMainWindow):
         self.setAcceptDrops(True)
 
         self._snooze_remaining_secs = 0
+        # True while the user has paused auto-sort (timed or until resumed). Nothing may
+        # restart the watcher while this is set, except Resume.
+        self._paused = bool(self.config.auto_sort_paused)
         self._snooze_timer = QTimer(self)
         self._snooze_timer.setInterval(30_000)
         self._snooze_timer.timeout.connect(self._on_snooze_tick)
@@ -221,7 +224,7 @@ class DropSortMainWindow(QMainWindow):
         self._coffee_day_timer.setInterval(60_000)
         self._coffee_day_timer.timeout.connect(self._check_coffee_day_rollover)
         self._coffee_day_timer.start()
-        if self.config.organize_on_startup:
+        if self.config.organize_on_startup and not self._paused:
             QTimer.singleShot(300, self._organize_now)
         if self.config.auto_clean_installers_days > 0:
             QTimer.singleShot(1800, self._run_auto_installer_cleanup)
@@ -234,9 +237,7 @@ class DropSortMainWindow(QMainWindow):
         )
         self._update_check_timer.start()
 
-        if self.config.auto_watch:
-            self.watcher.start()
-        self._sync_watch_state()
+        self._apply_watch_state()
 
     # ------------------------------------------------------------------ UI Setup
     def _build_ui(self) -> None:
@@ -1162,7 +1163,32 @@ class DropSortMainWindow(QMainWindow):
         menu.addAction("Pause until resumed").triggered.connect(lambda: self._snooze_watching(0))
         menu.exec(self.toggle_watch_btn.mapToGlobal(self.toggle_watch_btn.rect().bottomLeft()))
 
+    def _watch_should_run(self) -> bool:
+        return bool(self.config.auto_watch) and not self._paused
+
+    def _apply_watch_state(self, restart: bool = False) -> None:
+        """Start or stop the watcher to match the settings and the pause state.
+
+        Every code path that might (re)start auto-sort goes through here, so a pause
+        can't be undone by saving a setting or adding a folder.
+        """
+        if self._watch_should_run():
+            if restart and self.watcher.is_running:
+                self.watcher.restart()
+            else:
+                self.watcher.start()
+        else:
+            self.watcher.stop()
+        self._sync_watch_state()
+
+    def _set_paused(self, paused: bool, remember: bool) -> None:
+        self._paused = paused
+        if self.config.auto_sort_paused != (paused and remember):
+            self.config.auto_sort_paused = paused and remember
+            self.config.save()
+
     def _snooze_watching(self, seconds: int) -> None:
+        self._set_paused(True, remember=seconds <= 0)
         self.watcher.stop()
         self._snooze_remaining_secs = seconds
         if seconds > 0:
@@ -1177,8 +1203,16 @@ class DropSortMainWindow(QMainWindow):
     def _resume_watching(self) -> None:
         self._snooze_timer.stop()
         self._snooze_remaining_secs = 0
-        self.watcher.start()
-        self._sync_watch_state()
+        self._set_paused(False, remember=False)
+        if not self.config.auto_watch:
+            # Resume is an explicit "sort my files": turn auto-sort back on to match.
+            self.config.auto_watch = True
+            self.config.save()
+            if hasattr(self, "sw_auto_watch"):
+                self.sw_auto_watch.blockSignals(True)
+                self.sw_auto_watch.setChecked(True)
+                self.sw_auto_watch.blockSignals(False)
+        self._apply_watch_state()
         self._show_toast("Auto-sort resumed")
 
     def _on_snooze_tick(self) -> None:
@@ -1205,8 +1239,7 @@ class DropSortMainWindow(QMainWindow):
             self.config.watch_dirs.append(norm)
             self.config.save()
             self.watch_dirs_summary.setText(self._format_watch_dirs_summary())
-            if self.config.auto_watch:
-                self.watcher.restart()
+            self._apply_watch_state(restart=True)
             self._show_toast(f"Added '{Path(norm).name}' to watched folders")
         self._select_folder_filter(norm)
         self._start_background_scan()
@@ -1306,9 +1339,7 @@ class DropSortMainWindow(QMainWindow):
         self.watch_dirs_summary.setText(self._format_watch_dirs_summary())
         self._active_folder = "All"
 
-        if self.config.auto_watch:
-            self.watcher.restart()
-            self._sync_watch_state()
+        self._apply_watch_state(restart=True)
 
         self.setUpdatesEnabled(False)
         try:
@@ -2824,8 +2855,14 @@ class DropSortMainWindow(QMainWindow):
     def _save_settings(self, toast_text: str = "Settings saved") -> None:
         old_autostart = self.config.start_at_login
         old_theme = self.config.theme
+        old_auto_watch = self.config.auto_watch
 
         self.config.auto_watch = self.sw_auto_watch.isChecked()
+        if self.config.auto_watch and not old_auto_watch:
+            self._paused = False  # switching auto-sort on is an explicit resume
+            self.config.auto_sort_paused = False
+            self._snooze_timer.stop()
+            self._snooze_remaining_secs = 0
         self.config.safe_desktop_documents_mode = self.sw_safe_mode.isChecked()
         self.config.smart_pdf_rename = self.sw_smart_rename.isChecked()
         self.config.organize_on_startup = self.sw_startup_org.isChecked()
@@ -2861,10 +2898,7 @@ class DropSortMainWindow(QMainWindow):
             if not ok:
                 ConfirmDialog.notify(self, self.palette, "Autostart Notice", msg, tone="warning")
 
-        if self.config.auto_watch and not self.watcher.is_running:
-            self.watcher.start()
-        elif not self.config.auto_watch and self.watcher.is_running:
-            self.watcher.stop()
+        self._apply_watch_state()
 
         if self.config.theme != old_theme:
             self._apply_theme()

@@ -270,6 +270,7 @@ class DropSortConfig:
     coffee_url: str = ""
     show_popup_widget: bool = True
     auto_watch: bool = True
+    auto_sort_paused: bool = False  # "Pause until resumed" survives a restart
     organize_on_startup: bool = False
     start_at_login: bool = True
     auto_check_updates: bool = True

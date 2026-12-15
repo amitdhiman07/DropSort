@@ -104,6 +104,8 @@ class DownloadsWatcher:
                 pass
 
     def _enqueue(self, path: Path) -> None:
+        if not self._running:
+            return  # paused: late filesystem events must not queue work
         key = str(path)
         now = time.monotonic()
         with self._pending_lock:
@@ -122,21 +124,28 @@ class DownloadsWatcher:
             self._pending.add(key)
         self._queue.put(path)
 
-    def _worker_loop(self) -> None:
+    def _worker_loop(self, work: "Optional[queue.Queue[Optional[Path]]]" = None) -> None:
+        # ``work`` is this run's own queue: after a stop, nothing left in it is processed,
+        # and a later start() gets a fresh one.
+        if work is None:
+            work = self._queue
         while self._running:
-            item = self._queue.get()
+            item = work.get()
             if item is None:
                 break
 
             try:
                 # Brief initial pause for OS/browser rename flush
                 time.sleep(0.25)
+                if not self._running:
+                    continue  # paused while this file was waiting
                 outcome: Dict[str, str] = {}
                 record = self.organizer.organize_file(
                     item,
                     check_stability=True,
                     stage_cb=self.on_stage,
                     outcome=outcome,
+                    should_continue=lambda: self._running,
                 )
                 key = str(item)
                 if record:
@@ -163,7 +172,7 @@ class DownloadsWatcher:
             finally:
                 with self._pending_lock:
                     self._pending.discard(str(item))
-                self._queue.task_done()
+                work.task_done()
 
     def start(self) -> None:
         if self._running:
@@ -172,8 +181,14 @@ class DownloadsWatcher:
         for wd in watch_dirs:
             wd.mkdir(parents=True, exist_ok=True)
 
+        with self._pending_lock:
+            self._queue = queue.Queue()
+            self._pending.clear()
+            self._retry_counts.clear()
         self._running = True
-        self._worker = threading.Thread(target=self._worker_loop, daemon=True, name="dropsort-worker")
+        self._worker = threading.Thread(
+            target=self._worker_loop, args=(self._queue,), daemon=True, name="dropsort-worker"
+        )
         self._worker.start()
 
         handler = _DownloadsEventHandler(

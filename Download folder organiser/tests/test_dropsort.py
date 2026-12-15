@@ -2750,3 +2750,126 @@ def test_release_script_refuses_bad_versions(tmp_path: Path) -> None:
     for bad in (["0.0.1", "notes"], ["abc", "notes"], ["9.9.9", "  "]):
         res = subprocess.run([sys.executable, str(script), *bad], capture_output=True, text=True)
         assert res.returncode != 0
+
+
+# ---------------------------------------------------------------- pause auto-sort
+def _wait_until(cond, seconds: float = 6.0) -> bool:
+    import time as _time
+
+    from PySide6.QtWidgets import QApplication
+
+    end = _time.monotonic() + seconds
+    while _time.monotonic() < end:
+        QApplication.processEvents()
+        if cond():
+            return True
+        _time.sleep(0.05)
+    return cond()
+
+
+def test_pause_is_not_undone_by_saving_settings_or_restarting(tmp_path: Path) -> None:
+    from PySide6.QtWidgets import QApplication
+
+    from dropsort.ui.main_window import DropSortMainWindow
+
+    app = QApplication.instance() or QApplication([])
+    dl = tmp_path / "Downloads"
+    dl.mkdir()
+
+    def make_cfg(**kw) -> DropSortConfig:
+        return DropSortConfig(
+            watch_dirs=[str(dl)], onboarding_completed=True, privacy_consent_accepted=True,
+            auto_watch=True, start_at_login=False, auto_check_updates=False,
+            stability_wait_seconds=0, **kw,
+        )
+
+    with patch.object(DropSortConfig, "config_path", return_value=tmp_path / "cfg.json"):
+        cfg = make_cfg()
+        store = HistoryStore(db_path=tmp_path / "pause.db")
+        win = DropSortMainWindow(cfg, store, skip_splash=True)
+        try:
+            assert win.watcher.is_running
+
+            win._snooze_watching(0)  # "Pause until resumed"
+            assert not win.watcher.is_running and cfg.auto_sort_paused
+
+            win._save_settings()  # any settings change used to restart sorting
+            win._apply_watch_state(restart=True)  # adding a folder / finishing onboarding
+            assert not win.watcher.is_running
+
+            paused_file = dl / "paused.txt"
+            paused_file.write_text("leave me alone")
+            assert not _wait_until(lambda: not paused_file.exists(), 1.5)
+
+            win._resume_watching()
+            win._snooze_watching(30 * 60)  # timed pause: honoured, not remembered
+            assert not cfg.auto_sort_paused
+            win._save_settings()
+            assert not win.watcher.is_running
+        finally:
+            win.watcher.stop()
+            win._quitting = True
+            win.close()
+            app.processEvents()
+
+        # "Pause until resumed" survives quitting and reopening the app.
+        cfg2 = make_cfg(auto_sort_paused=True)
+        store = HistoryStore(db_path=tmp_path / "pause2.db")
+        win2 = DropSortMainWindow(cfg2, store, skip_splash=True)
+        try:
+            assert not win2.watcher.is_running
+            win2._resume_watching()
+            assert win2.watcher.is_running and not cfg2.auto_sort_paused
+            new_file = dl / "after-resume.txt"
+            new_file.write_text("sort me")
+            assert _wait_until(lambda: not new_file.exists())
+        finally:
+            win2.watcher.stop()
+            win2._quitting = True
+            win2.close()
+            app.processEvents()
+            store.close()
+
+
+def test_pausing_mid_file_leaves_it_in_place(tmp_path: Path) -> None:
+    cfg = DropSortConfig(watch_dirs=[str(tmp_path)], stability_wait_seconds=0)
+    store = HistoryStore(db_path=tmp_path / "mid.db")
+    org = Organizer(cfg, store)
+    f = tmp_path / "report.pdf"
+    f.write_bytes(b"%PDF-1.4 not really")
+    outcome: dict = {}
+    assert org.organize_file(f, check_stability=False, outcome=outcome, should_continue=lambda: False) is None
+    assert outcome["status"] == "cancelled" and f.exists()
+    store.close()
+
+
+def test_watcher_ignores_files_after_stop_and_resumes_cleanly(tmp_path: Path) -> None:
+    import time as _time
+
+    from dropsort.watcher import DownloadsWatcher
+
+    cfg = DropSortConfig(watch_dirs=[str(tmp_path)], stability_wait_seconds=0)
+    store = HistoryStore(db_path=tmp_path / "w.db")
+    watcher = DownloadsWatcher(Organizer(cfg, store))
+    watcher.start()
+    watcher.stop()
+    watcher._enqueue(tmp_path / "late-event.txt")  # an event arriving during stop
+    assert watcher._queue.qsize() == 0  # nothing queued while stopped
+
+    during = tmp_path / "during-pause.txt"
+    during.write_text("x")
+    _time.sleep(1.0)
+    assert during.exists()
+
+    watcher.start()
+    try:
+        after = tmp_path / "after.txt"
+        after.write_text("y")
+        deadline = _time.monotonic() + 6
+        while after.exists() and _time.monotonic() < deadline:
+            _time.sleep(0.05)
+        assert not after.exists()  # the fresh worker is alive and sorting
+        assert during.exists()  # files from the pause are not swept up by resume
+    finally:
+        watcher.stop()
+        store.close()
