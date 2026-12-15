@@ -59,6 +59,7 @@ from dropsort.platform_utils import (
     set_autostart,
 )
 from dropsort.storage import HistoryStore, MoveRecord
+from dropsort.updater import UpdateInfo
 from dropsort.ui.analytics import AnalyticsPage
 from dropsort.ui.animations import AnimatedStackedWidget
 from dropsort.ui.avatars import AVATAR_SPECS, render_cartoon_avatar, render_cartoon_avatar_icon
@@ -102,6 +103,8 @@ from dropsort.ui.workers import (
     OrganizeWorker,
     ScanWorker,
     UndoBatchWorker,
+    UpdateApplyWorker,
+    UpdateCheckWorker,
 )
 from dropsort.watcher import DownloadsWatcher
 
@@ -154,6 +157,10 @@ class DropSortMainWindow(QMainWindow):
         self._backfill_worker: Optional[ContentBackfillWorker] = None
         self._ai_reorg_worker: Optional[AIFolderReorgWorker] = None
         self._ai_reorg_folder: Optional[Path] = None
+        self._update_check_worker: Optional[UpdateCheckWorker] = None
+        self._update_apply_worker: Optional[UpdateApplyWorker] = None
+        self._pending_update: Optional[UpdateInfo] = None
+        self._relaunch_on_quit = False
         self.setAcceptDrops(True)
 
         self._snooze_remaining_secs = 0
@@ -215,6 +222,8 @@ class DropSortMainWindow(QMainWindow):
             QTimer.singleShot(300, self._organize_now)
         if self.config.auto_clean_installers_days > 0:
             QTimer.singleShot(1800, self._run_auto_installer_cleanup)
+        if self.config.auto_check_updates:
+            QTimer.singleShot(2500, lambda: self._check_for_updates(manual=False))
 
         if self.config.auto_watch:
             self.watcher.start()
@@ -955,6 +964,10 @@ class DropSortMainWindow(QMainWindow):
         open_dl_act.triggered.connect(self._open_active_folder)
         menu.addAction(open_dl_act)
 
+        check_upd_act = QAction("Check for Updates", self)
+        check_upd_act.triggered.connect(lambda: self._check_for_updates(manual=True))
+        menu.addAction(check_upd_act)
+
         menu.addSeparator()
         quit_act = QAction("Quit DropSort", self)
         quit_act.triggered.connect(self._quit_app)
@@ -1040,6 +1053,8 @@ class DropSortMainWindow(QMainWindow):
             self._undo_batch_worker,
             self._backfill_worker,
             self._ai_reorg_worker,
+            self._update_check_worker,
+            self._update_apply_worker,
         ):
             if worker and worker.isRunning():
                 worker.requestInterruption()
@@ -2762,6 +2777,8 @@ class DropSortMainWindow(QMainWindow):
         self.config.ai_smart_rename = self.sw_ai_rename.isChecked()
         self.config.ollama_url = self.ollama_url_input.text().strip() or "http://localhost:11434"
         self.config.ollama_model = self.ollama_model_input.text().strip() or "llama3.2"
+        if hasattr(self, "sw_auto_updates"):
+            self.config.auto_check_updates = self.sw_auto_updates.isChecked()
         self.config.save()
 
         if self.config.start_at_login != old_autostart:
@@ -2980,3 +2997,110 @@ class DropSortMainWindow(QMainWindow):
         super().resizeEvent(event)
         if hasattr(self, "drop_overlay") and self.drop_overlay.isVisible():
             self.drop_overlay.setGeometry(self.rect())
+
+    # ------------------------------------------------------------------ GitHub In-Place Updates
+    def _project_root(self) -> Path:
+        return Path(__file__).resolve().parents[2]
+
+    def _check_for_updates(self, manual: bool = False) -> None:
+        if self._update_apply_worker and self._update_apply_worker.isRunning():
+            return
+        if self._update_check_worker and self._update_check_worker.isRunning():
+            if manual:
+                self._show_toast("Already checking for updates...")
+            return
+        if manual and hasattr(self, "update_status_lbl"):
+            self.update_status_lbl.setText("Checking GitHub for updates...")
+        if hasattr(self, "check_updates_btn"):
+            self.check_updates_btn.setEnabled(False)
+        self._update_check_worker = UpdateCheckWorker(self._project_root(), manual=manual)
+        self._update_check_worker.finished_check.connect(self._on_update_check_finished)
+        self._update_check_worker.start()
+
+    def _on_update_check_finished(self, manual: bool, info_obj: object) -> None:
+        if hasattr(self, "check_updates_btn"):
+            self.check_updates_btn.setEnabled(True)
+        if info_obj is None:
+            if hasattr(self, "update_status_lbl"):
+                self.update_status_lbl.setText("Could not reach GitHub right now")
+            if manual:
+                self._show_toast("Unable to reach GitHub — check internet connection")
+            return
+        info: UpdateInfo = info_obj  # type: ignore[assignment]
+        if info.available:
+            self._pending_update = info
+            summary_title = info.title or "New version ready"
+            if hasattr(self, "update_status_lbl"):
+                self.update_status_lbl.setText(f"Update available ({info.short_id}): {summary_title}")
+            if hasattr(self, "install_update_btn"):
+                self.install_update_btn.setText(f"Update to {info.short_id}")
+                self.install_update_btn.setEnabled(True)
+                self.install_update_btn.setVisible(True)
+            if manual or info.remote_id != self.config.last_notified_update:
+                self.config.last_notified_update = info.remote_id
+                self.config.save()
+                self._show_avatar_popup(
+                    "happy",
+                    f"DropSort update ready ({info.short_id})",
+                    info.summary or summary_title,
+                    action_label="Update now",
+                    action_cb=self._apply_pending_update,
+                    force=manual,
+                    stage_badge="UPDATE",
+                )
+        else:
+            self._pending_update = None
+            rev = info.short_id or __version__
+            if hasattr(self, "update_status_lbl"):
+                self.update_status_lbl.setText(f"Up to date ({rev})")
+            if hasattr(self, "install_update_btn"):
+                self.install_update_btn.setVisible(False)
+            if manual:
+                self._show_toast(f"DropSort is up to date ({rev})")
+
+    def _apply_pending_update(self) -> None:
+        if not self._pending_update or not self._pending_update.available:
+            self._check_for_updates(manual=True)
+            return
+        if self._update_apply_worker and self._update_apply_worker.isRunning():
+            return
+        if hasattr(self, "install_update_btn"):
+            self.install_update_btn.setEnabled(False)
+        if hasattr(self, "check_updates_btn"):
+            self.check_updates_btn.setEnabled(False)
+        if hasattr(self, "update_status_lbl"):
+            self.update_status_lbl.setText(f"Updating to {self._pending_update.short_id}...")
+        self._show_toast(f"Installing DropSort update {self._pending_update.short_id}...")
+        self._update_apply_worker = UpdateApplyWorker(self._project_root(), self._pending_update)
+        self._update_apply_worker.progress_msg.connect(self._on_update_apply_progress)
+        self._update_apply_worker.finished_apply.connect(self._on_update_apply_finished)
+        self._update_apply_worker.start()
+
+    def _on_update_apply_progress(self, msg: str) -> None:
+        if hasattr(self, "update_status_lbl"):
+            self.update_status_lbl.setText(msg)
+
+    def _on_update_apply_finished(self, ok: bool, msg: str) -> None:
+        if hasattr(self, "check_updates_btn"):
+            self.check_updates_btn.setEnabled(True)
+        if ok:
+            self._pending_update = None
+            if hasattr(self, "install_update_btn"):
+                self.install_update_btn.setVisible(False)
+            if hasattr(self, "update_status_lbl"):
+                self.update_status_lbl.setText(msg)
+            self._relaunch_on_quit = True
+            self._show_avatar_popup(
+                "happy",
+                "Update installed — restarting",
+                msg,
+                force=True,
+                stage_badge="UPDATED",
+            )
+            QTimer.singleShot(900, self._quit_app)
+        else:
+            if hasattr(self, "install_update_btn"):
+                self.install_update_btn.setEnabled(True)
+            if hasattr(self, "update_status_lbl"):
+                self.update_status_lbl.setText(f"Update failed: {msg}")
+            ConfirmDialog.notify(self, self.palette, "Update Failed", msg, tone="warning")

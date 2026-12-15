@@ -2018,3 +2018,136 @@ def test_local_ai_nested_sorting_cache_and_folder_reorg(tmp_path: Path) -> None:
     win._quitting = True
     win.close()
     app.processEvents()
+
+
+def test_github_update_check_notification_and_inplace_apply(tmp_path: Path) -> None:
+    import io
+    import zipfile
+    import dropsort.updater as updater
+    from PySide6.QtWidgets import QApplication
+    from dropsort.ui.main_window import DropSortMainWindow
+
+    proj = tmp_path / "DropSortApp"
+    (proj / "dropsort").mkdir(parents=True)
+    (proj / "dropsort" / "__init__.py").write_text('__version__ = "0.1.0"\n', encoding="utf-8")
+    (proj / "requirements.txt").write_text("PySide6>=6.6\n", encoding="utf-8")
+    venv_marker = proj / ".venv" / "marker.txt"
+    venv_marker.parent.mkdir(parents=True)
+    venv_marker.write_text("keep-me", encoding="utf-8")
+    (proj / updater.UPDATE_SHA_FILENAME).write_text("11111111111111111111", encoding="utf-8")
+
+    # 1. Release-based update detection
+    def fake_fetch_release(url: str, timeout: float = 5.0):
+        if url.endswith("/releases/latest"):
+            return {
+                "tag_name": "v0.2.0",
+                "body": "Smart AI nested sorting & Windows fixes",
+                "zipball_url": "https://example.invalid/v0.2.0.zip",
+                "published_at": "2026-12-15T10:00:00Z",
+            }
+        return None
+
+    with patch.object(updater, "_fetch_json", side_effect=fake_fetch_release):
+        rel_info = updater.check_for_updates(proj, current_version="0.1.0")
+    assert rel_info is not None
+    assert rel_info.available is True
+    assert rel_info.source == "release"
+    assert rel_info.short_id == "v0.2.0"
+
+    # 2. Branch-commit update detection + up-to-date check
+    remote_sha = "deadbeef1234567890abcdef"
+
+    def fake_fetch_branch(url: str, timeout: float = 5.0):
+        if url.endswith("/releases/latest"):
+            return None
+        if url.endswith("/commits/main"):
+            return {
+                "sha": remote_sha,
+                "commit": {
+                    "message": "Add Windows Device Guard pip fix",
+                    "committer": {"date": "2026-12-15T12:00:00Z"},
+                },
+            }
+        return None
+
+    with patch.object(updater, "_fetch_json", side_effect=fake_fetch_branch):
+        branch_info = updater.check_for_updates(proj, current_version="0.1.0")
+    assert branch_info is not None
+    assert branch_info.available is True
+    assert branch_info.source == "branch"
+    assert branch_info.short_id == "deadbee"
+
+    # 3. In-place ZIP overlay preserves .venv and updates source + .dropsort_update_sha
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr(
+            "DropSort-main/Download folder organiser/dropsort/__init__.py",
+            '__version__ = "0.2.0"\n',
+        )
+        zf.writestr(
+            "DropSort-main/Download folder organiser/requirements.txt",
+            "PySide6>=6.6\n",
+        )
+    zip_bytes = buf.getvalue()
+
+    class _FakeResp:
+        def __init__(self, data: bytes) -> None:
+            self._data = data
+
+        def read(self) -> bytes:
+            return self._data
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    progress_msgs: list[str] = []
+    with patch("urllib.request.urlopen", return_value=_FakeResp(zip_bytes)):
+        ok, msg = updater.apply_in_place_update(proj, branch_info, progress_cb=progress_msgs.append)
+    assert ok is True, msg
+    assert "0.2.0" in (proj / "dropsort" / "__init__.py").read_text(encoding="utf-8")
+    assert venv_marker.read_text(encoding="utf-8") == "keep-me"
+    assert (proj / updater.UPDATE_SHA_FILENAME).read_text(encoding="utf-8") == remote_sha
+    assert any("Downloading" in m for m in progress_msgs)
+
+    with patch.object(updater, "_fetch_json", side_effect=fake_fetch_branch):
+        up_to_date = updater.check_for_updates(proj, current_version="0.1.0")
+    assert up_to_date is not None
+    assert up_to_date.available is False
+
+    # 4. MainWindow notification, Settings UI controls, and preference persistence
+    dl = tmp_path / "Downloads"
+    dl.mkdir()
+    cfg = DropSortConfig(
+        watch_dirs=[str(dl)],
+        auto_watch=False,
+        organize_on_startup=False,
+        auto_check_updates=False,
+        show_popup_widget=True,
+    )
+    store = HistoryStore(tmp_path / "upd_ui.db")
+    app = QApplication.instance() or QApplication([])
+    win = DropSortMainWindow(cfg, store, skip_splash=True)
+    with patch.object(DropSortConfig, "config_path", return_value=tmp_path / "update_ui_cfg.json"):
+        win.sw_auto_updates.setChecked(True)
+        win._save_settings(toast_text="Update preference saved")
+        assert win.config.auto_check_updates is True
+
+        win._on_update_check_finished(False, branch_info)
+        assert win._pending_update == branch_info
+        assert "deadbee" in win.update_status_lbl.text()
+        assert not win.install_update_btn.isHidden()
+        assert win.config.last_notified_update == remote_sha
+        assert win.popup_widget.isVisible()
+        assert win.popup_widget.action_btn.text() == "Update now"
+
+        win._on_update_check_finished(False, up_to_date)
+        assert win._pending_update is None
+        assert win.install_update_btn.isHidden()
+        assert "Up to date" in win.update_status_lbl.text()
+
+    win._quitting = True
+    win.close()
+    app.processEvents()

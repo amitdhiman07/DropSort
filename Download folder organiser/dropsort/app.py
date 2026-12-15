@@ -145,6 +145,16 @@ def run_gui(start_in_tray: bool = False) -> int:
 
     instance_server.newConnection.connect(_on_new_connection)
 
+    def _on_about_to_quit() -> None:
+        instance_server.close()
+        QLocalServer.removeServer(server_name)
+        if getattr(window, "_relaunch_on_quit", False):
+            from dropsort.updater import relaunch_dropsort
+
+            relaunch_dropsort(Path(__file__).resolve().parent.parent)
+
+    app.aboutToQuit.connect(_on_about_to_quit)
+
     if not start_in_tray:
         window.show()
     return app.exec()

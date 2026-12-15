@@ -265,6 +265,8 @@ class DropSortConfig:
     auto_watch: bool = True
     organize_on_startup: bool = False
     start_at_login: bool = True
+    auto_check_updates: bool = True
+    last_notified_update: str = ""
     safe_desktop_documents_mode: bool = True
     smart_pdf_rename: bool = False
     auto_clean_installers_days: int = 0

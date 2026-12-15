@@ -271,9 +271,38 @@ def build_settings_page(win: DropSortMainWindow) -> QWidget:
     clear_ign_btn.clicked.connect(win._clear_ignored_files)
     ign_h.addWidget(win.ignored_lbl)
     ign_h.addWidget(clear_ign_btn)
-    r_ign = SettingRow("Ignored files", "Files ignored from Preview are skipped during sorting.", ign_ctrl, win.palette, is_last=True)
+    r_ign = SettingRow("Ignored files", "Files ignored from Preview are skipped during sorting.", ign_ctrl, win.palette)
 
-    for row in (r1, r2, r_safe, r_ren, r3, r4, r5, r6, r_ign):
+    upd_ctrl = QWidget()
+    upd_h = QHBoxLayout(upd_ctrl)
+    upd_h.setContentsMargins(0, 0, 0, 0)
+    upd_h.setSpacing(8)
+    win.update_status_lbl = QLabel("Up to date")
+    win.update_status_lbl.setObjectName("SettingDesc")
+    win.update_status_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+    win.check_updates_btn = QPushButton("Check now")
+    win.check_updates_btn.setObjectName("OutlinedBtn")
+    win.check_updates_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+    win.check_updates_btn.clicked.connect(lambda: win._check_for_updates(manual=True))
+    win.install_update_btn = QPushButton("Update now")
+    win.install_update_btn.setObjectName("PrimaryBtn")
+    win.install_update_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+    win.install_update_btn.setVisible(False)
+    win.install_update_btn.clicked.connect(win._apply_pending_update)
+    win.sw_auto_updates = MaterialSwitch(win.config.auto_check_updates, win.palette)
+    upd_h.addWidget(win.update_status_lbl)
+    upd_h.addWidget(win.check_updates_btn)
+    upd_h.addWidget(win.install_update_btn)
+    upd_h.addWidget(win.sw_auto_updates)
+    r_upd = SettingRow(
+        "App updates",
+        "Check GitHub for new features and update in-place without re-cloning.",
+        upd_ctrl,
+        win.palette,
+        is_last=True,
+    )
+
+    for row in (r1, r2, r_safe, r_ren, r3, r4, r5, r6, r_ign, r_upd):
         g_lay.addWidget(row)
         win._setting_rows.append(row)
     win._switches.extend([
@@ -282,6 +311,7 @@ def build_settings_page(win: DropSortMainWindow) -> QWidget:
         win.sw_smart_rename,
         win.sw_startup_org,
         win.sw_autostart,
+        win.sw_auto_updates,
     ])
     b_lay.addWidget(general_sheet)
 
@@ -517,6 +547,7 @@ def build_settings_page(win: DropSortMainWindow) -> QWidget:
     win.sw_smart_rename.toggled.connect(lambda _v: win._save_settings(toast_text="Smart PDF rename updated"))
     win.sw_startup_org.toggled.connect(lambda _v: win._save_settings(toast_text="Launch preference updated"))
     win.sw_autostart.toggled.connect(lambda _v: win._save_settings(toast_text="Login startup updated"))
+    win.sw_auto_updates.toggled.connect(lambda _v: win._save_settings(toast_text="Update preference saved"))
     win.sw_ocr.toggled.connect(lambda _v: win._save_settings(toast_text="OCR preference updated"))
     win.sw_ollama.toggled.connect(lambda _v: win._save_settings(toast_text="Ollama fallback updated"))
     win.sw_ai_nesting.toggled.connect(lambda _v: win._save_settings(toast_text="Smart AI nesting updated"))

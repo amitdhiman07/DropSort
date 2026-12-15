@@ -12,6 +12,7 @@ from dropsort.organizer import MovePlan, Organizer
 from dropsort.pdf_analyzer import extract_image_text_with_ocr, extract_pdf_text
 from dropsort.platform_utils import get_download_origin_domains
 from dropsort.storage import HistoryStore
+from dropsort.updater import UpdateInfo, apply_in_place_update, check_for_updates
 
 
 class ScanWorker(QThread):
@@ -134,6 +135,41 @@ class AIFolderReorgWorker(QThread):
             max_files=self.max_files,
         )
         self.finished_reorg.emit(str(self.folder), plans)
+
+
+class UpdateCheckWorker(QThread):
+    """Checks GitHub in the background for new DropSort releases or commits."""
+
+    finished_check = Signal(bool, object)  # (manual_check, UpdateInfo | None)
+
+    def __init__(self, project_root: Path, manual: bool = False) -> None:
+        super().__init__()
+        self.project_root = Path(project_root)
+        self.manual = manual
+
+    def run(self) -> None:
+        info = check_for_updates(self.project_root)
+        self.finished_check.emit(self.manual, info)
+
+
+class UpdateApplyWorker(QThread):
+    """Applies an in-place DropSort update without touching .venv or user config."""
+
+    progress_msg = Signal(str)
+    finished_apply = Signal(bool, str)
+
+    def __init__(self, project_root: Path, update_info: UpdateInfo) -> None:
+        super().__init__()
+        self.project_root = Path(project_root)
+        self.update_info = update_info
+
+    def run(self) -> None:
+        ok, msg = apply_in_place_update(
+            self.project_root,
+            self.update_info,
+            progress_cb=lambda m: self.progress_msg.emit(m),
+        )
+        self.finished_apply.emit(ok, msg)
 
 
 class ContentBackfillWorker(QThread):
