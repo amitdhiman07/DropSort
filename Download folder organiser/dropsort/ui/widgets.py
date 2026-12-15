@@ -502,12 +502,13 @@ class ToastBanner(QFrame):
 
     def apply_palette(self, palette: Palette) -> None:
         self._palette = palette
+        self.setObjectName("ToastBanner")
         bg = "#1D1D1F" if palette.name == "light" else "#2A2F3B"
         border_col = "#343438" if palette.name == "light" else "#3C4252"
         self.setStyleSheet(
-            f"QFrame {{ background-color: {bg}; border-radius: 18px; border: 1px solid {border_col}; }}"
+            f"#ToastBanner {{ background-color: {bg}; border-radius: 18px; border: 1px solid {border_col}; }}"
         )
-        self._msg.setStyleSheet("color: #FFFFFF; font-size: 12.5px; font-weight: 500; background: transparent;")
+        self._msg.setStyleSheet("color: #FFFFFF; font-size: 12.5px; font-weight: 500; background: transparent; border: none;")
         self._undo_btn.setStyleSheet(
             "QPushButton { background: transparent; color: #6EB1FF; border: none; font-size: 12.5px; font-weight: 700; padding: 2px 6px; } "
             "QPushButton:hover { color: #9ECAFF; }"
