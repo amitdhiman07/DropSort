@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
 )
 
 from dropsort.ui.avatars import AVATAR_SPECS, render_cartoon_avatar_icon
+from dropsort.ui.shortcuts import shortcuts_summary
 from dropsort.ui.widgets import MaterialSwitch, SettingRow
 
 if TYPE_CHECKING:
@@ -528,10 +529,7 @@ def build_settings_page(win: DropSortMainWindow) -> QWidget:
     sc_sheet.setObjectName("SurfaceSheet")
     sc_lay = QHBoxLayout(sc_sheet)
     sc_lay.setContentsMargins(18, 12, 18, 12)
-    sc_lbl = QLabel(
-        "⌘O  Organize now   •   ⌘F  Search filenames & PDF contents   •   "
-        "⌘Z  Undo last move   •   ⌘\\  Toggle sidebar   •   Space  Quick Look"
-    )
+    sc_lbl = QLabel(shortcuts_summary())
     sc_lbl.setObjectName("SettingDesc")
     sc_lbl.setWordWrap(True)
     sc_lay.addWidget(sc_lbl)

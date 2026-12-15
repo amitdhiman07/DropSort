@@ -1,11 +1,18 @@
-"""GitHub update checker and safe in-place updater (preserves .venv and user data)."""
+"""GitHub Releases update checker and safe in-place updater (preserves .venv and user data).
+
+Users are only offered an update when a GitHub *Release* is published with a version
+newer than the one they run. Ordinary pushes to main are never shipped to users.
+
+Each release must carry two assets, built by .github/workflows/release.yml:
+  dropsort-update.zip          the app source
+  dropsort-update.zip.sha256   its SHA-256, verified before anything is installed
+"""
 
 from __future__ import annotations
 
 import hashlib
 import json
 import os
-import re
 import shutil
 import ssl
 import subprocess
@@ -15,14 +22,17 @@ import urllib.error
 import urllib.request
 import zipfile
 from dataclasses import dataclass
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Optional, Tuple
 
 from dropsort import __version__
 
 DEFAULT_GITHUB_REPO = "amitdhiman07/DropSort"
-UPDATE_SHA_FILENAME = ".dropsort_update_sha"
+UPDATE_SHA_FILENAME = ".dropsort_update_sha"  # records the installed release tag
+UPDATE_ASSET_NAME = "dropsort-update.zip"
+CHECKSUM_ASSET_NAME = UPDATE_ASSET_NAME + ".sha256"
+MAX_UPDATE_BYTES = 200 * 1024 * 1024
+CHECK_INTERVAL_SECONDS = 6 * 60 * 60
 _ETAG_CACHE: dict[str, str] = {}
 _JSON_CACHE: dict[str, dict] = {}
 
@@ -32,13 +42,14 @@ class UpdateInfo:
     """Describes an available DropSort update on GitHub."""
 
     available: bool
-    remote_id: str  # commit SHA or release tag
+    remote_id: str  # release tag
     short_id: str
     title: str
     summary: str
     download_url: str
-    source: str  # "release" or "branch"
+    source: str  # always "release"
     published_at: str = ""
+    checksum_url: str = ""
 
 
 def _parse_semver(raw: str) -> Tuple[int, ...]:
@@ -57,33 +68,6 @@ def _find_git_root(project_root: Path) -> Optional[Path]:
         if (candidate / ".git").exists():
             return candidate
     return None
-
-
-def get_local_revision(project_root: Path) -> Tuple[str, Optional[Path]]:
-    """Return (local_sha, git_root_or_none) for the installed DropSort folder."""
-    sha_file = project_root / UPDATE_SHA_FILENAME
-    git_root = _find_git_root(project_root)
-    if git_root is not None:
-        try:
-            res = subprocess.run(
-                ["git", "-C", str(git_root), "rev-parse", "HEAD"],
-                capture_output=True,
-                text=True,
-                timeout=3,
-                check=False,
-            )
-            if res.returncode == 0 and res.stdout.strip():
-                return res.stdout.strip(), git_root
-        except Exception:
-            pass
-    if sha_file.exists():
-        try:
-            txt = sha_file.read_text(encoding="utf-8").strip()
-            if txt:
-                return txt, None
-        except OSError:
-            pass
-    return "", git_root
 
 
 def _ssl_context() -> ssl.SSLContext:
@@ -124,74 +108,27 @@ def _fetch_json(url: str, timeout: float = 5.0, use_etag: bool = True) -> Option
     except urllib.error.HTTPError as exc:
         if exc.code == 304 and url in _JSON_CACHE:
             return _JSON_CACHE[url]
+        if exc.code == 404:
+            return {}  # e.g. no release published yet: reachable, nothing to install
         return None
     except Exception:
         return None
 
 
-def _github_http_head_sha(repo: str, timeout: float = 5.0) -> str:
-    """Query live refs/heads/main via Git Smart HTTP (no 60s API CDN cache or 60/hr rate limit)."""
-    url = f"https://github.com/{repo}.git/info/refs?service=git-upload-pack"
-    req = urllib.request.Request(
-        url,
-        headers={"User-Agent": f"git/2.39 DropSort/{__version__}"},
-        method="GET",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=timeout, context=_ssl_context()) as resp:
-            raw = resp.read(65536)
-        m = re.search(rb"([0-9a-f]{40})\s+refs/heads/main(?:\x00|\s|$)", raw)
-        if m:
-            return m.group(1).decode("ascii")
-    except Exception:
-        pass
+def _release_summary(body: str, tag: str) -> str:
+    """First readable line of the release notes (skips Markdown headings and bullets)."""
+    for line in (body or "").splitlines():
+        text = line.strip().lstrip("-*• ").strip()
+        if text and not text.startswith("#"):
+            return text[:120]
+    return f"DropSort {tag} is available"
+
+
+def _asset_url(release: dict, name: str) -> str:
+    for asset in release.get("assets") or []:
+        if isinstance(asset, dict) and asset.get("name") == name:
+            return str(asset.get("browser_download_url") or "")
     return ""
-
-
-def _is_ancestor(git_root: Path, remote_sha: str) -> bool:
-    if not shutil.which("git"):
-        return False
-    try:
-        anc = subprocess.run(
-            ["git", "-C", str(git_root), "merge-base", "--is-ancestor", remote_sha, "HEAD"],
-            capture_output=True,
-            timeout=3,
-            check=False,
-        )
-        return anc.returncode == 0
-    except Exception:
-        return False
-
-
-def _git_remote_head_sha(git_root: Path, timeout: float = 8.0) -> str:
-    """Query origin/main via git ls-remote (works for private repos and avoids API rate limits)."""
-    if not shutil.which("git"):
-        return ""
-    try:
-        res = subprocess.run(
-            ["git", "-C", str(git_root), "ls-remote", "origin", "refs/heads/main"],
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-        )
-        if res.returncode == 0 and res.stdout.strip():
-            first_line = res.stdout.strip().splitlines()[0]
-            sha = first_line.split()[0].strip()
-            if len(sha) >= 7:
-                return sha
-    except Exception:
-        pass
-    return ""
-
-
-def _parse_iso_ts(raw: str) -> float:
-    if not raw:
-        return 0.0
-    try:
-        return datetime.fromisoformat(raw.replace("Z", "+00:00")).timestamp()
-    except Exception:
-        return 0.0
 
 
 def check_for_updates(
@@ -200,112 +137,45 @@ def check_for_updates(
     current_version: str = __version__,
     timeout: float = 5.0,
 ) -> Optional[UpdateInfo]:
-    """Check GitHub Releases and main branch for newer DropSort updates.
+    """Check the latest published GitHub Release.
 
-    Returns UpdateInfo (available=True/False), or None if offline/unreachable.
+    Returns UpdateInfo (available=True/False), or None if GitHub couldn't be reached.
+    Drafts and pre-releases are ignored (GitHub's /releases/latest skips them).
     """
-    local_sha, git_root = get_local_revision(project_root)
-
-    # 1. Check latest GitHub Release first (if tagged releases exist)
-    rel_data = _fetch_json(f"https://api.github.com/repos/{repo}/releases/latest", timeout=timeout)
-    if rel_data and rel_data.get("tag_name"):
-        tag = str(rel_data["tag_name"]).strip()
-        if _parse_semver(tag) > _parse_semver(current_version):
-            body = str(rel_data.get("body") or "").strip().splitlines()
-            summary = body[0][:120] if body else f"DropSort {tag} released"
-            zip_url = str(
-                rel_data.get("zipball_url")
-                or f"https://github.com/{repo}/archive/refs/tags/{tag}.zip"
-            )
-            return UpdateInfo(
-                available=True,
-                remote_id=tag,
-                short_id=tag,
-                title=f"DropSort {tag} available",
-                summary=summary,
-                download_url=zip_url,
-                source="release",
-                published_at=str(rel_data.get("published_at") or ""),
-            )
-
-    # 2. Check live main branch head commit (Git Smart HTTP -> REST API -> git ls-remote)
-    live_http_sha = _github_http_head_sha(repo, timeout=timeout)
-    commit_data = _fetch_json(
-        f"https://api.github.com/repos/{repo}/commits/main",
-        timeout=timeout,
-        use_etag=not bool(live_http_sha),
-    )
-
-    remote_sha = live_http_sha or (
-        str(commit_data["sha"]).strip() if commit_data and commit_data.get("sha") else ""
-    )
-    if not remote_sha:
-        # Fallback for private repos or GitHub REST API rate limits when running inside a git clone
-        if git_root is not None:
-            remote_sha = _git_remote_head_sha(git_root, timeout=max(timeout, 8.0))
-            if remote_sha:
-                short_sha = remote_sha[:7]
-                is_newer = bool(local_sha and local_sha != remote_sha and not _is_ancestor(git_root, remote_sha))
-                return UpdateInfo(
-                    available=is_newer,
-                    remote_id=remote_sha,
-                    short_id=short_sha,
-                    title=f"DropSort update ({short_sha})" if is_newer else "Up to date",
-                    summary=(
-                        "New changes pushed to GitHub — click Update now to install."
-                        if is_newer
-                        else f"Up to date ({short_sha})"
-                    ),
-                    download_url=f"https://github.com/{repo}/archive/refs/heads/main.zip",
-                    source="git",
-                )
-        if rel_data is not None:
-            return UpdateInfo(
-                available=False,
-                remote_id=current_version,
-                short_id=current_version,
-                title="Up to date",
-                summary=f"DropSort v{current_version} is up to date.",
-                download_url="",
-                source="release",
-            )
+    release = _fetch_json(f"https://api.github.com/repos/{repo}/releases/latest", timeout=timeout)
+    if release is None:
         return None
 
-    short_sha = remote_sha[:7]
-    commit_obj = (commit_data or {}).get("commit") or {}
-    api_sha = str((commit_data or {}).get("sha") or "").strip()
-    if api_sha == remote_sha and commit_obj:
-        msg_lines = str(commit_obj.get("message") or "New DropSort improvements").strip().splitlines()
-        summary = msg_lines[0][:120] if msg_lines else "New DropSort improvements"
-        committer = commit_obj.get("committer") or commit_obj.get("author") or {}
-        published_at = str(committer.get("date") or "")
-    else:
-        summary = f"New DropSort changes pushed ({short_sha})"
-        published_at = ""
+    up_to_date = UpdateInfo(
+        available=False,
+        remote_id=current_version,
+        short_id=f"v{current_version.lstrip('vV')}",
+        title="Up to date",
+        summary=f"DropSort v{current_version.lstrip('vV')} is the latest version.",
+        download_url="",
+        source="release",
+    )
+    tag = str(release.get("tag_name") or "").strip()
+    if not tag or _parse_semver(tag) <= _parse_semver(current_version):
+        return up_to_date
 
-    is_newer = False
-    if local_sha:
-        if local_sha != remote_sha:
-            is_newer = True
-            # If running from a git clone that is ahead of origin/main, don't flag as needing update
-            if git_root is not None and _is_ancestor(git_root, remote_sha):
-                is_newer = False
-    else:
-        # Fresh ZIP install without .git or .dropsort_update_sha: compare commit date vs local code mtime
-        init_file = project_root / "dropsort" / "__init__.py"
-        local_mtime = init_file.stat().st_mtime if init_file.exists() else 0.0
-        remote_ts = _parse_iso_ts(published_at)
-        is_newer = remote_ts > local_mtime if (remote_ts and local_mtime) else bool(live_http_sha)
+    zip_url = _asset_url(release, UPDATE_ASSET_NAME)
+    sum_url = _asset_url(release, CHECKSUM_ASSET_NAME)
+    if not zip_url or not sum_url:
+        # Release published without the verified package (e.g. made by hand): don't offer it.
+        up_to_date.summary = f"DropSort {tag} was released without an update package."
+        return up_to_date
 
     return UpdateInfo(
-        available=is_newer,
-        remote_id=remote_sha,
-        short_id=short_sha,
-        title=f"DropSort update ({short_sha})" if is_newer else "Up to date",
-        summary=summary if is_newer else f"Up to date ({short_sha})",
-        download_url=f"https://github.com/{repo}/archive/refs/heads/main.zip",
-        source="branch",
-        published_at=published_at,
+        available=True,
+        remote_id=tag,
+        short_id=tag,
+        title=f"DropSort {tag} available",
+        summary=_release_summary(str(release.get("body") or ""), tag),
+        download_url=zip_url,
+        source="release",
+        published_at=str(release.get("published_at") or ""),
+        checksum_url=sum_url,
     )
 
 
@@ -358,6 +228,20 @@ def _copy_update_tree(src_root: Path, dst_root: Path) -> int:
             shutil.copy2(item, target)
             copied += 1
 
+    # Remove files that were deleted upstream, but only inside the app's own code folders
+    for rel_dir in sync_dirs:
+        sdir, ddir = src_root / rel_dir, dst_root / rel_dir
+        if not sdir.is_dir() or not ddir.is_dir():
+            continue
+        for item in list(ddir.rglob("*")):
+            if item.is_dir() or "__pycache__" in item.parts or item.suffix == ".pyc":
+                continue
+            if not (src_root / item.relative_to(dst_root)).exists():
+                try:
+                    item.unlink()
+                except OSError:
+                    pass
+
     for rel_file in sync_files:
         sfile = src_root / rel_file
         if sfile.exists() and sfile.is_file():
@@ -389,79 +273,93 @@ def apply_in_place_update(
     Returns (ok, status_message).
     """
     req_before = _file_sha256(project_root / "requirements.txt")
-    _, git_root = get_local_revision(project_root)
+    tag = update_info.remote_id
+    git_root = _find_git_root(project_root)
 
-    # Prefer fast-forward git pull when installed from a clean git clone
-    if git_root is not None and shutil.which("git"):
-        if progress_cb:
-            progress_cb("Pulling latest changes via Git…")
-        try:
-            st = subprocess.run(
-                ["git", "-C", str(git_root), "status", "--porcelain"],
-                capture_output=True,
-                text=True,
-                timeout=5,
-                check=False,
-            )
-            if st.returncode == 0 and not st.stdout.strip():
-                pull = subprocess.run(
-                    ["git", "-C", str(git_root), "pull", "--ff-only"],
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout,
-                    check=False,
-                )
-                if pull.returncode == 0:
-                    (project_root / UPDATE_SHA_FILENAME).write_text(
-                        update_info.remote_id, encoding="utf-8"
-                    )
-                    return _maybe_install_deps(project_root, req_before, progress_cb, "Updated via git pull.")
-        except Exception:
-            pass
+    # A Git checkout is updated with Git (fast-forward to the release tag), never overwritten.
+    if git_root is not None:
+        return _update_git_checkout(git_root, project_root, tag, req_before, progress_cb, timeout)
 
-    if not update_info.download_url:
-        return False, "No download URL available for this update."
+    if not update_info.download_url or not update_info.checksum_url:
+        return False, "This release has no verified update package."
 
     if progress_cb:
-        progress_cb("Downloading update package…")
+        progress_cb("Downloading update…")
     try:
+        expected = _download(update_info.checksum_url, timeout, 4096).decode("ascii", "replace").split()
+        expected_sha = expected[0].lower() if expected else ""
+        if len(expected_sha) != 64:
+            return False, "Update checksum file is invalid; nothing was changed."
+        data = _download(update_info.download_url, timeout, MAX_UPDATE_BYTES)
+        if hashlib.sha256(data).hexdigest() != expected_sha:
+            return False, "Downloaded update failed its checksum check; nothing was changed."
+
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp_path = Path(tmpdir)
-            zip_path = tmp_path / "dropsort_update.zip"
-            req = urllib.request.Request(
-                update_info.download_url,
-                headers={"User-Agent": f"DropSort/{__version__}"},
-                method="GET",
-            )
-            with urllib.request.urlopen(req, timeout=timeout, context=_ssl_context()) as resp:
-                zip_path.write_bytes(resp.read())
+            zip_path = tmp_path / UPDATE_ASSET_NAME
+            zip_path.write_bytes(data)
 
             if progress_cb:
-                progress_cb("Extracting updated files…")
-            extract_dir = tmp_path / "extracted"
+                progress_cb("Installing update…")
+            extract_dir = (tmp_path / "extracted").resolve()
             with zipfile.ZipFile(zip_path, "r") as zf:
+                for member in zf.namelist():
+                    if not (extract_dir / member).resolve().is_relative_to(extract_dir):
+                        return False, "Update package contains unsafe paths; nothing was changed."
                 zf.extractall(extract_dir)
 
             src_root = _locate_extracted_project_root(extract_dir)
             if src_root is None:
-                return False, "Downloaded archive did not contain DropSort source files."
+                return False, "Update package did not contain DropSort; nothing was changed."
 
             copied = _copy_update_tree(src_root, project_root)
             if copied <= 0:
                 return False, "No files were updated."
-
-            (project_root / UPDATE_SHA_FILENAME).write_text(
-                update_info.remote_id, encoding="utf-8"
-            )
+            (project_root / UPDATE_SHA_FILENAME).write_text(tag, encoding="utf-8")
     except Exception as exc:
         return False, f"Update failed: {exc}"
 
-    return _maybe_install_deps(
-        project_root,
-        req_before,
-        progress_cb,
-        f"Updated {copied} file(s) to {update_info.short_id}.",
-    )
+    return _maybe_install_deps(project_root, req_before, progress_cb, f"Updated to {update_info.short_id}.")
+
+
+def _download(url: str, timeout: float, max_bytes: int) -> bytes:
+    req = urllib.request.Request(url, headers={"User-Agent": f"DropSort/{__version__}"}, method="GET")
+    with urllib.request.urlopen(req, timeout=timeout, context=_ssl_context()) as resp:
+        data = resp.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise ValueError("update package is too large")
+    return data
+
+
+def _update_git_checkout(
+    git_root: Path,
+    project_root: Path,
+    tag: str,
+    req_before: str,
+    progress_cb: Optional[Callable[[str], None]],
+    timeout: float,
+) -> Tuple[bool, str]:
+    manual = f"This copy of DropSort is a Git checkout. Update it with: git pull && git checkout {tag}"
+    if not shutil.which("git"):
+        return False, manual
+    if progress_cb:
+        progress_cb(f"Updating Git checkout to {tag}…")
+
+    def git(*args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            ["git", "-C", str(git_root), *args], capture_output=True, text=True, timeout=timeout, check=False
+        )
+
+    try:
+        if git("status", "--porcelain").stdout.strip():
+            return False, "Your DropSort folder has local changes, so it wasn't updated. " + manual
+        if git("fetch", "--no-tags", "origin", f"refs/tags/{tag}:refs/tags/{tag}").returncode != 0:
+            return False, manual
+        if git("merge", "--ff-only", f"refs/tags/{tag}").returncode != 0:
+            return False, manual
+    except Exception:
+        return False, manual
+    return _maybe_install_deps(project_root, req_before, progress_cb, f"Updated to {tag}.")
 
 
 def _maybe_install_deps(

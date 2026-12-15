@@ -16,7 +16,7 @@ from PySide6.QtCore import (
     QTimer,
     Signal,
 )
-from PySide6.QtGui import QAction, QCloseEvent, QColor, QIcon, QKeySequence, QPalette, QShortcut
+from PySide6.QtGui import QAction, QCloseEvent, QColor, QIcon, QPalette
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -59,7 +59,7 @@ from dropsort.platform_utils import (
     set_autostart,
 )
 from dropsort.storage import HistoryStore, MoveRecord
-from dropsort.updater import UpdateInfo
+from dropsort.updater import CHECK_INTERVAL_SECONDS as UPDATE_CHECK_INTERVAL_SECONDS, UpdateInfo
 from dropsort.ui.analytics import AnalyticsPage
 from dropsort.ui.animations import AnimatedStackedWidget
 from dropsort.ui.avatars import AVATAR_SPECS, render_cartoon_avatar, render_cartoon_avatar_icon
@@ -80,6 +80,7 @@ from dropsort.ui.macos_native import (
     sync_macos_appearance,
 )
 from dropsort.ui.onboarding import AnimatedLogoWidget, OnboardingView
+from dropsort.ui.shortcuts import key_sequences, shortcut_label
 from dropsort.ui.pages import build_rules_page, build_settings_page
 from dropsort.ui.popup_widget import AvatarNotificationWidget
 from dropsort.ui.theme import build_stylesheet, get_palette
@@ -195,6 +196,7 @@ class DropSortMainWindow(QMainWindow):
         self.resize(1140, 740)
         self.setMinimumSize(920, 620)
 
+        self._shortcut_actions: Dict[str, QAction] = {}
         self._build_ui()
         self.drop_overlay = DropOverlay(self.palette, self)
         self._build_macos_menubar()
@@ -226,7 +228,7 @@ class DropSortMainWindow(QMainWindow):
         if self.config.auto_check_updates:
             QTimer.singleShot(2500, lambda: self._check_for_updates(manual=False))
         self._update_check_timer = QTimer(self)
-        self._update_check_timer.setInterval(60 * 1000)
+        self._update_check_timer.setInterval(UPDATE_CHECK_INTERVAL_SECONDS * 1000)
         self._update_check_timer.timeout.connect(
             lambda: self._check_for_updates(manual=False) if self.config.auto_check_updates else None
         )
@@ -432,7 +434,7 @@ class DropSortMainWindow(QMainWindow):
 
         self.search_bar = GoogleSearchBar(
             self.palette,
-            "Search filenames, PDF contents, receipts, or history… (⌘F)",
+            f"Search filenames, PDF contents, receipts, or history… ({shortcut_label('find')})",
         )
         self.search_bar.textChanged.connect(self._on_search_changed)
         top_bar.addWidget(self.search_bar, stretch=1)
@@ -850,35 +852,27 @@ class DropSortMainWindow(QMainWindow):
         )
         app_menu.addAction(about_act)
 
-        prefs_act = QAction("Settings…", self)
+        prefs_act = self._shortcut_action("settings", "Settings…", lambda: self._switch_page(5))
         prefs_act.setMenuRole(QAction.MenuRole.PreferencesRole)
-        prefs_act.setShortcut(QKeySequence("Ctrl+,"))
-        prefs_act.triggered.connect(lambda: self._switch_page(5))
         app_menu.addAction(prefs_act)
 
         app_menu.addSeparator()
-        quit_act = QAction(f"Quit {__app_name__}", self)
+        quit_act = self._shortcut_action("quit", f"Quit {__app_name__}", self._quit_app)
         quit_act.setMenuRole(QAction.MenuRole.QuitRole)
-        quit_act.triggered.connect(self._quit_app)
         app_menu.addAction(quit_act)
 
         file_menu = menubar.addMenu("File")
-        org_act = QAction("Organize All Folders Now", self)
-        org_act.setShortcut(QKeySequence("Ctrl+O"))
-        org_act.triggered.connect(self._organize_now)
+        org_act = self._shortcut_action("organize", "Organize All Folders Now", self._organize_now)
         file_menu.addAction(org_act)
 
-        scan_act = QAction("Check Folders Now", self)
-        scan_act.triggered.connect(self._start_background_scan)
+        scan_act = self._shortcut_action("check_folders", "Check Folders Now", self._start_background_scan)
         file_menu.addAction(scan_act)
 
         add_dir_act = QAction("Add Watched Folder…", self)
         add_dir_act.triggered.connect(self._quick_add_folder)
         file_menu.addAction(add_dir_act)
 
-        open_dir_act = QAction("Open Active Folder", self)
-        open_dir_act.setShortcut(QKeySequence("Ctrl+Shift+O"))
-        open_dir_act.triggered.connect(self._open_active_folder)
+        open_dir_act = self._shortcut_action("open_folder", "Open Active Folder", self._open_active_folder)
         file_menu.addAction(open_dir_act)
 
         smart_act = QAction("Create Latest Smart Folder", self)
@@ -886,62 +880,82 @@ class DropSortMainWindow(QMainWindow):
         file_menu.addAction(smart_act)
 
         file_menu.addSeparator()
-        close_act = QAction("Close Window", self)
-        close_act.setShortcut(QKeySequence("Ctrl+W"))
-        close_act.triggered.connect(self.close)
+        close_act = self._shortcut_action("close_window", "Close Window", self.close)
         file_menu.addAction(close_act)
 
         edit_menu = menubar.addMenu("Edit")
-        undo_act = QAction("Undo Last Move", self)
-        undo_act.triggered.connect(self._undo_last)
+        undo_act = self._shortcut_action("undo", "Undo Last Move", self._undo_last)
         edit_menu.addAction(undo_act)
 
-        undo_batch_act = QAction("Undo Last Batch", self)
-        undo_batch_act.setShortcut(QKeySequence("Ctrl+Shift+Z"))
-        undo_batch_act.triggered.connect(self._undo_last_batch)
+        undo_batch_act = self._shortcut_action("undo_batch", "Undo Last Batch", self._undo_last_batch)
         edit_menu.addAction(undo_batch_act)
 
         edit_menu.addSeparator()
-        find_act = QAction("Find…", self)
-        find_act.triggered.connect(self._focus_search)
+        find_act = self._shortcut_action("find", "Find…", self._focus_search)
         edit_menu.addAction(find_act)
 
         view_menu = menubar.addMenu("View")
         for idx, title in enumerate(("Latest", "Preview", "History", "Analytics", "Rules", "Settings"), start=1):
-            nav_act = QAction(title, self)
-            nav_act.setShortcut(QKeySequence(f"Ctrl+{idx}"))
-            nav_act.triggered.connect(lambda _c=False, p=idx - 1: self._switch_page(p))
+            nav_act = self._shortcut_action(f"page_{idx}", title, lambda p=idx - 1: self._switch_page(p))
             view_menu.addAction(nav_act)
 
         view_menu.addSeparator()
-        side_act = QAction("Toggle Sidebar", self)
-        side_act.setShortcut(QKeySequence("Ctrl+\\"))
-        side_act.triggered.connect(self._toggle_sidebar)
+        side_act = self._shortcut_action("toggle_sidebar", "Toggle Sidebar", self._toggle_sidebar)
         view_menu.addAction(side_act)
 
-        theme_act = QAction("Toggle Dark / Light Appearance", self)
-        theme_act.setShortcut(QKeySequence("Ctrl+Shift+D"))
-        theme_act.triggered.connect(self._toggle_theme_quick)
+        theme_act = self._shortcut_action("toggle_theme", "Toggle Dark / Light Appearance", self._toggle_theme_quick)
         view_menu.addAction(theme_act)
 
         win_menu = menubar.addMenu("Window")
-        min_act = QAction("Minimize", self)
-        min_act.setShortcut(QKeySequence("Ctrl+M"))
-        min_act.triggered.connect(self.showMinimized)
+        min_act = self._shortcut_action("minimize", "Minimize", self.showMinimized)
         win_menu.addAction(min_act)
 
         front_act = QAction("Show DropSort", self)
         front_act.triggered.connect(self._show_window)
         win_menu.addAction(front_act)
 
+    def _shortcut_action(self, action_id: str, text: str, slot: Callable[[], object]) -> QAction:
+        """One QAction per shortcut, attached to the window so it works with or without a menu bar.
+
+        Keys come from dropsort.ui.shortcuts, which adapts them per OS (Cmd on macOS, Ctrl elsewhere).
+        """
+        act = self._shortcut_actions.get(action_id)
+        if act is not None:
+            return act
+        act = QAction(text, self)
+        act.setShortcuts(key_sequences(action_id))
+        act.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
+        act.triggered.connect(lambda _checked=False: slot())
+        self.addAction(act)
+        self._shortcut_actions[action_id] = act
+        return act
+
     def _setup_shortcuts(self) -> None:
-        QShortcut(QKeySequence("Ctrl+F"), self).activated.connect(self._focus_search)
-        QShortcut(QKeySequence("Meta+F"), self).activated.connect(self._focus_search)
-        QShortcut(QKeySequence("Ctrl+Z"), self).activated.connect(self._undo_last)
-        QShortcut(QKeySequence("Meta+Z"), self).activated.connect(self._undo_last)
-        QShortcut(QKeySequence("Ctrl+R"), self).activated.connect(self._start_background_scan)
-        QShortcut(QKeySequence("Meta+R"), self).activated.connect(self._start_background_scan)
-        QShortcut(QKeySequence("Meta+Y"), self).activated.connect(self._preview_selected_latest)
+        # On macOS the menu bar has already created most of these; Windows and Linux
+        # have no menu bar, so this is where their shortcuts get registered.
+        page_titles = ("Latest", "Preview", "History", "Analytics", "Rules", "Settings")
+        actions: List[Tuple[str, str, Callable[[], object]]] = [
+            ("settings", "Settings", lambda: self._switch_page(5)),
+            ("organize", "Organize All Folders Now", self._organize_now),
+            ("check_folders", "Check Folders Now", self._start_background_scan),
+            ("open_folder", "Open Active Folder", self._open_active_folder),
+            ("close_window", "Close Window", self.close),
+            ("undo", "Undo Last Move", self._undo_last),
+            ("undo_batch", "Undo Last Batch", self._undo_last_batch),
+            ("find", "Find", self._focus_search),
+            ("toggle_sidebar", "Toggle Sidebar", self._toggle_sidebar),
+            ("toggle_theme", "Toggle Dark / Light Appearance", self._toggle_theme_quick),
+            ("minimize", "Minimize", self.showMinimized),
+            ("preview", "Quick Look", self._preview_selected_latest),
+            ("quit", f"Quit {__app_name__}", self._quit_app),
+        ]
+        actions += [
+            (f"page_{i}", title, (lambda p=i - 1: self._switch_page(p)))
+            for i, title in enumerate(page_titles, start=1)
+        ]
+        for action_id, text, slot in actions:
+            if key_sequences(action_id):
+                self._shortcut_action(action_id, text, slot)
 
     def _focus_search(self) -> None:
         self.search_bar.input.setFocus()
@@ -1356,7 +1370,10 @@ class DropSortMainWindow(QMainWindow):
         self.views_heading.setVisible(not collapsed)
         self.folders_heading.setVisible(not collapsed)
         self.folders_spacer.setVisible(not collapsed)
-        self.sidebar_toggle_btn.setToolTip("Expand sidebar (⌘\\)" if collapsed else "Collapse sidebar (⌘\\)")
+        side_key = shortcut_label("toggle_sidebar")
+        self.sidebar_toggle_btn.setToolTip(
+            f"Expand sidebar ({side_key})" if collapsed else f"Collapse sidebar ({side_key})"
+        )
         self.brand_row.setContentsMargins(0 if collapsed else 2, 0, 0, 8)
         self.sidebar_toggle_btn.setFixedSize(40 if collapsed else 30, 34 if collapsed else 30)
 
@@ -3129,7 +3146,7 @@ class DropSortMainWindow(QMainWindow):
                         ),
                         confirm_text="Update now",
                         cancel_text="Later",
-                        detail_pill=f"Release / Commit {info.short_id}",
+                        detail_pill=f"Version {info.short_id}",
                         tone="info",
                     )
                     self.popup_widget.dismiss()

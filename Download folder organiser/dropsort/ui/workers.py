@@ -187,7 +187,7 @@ class AIFolderReorgWorker(QThread):
 
 
 class UpdateCheckWorker(QThread):
-    """Checks GitHub in the background for new DropSort releases or commits."""
+    """Checks GitHub in the background for a newer published DropSort release."""
 
     finished_check = Signal(bool, object)  # (manual_check, UpdateInfo | None)
 

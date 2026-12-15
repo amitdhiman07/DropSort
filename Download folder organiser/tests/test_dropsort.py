@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
@@ -2089,73 +2090,58 @@ def test_github_update_check_notification_and_inplace_apply(tmp_path: Path) -> N
     venv_marker = proj / ".venv" / "marker.txt"
     venv_marker.parent.mkdir(parents=True)
     venv_marker.write_text("keep-me", encoding="utf-8")
-    (proj / updater.UPDATE_SHA_FILENAME).write_text("11111111111111111111", encoding="utf-8")
 
-    # 1. Release-based update detection
-    def fake_fetch_release(url: str, timeout: float = 5.0, **_kw):
-        if url.endswith("/releases/latest"):
-            return {
-                "tag_name": "v0.2.0",
-                "body": "Smart AI nested sorting & Windows fixes",
-                "zipball_url": "https://example.invalid/v0.2.0.zip",
-                "published_at": "2026-12-15T10:00:00Z",
-            }
-        return None
-
-    with (
-        patch.object(updater, "_github_http_head_sha", return_value=""),
-        patch.object(updater, "_fetch_json", side_effect=fake_fetch_release),
-    ):
-        rel_info = updater.check_for_updates(proj, current_version="0.1.0")
-    assert rel_info is not None
-    assert rel_info.available is True
-    assert rel_info.source == "release"
-    assert rel_info.short_id == "v0.2.0"
-
-    # 2. Branch-commit update detection + up-to-date check
-    remote_sha = "deadbeef1234567890abcdef"
-
-    def fake_fetch_branch(url: str, timeout: float = 5.0, **_kw):
-        if url.endswith("/releases/latest"):
-            return None
-        if url.endswith("/commits/main"):
-            return {
-                "sha": remote_sha,
-                "commit": {
-                    "message": "Add Windows Device Guard pip fix",
-                    "committer": {"date": "2026-12-15T12:00:00Z"},
-                },
-            }
-        return None
-
-    with (
-        patch.object(updater, "_github_http_head_sha", return_value=""),
-        patch.object(updater, "_fetch_json", side_effect=fake_fetch_branch),
-    ):
-        branch_info = updater.check_for_updates(proj, current_version="0.1.0")
-    assert branch_info is not None
-    assert branch_info.available is True
-    assert branch_info.source == "branch"
-    assert branch_info.short_id == "deadbee"
-
-    # 3. In-place ZIP overlay preserves .venv and updates source + .dropsort_update_sha
+    # Build a real update package and its checksum, as the release workflow does
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as zf:
-        zf.writestr(
-            "DropSort-main/Download folder organiser/dropsort/__init__.py",
-            '__version__ = "0.2.0"\n',
-        )
-        zf.writestr(
-            "DropSort-main/Download folder organiser/requirements.txt",
-            "PySide6>=6.6\n",
-        )
+        zf.writestr("DropSort/Download folder organiser/dropsort/__init__.py", '__version__ = "0.2.0"\n')
+        zf.writestr("DropSort/Download folder organiser/dropsort/new_module.py", "X = 1\n")
+        zf.writestr("DropSort/Download folder organiser/requirements.txt", "PySide6>=6.6\n")
     zip_bytes = buf.getvalue()
+    good_sum = (hashlib.sha256(zip_bytes).hexdigest() + "  dropsort-update.zip\n").encode()
+    stale = proj / "dropsort" / "removed_upstream.py"
+    stale.write_text("old", encoding="utf-8")
+
+    release = {
+        "tag_name": "v0.2.0",
+        "body": "## What's new\n- Smart AI nested sorting & Windows fixes\n",
+        "published_at": "2026-12-15T10:00:00Z",
+        "assets": [
+            {"name": "dropsort-update.zip", "browser_download_url": "https://example.invalid/u.zip"},
+            {"name": "dropsort-update.zip.sha256", "browser_download_url": "https://example.invalid/u.sha256"},
+        ],
+    }
+
+    def fetch(payload):
+        return lambda url, timeout=5.0, **_kw: payload if url.endswith("/releases/latest") else None
+
+    # 1. A newer release with a package is offered, with readable notes
+    with patch.object(updater, "_fetch_json", side_effect=fetch(release)):
+        rel_info = updater.check_for_updates(proj, current_version="0.1.0")
+    assert rel_info is not None and rel_info.available is True
+    assert rel_info.source == "release" and rel_info.short_id == "v0.2.0"
+    assert rel_info.summary == "Smart AI nested sorting & Windows fixes"
+    branch_info = rel_info  # used by the UI checks below
+
+    # 2. Same/older version, no release yet (404 -> {}), or a release without the package: not offered
+    with patch.object(updater, "_fetch_json", side_effect=fetch(release)):
+        up_to_date = updater.check_for_updates(proj, current_version="0.2.0")
+    assert up_to_date is not None and up_to_date.available is False
+    with patch.object(updater, "_fetch_json", side_effect=fetch({})):
+        none_yet = updater.check_for_updates(proj, current_version="0.1.0")
+    assert none_yet is not None and none_yet.available is False
+    with patch.object(updater, "_fetch_json", side_effect=fetch({**release, "assets": []})):
+        unpackaged = updater.check_for_updates(proj, current_version="0.1.0")
+    assert unpackaged is not None and unpackaged.available is False
+    # Offline -> None
+    with patch.object(updater, "_fetch_json", return_value=None):
+        assert updater.check_for_updates(proj, current_version="0.1.0") is None
 
     class _FakeResp:
         def __init__(self, data: bytes) -> None:
             self._data = data
 
-        def read(self) -> bytes:
+        def read(self, *_a) -> bytes:
             return self._data
 
         def __enter__(self):
@@ -2164,49 +2150,37 @@ def test_github_update_check_notification_and_inplace_apply(tmp_path: Path) -> N
         def __exit__(self, *args):
             return False
 
+    def serve(sum_bytes: bytes):
+        def _open(req, **_kw):
+            return _FakeResp(sum_bytes if req.full_url.endswith(".sha256") else zip_bytes)
+        return _open
+
+    # 3. A tampered/corrupt download is rejected and nothing changes
+    with patch("urllib.request.urlopen", side_effect=serve(b"0" * 64 + b"  dropsort-update.zip\n")):
+        ok, msg = updater.apply_in_place_update(proj, rel_info)
+    assert ok is False and "checksum" in msg
+    assert "0.1.0" in (proj / "dropsort" / "__init__.py").read_text(encoding="utf-8")
+
+    # 4. A verified download installs, keeps .venv, removes files deleted upstream
     progress_msgs: list[str] = []
-    with patch("urllib.request.urlopen", return_value=_FakeResp(zip_bytes)):
-        ok, msg = updater.apply_in_place_update(proj, branch_info, progress_cb=progress_msgs.append)
+    with patch("urllib.request.urlopen", side_effect=serve(good_sum)):
+        ok, msg = updater.apply_in_place_update(proj, rel_info, progress_cb=progress_msgs.append)
     assert ok is True, msg
     assert "0.2.0" in (proj / "dropsort" / "__init__.py").read_text(encoding="utf-8")
+    assert (proj / "dropsort" / "new_module.py").exists()
+    assert not stale.exists()
     assert venv_marker.read_text(encoding="utf-8") == "keep-me"
-    assert (proj / updater.UPDATE_SHA_FILENAME).read_text(encoding="utf-8") == remote_sha
+    assert (proj / updater.UPDATE_SHA_FILENAME).read_text(encoding="utf-8") == "v0.2.0"
     assert any("Downloading" in m for m in progress_msgs)
 
-    with (
-        patch.object(updater, "_github_http_head_sha", return_value=""),
-        patch.object(updater, "_fetch_json", side_effect=fake_fetch_branch),
-    ):
-        up_to_date = updater.check_for_updates(proj, current_version="0.1.0")
-    assert up_to_date is not None
-    assert up_to_date.available is False
-
-    # 3b. Private-repo / API-rate-limit git ls-remote fallback when _fetch_json returns None
-    git_proj = tmp_path / "GitCloneProj"
-    (git_proj / "dropsort").mkdir(parents=True)
-    with (
-        patch.object(updater, "get_local_revision", return_value=("111111111111", git_proj)),
-        patch.object(updater, "_github_http_head_sha", return_value=""),
-        patch.object(updater, "_fetch_json", return_value=None),
-        patch.object(updater, "_git_remote_head_sha", return_value="cafebabe9876543210"),
-        patch.object(updater, "_is_ancestor", return_value=False),
-    ):
-        git_info = updater.check_for_updates(git_proj, current_version="0.1.0")
-    assert git_info is not None
-    assert git_info.available is True
-    assert git_info.source == "git"
-    assert git_info.short_id == "cafebab"
-
-    # 3c. Instant push detection via Git Smart HTTP even when REST API is cached/unavailable
-    with (
-        patch.object(updater, "get_local_revision", return_value=(remote_sha, None)),
-        patch.object(updater, "_github_http_head_sha", return_value="9999888877776666555544443333222211110000"),
-        patch.object(updater, "_fetch_json", return_value=None),
-    ):
-        live_info = updater.check_for_updates(proj, current_version="0.1.0")
-    assert live_info is not None
-    assert live_info.available is True
-    assert live_info.short_id == "9999888"
+    # 5. A Git checkout is never overwritten by the zip
+    git_proj = tmp_path / "GitClone"
+    (git_proj / ".git").mkdir(parents=True)
+    (git_proj / "dropsort").mkdir()
+    with patch("dropsort.updater.shutil.which", return_value=None), patch("urllib.request.urlopen") as net:
+        ok, msg = updater.apply_in_place_update(git_proj, rel_info)
+    assert ok is False and "git" in msg.lower()
+    net.assert_not_called()
 
     # 4. MainWindow notification, Settings UI controls, periodic timer & tray action
     dl = tmp_path / "Downloads"
@@ -2229,11 +2203,11 @@ def test_github_update_check_notification_and_inplace_apply(tmp_path: Path) -> N
 
         win._on_update_check_finished(False, branch_info)
         assert win._pending_update == branch_info
-        assert "deadbee" in win.update_status_lbl.text()
+        assert "v0.2.0" in win.update_status_lbl.text()
         assert not win.install_update_btn.isHidden()
         assert win.tray_install_upd_act.isVisible()
-        assert "deadbee" in win.tray_install_upd_act.text()
-        assert win.config.last_notified_update == remote_sha
+        assert "v0.2.0" in win.tray_install_upd_act.text()
+        assert win.config.last_notified_update == "v0.2.0"
         assert win.popup_widget.isVisible()
         assert win.popup_widget._persistent is True
         assert win.popup_widget.action_btn.text() == "Update now"
@@ -2244,7 +2218,7 @@ def test_github_update_check_notification_and_inplace_apply(tmp_path: Path) -> N
         # Clicking "Later" dismisses popup and pins the yellow glossy banner above in the tool
         win.popup_widget._on_secondary_clicked()
         assert not win.update_banner.isHidden()
-        assert "deadbee" in win.update_banner.title_lbl.text()
+        assert "v0.2.0" in win.update_banner.title_lbl.text()
         assert win.update_banner.update_now_btn.text() == "Update now"
         assert "#FACC15" in win.update_banner.update_now_btn.styleSheet()
 
@@ -2699,3 +2673,80 @@ def test_onboarding_requires_name_and_at_least_one_folder(tmp_path: Path) -> Non
         win.close()
         app.processEvents()
         store.close()
+
+
+# ---------------------------------------------------------------- Keyboard shortcuts per OS
+
+
+def test_shortcut_labels_match_each_os() -> None:
+    from dropsort.ui.shortcuts import key_sequences, shortcut_label, shortcuts_summary
+
+    assert shortcut_label("organize", "macos") == "⌘O"
+    assert shortcut_label("undo_batch", "macos") == "⇧⌘Z"
+    assert shortcut_label("organize", "windows") == "Ctrl+O"
+    assert shortcut_label("check_folders", "windows") == "F5"
+    assert shortcut_label("organize", "linux") == "Ctrl+O"
+
+    mac = shortcuts_summary("macos")
+    win = shortcuts_summary("windows")
+    assert "⌘F" in mac and "Quick Look" in mac and "Ctrl" not in mac
+    assert "Ctrl+F" in win and "⌘" not in win and "Quick Look" not in win
+
+    # Mac-only conventions aren't bound elsewhere (Ctrl+Y is Redo on Windows/Linux)
+    assert key_sequences("preview", "windows") == []
+    assert key_sequences("minimize", "linux") == []
+    assert key_sequences("quit", "linux") and not key_sequences("quit", "windows")
+
+
+def test_window_registers_shortcuts_without_a_menu_bar(tmp_path: Path) -> None:
+    from PySide6.QtGui import QKeySequence
+    from PySide6.QtWidgets import QApplication
+
+    from dropsort.ui.main_window import DropSortMainWindow
+
+    app = QApplication.instance() or QApplication([])
+    cfg = DropSortConfig(
+        watch_dirs=[str(tmp_path)],
+        onboarding_completed=True,
+        privacy_consent_accepted=True,
+        auto_watch=False,
+        start_at_login=False,
+        auto_check_updates=False,
+    )
+    store = HistoryStore(db_path=tmp_path / "sc.db")
+    with patch.object(DropSortConfig, "config_path", return_value=tmp_path / "cfg.json"), patch(
+        "dropsort.ui.main_window.get_os_name", return_value="windows"
+    ), patch("dropsort.ui.shortcuts.get_os_name", return_value="windows"):
+        win = DropSortMainWindow(cfg, store, skip_splash=True)
+        acts = win._shortcut_actions
+        for action_id in ("organize", "find", "undo", "toggle_sidebar", "page_1", "page_6", "check_folders"):
+            assert action_id in acts, action_id
+            assert acts[action_id] in win.actions()  # window-level, not menu-only
+        assert QKeySequence("F5") in acts["check_folders"].shortcuts()
+        assert "preview" not in acts
+        # No Meta (Windows key) bindings anywhere
+        assert not any("Meta" in s.toString() for a in acts.values() for s in a.shortcuts())
+
+        with patch.object(win, "_switch_page") as switch:
+            acts["page_3"].trigger()
+            switch.assert_called_once_with(2)
+        win._quitting = True
+        win.close()
+        app.processEvents()
+    store.close()
+
+
+def test_update_checks_run_every_six_hours_not_every_minute() -> None:
+    import dropsort.updater as updater
+
+    assert updater.CHECK_INTERVAL_SECONDS == 6 * 60 * 60
+
+
+def test_release_script_refuses_bad_versions(tmp_path: Path) -> None:
+    import subprocess
+    import sys
+
+    script = Path(__file__).resolve().parent.parent / "scripts" / "release.py"
+    for bad in (["0.0.1", "notes"], ["abc", "notes"], ["9.9.9", "  "]):
+        res = subprocess.run([sys.executable, str(script), *bad], capture_output=True, text=True)
+        assert res.returncode != 0
