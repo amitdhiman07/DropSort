@@ -76,7 +76,7 @@ if errorlevel 1 (
 
 echo [2/3] Installing DropSort dependencies...
 ".venv\Scripts\python.exe" -m pip install --upgrade pip >nul 2>&1
-".venv\Scripts\pip.exe" install -r requirements.txt
+".venv\Scripts\python.exe" -m pip install -r requirements.txt
 if errorlevel 1 (
     echo.
     echo Failed to install dependencies.
