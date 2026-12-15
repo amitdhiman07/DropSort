@@ -266,11 +266,16 @@ def build_stylesheet(p: Palette) -> str:
     chevron_path = (ui_dir / chevron_name).as_posix()
     win_active_border = f"border-left: 3px solid {p.accent}; padding-left: 8px;" if p.os_style == "windows" else ""
     return f"""
-    QMainWindow, QWidget#CentralRoot {{
+    QMainWindow, QDialog, QWidget#CentralRoot {{
         background-color: {p.bg_canvas};
         color: {p.text_primary};
         font-family: {p.font_family};
         font-size: 13px;
+    }}
+
+    QLabel {{
+        color: {p.text_primary};
+        background: transparent;
     }}
 
     QWidget#Sidebar {{
@@ -303,6 +308,19 @@ def build_stylesheet(p: Palette) -> str:
         font-weight: 700;
         letter-spacing: 0.7px;
         padding: 0px 8px;
+    }}
+
+    QLabel#SettingTitle {{
+        color: {p.text_primary};
+        font-size: 13px;
+        font-weight: 600;
+        background: transparent;
+    }}
+
+    QLabel#SettingDesc {{
+        color: {p.text_muted};
+        font-size: 12px;
+        background: transparent;
     }}
 
     QFrame#SidebarDivider {{

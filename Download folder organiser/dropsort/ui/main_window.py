@@ -180,7 +180,8 @@ class DropSortMainWindow(QMainWindow):
         self._mac_chrome_applied = False
         self.popup_widget = AvatarNotificationWidget(self.palette, host_window=self)
         self.popup_widget.open_app_requested.connect(self._show_window)
-        icon_file = Path(__file__).resolve().parent / "dropsort_icon.png"
+        icon_name = "dropsort_icon.ico" if get_os_name() == "windows" else "dropsort_icon.png"
+        icon_file = Path(__file__).resolve().parent / icon_name
         if icon_file.exists():
             self.setWindowIcon(QIcon(str(icon_file)))
         self.resize(1140, 740)
@@ -647,8 +648,9 @@ class DropSortMainWindow(QMainWindow):
         top_bar = QHBoxLayout()
         self.dry_run_summary = QLabel("Scanning folders...")
         self.dry_run_summary.setObjectName("SectionSub")
-        top_bar.addWidget(self.dry_run_summary)
-        top_bar.addStretch()
+        self.dry_run_summary.setMinimumWidth(0)
+        self.dry_run_summary.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        top_bar.addWidget(self.dry_run_summary, stretch=1)
 
         self.select_all_btn = QPushButton("Select all")
         self.select_all_btn.setObjectName("TextBtn")
@@ -669,7 +671,7 @@ class DropSortMainWindow(QMainWindow):
         rescan_btn.clicked.connect(self._start_background_scan)
         top_bar.addWidget(rescan_btn)
 
-        self.ai_reorg_btn = QPushButton("AI Organize Folder…")
+        self.ai_reorg_btn = QPushButton("AI Organize…")
         self.ai_reorg_btn.setObjectName("OutlinedBtn")
         self.ai_reorg_btn.setToolTip("Use local Ollama AI to cluster a messy folder into clean nested subfolders")
         self.ai_reorg_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -1924,6 +1926,14 @@ class DropSortMainWindow(QMainWindow):
             app = QApplication.instance()
             if app is not None:
                 app_pal = app.palette()
+                app_pal.setColor(QPalette.ColorRole.Window, QColor(self.palette.bg_canvas))
+                app_pal.setColor(QPalette.ColorRole.WindowText, QColor(self.palette.text_primary))
+                app_pal.setColor(QPalette.ColorRole.Base, QColor(self.palette.bg_surface))
+                app_pal.setColor(QPalette.ColorRole.AlternateBase, QColor(self.palette.bg_surface_alt))
+                app_pal.setColor(QPalette.ColorRole.Text, QColor(self.palette.text_primary))
+                app_pal.setColor(QPalette.ColorRole.Button, QColor(self.palette.bg_surface))
+                app_pal.setColor(QPalette.ColorRole.ButtonText, QColor(self.palette.text_primary))
+                app_pal.setColor(QPalette.ColorRole.PlaceholderText, QColor(self.palette.text_muted))
                 tip_bg = QColor("#1D1D1F") if self.palette.name == "light" else QColor("#2B303B")
                 app_pal.setColor(QPalette.ColorRole.ToolTipBase, tip_bg)
                 app_pal.setColor(QPalette.ColorRole.ToolTipText, QColor("#FFFFFF"))

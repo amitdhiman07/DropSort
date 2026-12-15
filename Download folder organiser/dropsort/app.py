@@ -79,12 +79,23 @@ def run_cli(args: argparse.Namespace) -> int:
 
 def run_gui(start_in_tray: bool = False) -> int:
     """Launch the PySide6 desktop and system tray application."""
+    from pathlib import Path
+
     from PySide6.QtCore import QEvent, QObject
+    from PySide6.QtGui import QIcon
     from PySide6.QtNetwork import QLocalServer, QLocalSocket
     from PySide6.QtWidgets import QApplication
 
     from dropsort.ui.macos_native import set_macos_process_name
     from dropsort.ui.main_window import DropSortMainWindow
+
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("DropSort.Desktop.App")
+        except Exception:
+            pass
 
     set_macos_process_name(__app_name__)
     app = QApplication(sys.argv)
@@ -92,6 +103,10 @@ def run_gui(start_in_tray: bool = False) -> int:
     app.setApplicationDisplayName(__app_name__)
     app.setApplicationVersion(__version__)
     app.setQuitOnLastWindowClosed(False)
+    icon_name = "dropsort_icon.ico" if sys.platform == "win32" else "dropsort_icon.png"
+    icon_file = Path(__file__).resolve().parent / "ui" / icon_name
+    if icon_file.exists():
+        app.setWindowIcon(QIcon(str(icon_file)))
 
     # Single-instance check: if already running, bring existing window to front
     server_name = "com.dropsort.single_instance"

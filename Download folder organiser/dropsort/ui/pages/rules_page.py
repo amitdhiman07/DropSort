@@ -35,7 +35,7 @@ def build_rules_page(win: DropSortMainWindow) -> QWidget:
     split.setSpacing(0)
 
     left_col = QFrame()
-    left_col.setFixedWidth(286)
+    left_col.setFixedWidth(350)
     left_col.setObjectName("SplitLeftCol")
     l_lay = QVBoxLayout(left_col)
     l_lay.setContentsMargins(14, 16, 14, 14)
