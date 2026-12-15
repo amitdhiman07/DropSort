@@ -4,11 +4,14 @@ Users get updates **only when you publish a release**. Pushing to `main` on its 
 
 ## The easy way: DropSort Publisher
 
-From the repo root (the `DropSort` folder):
+The Publisher lives in its own **private** repo (`amitdhiman07/dropsort-publisher`), so people who clone DropSort don't get it. Keep it next to this repo and run:
 
 ```bash
-python3 publisher/publish.py
+cd ~/Desktop/Interseting/dropsort-publisher
+python3 publish.py
 ```
+
+It finds the `DropSort` folder beside it. If DropSort is elsewhere, use `python3 publish.py --repo PATH` once.
 
 A page opens in your browser, running on this computer only. On it you can:
 
@@ -17,7 +20,7 @@ A page opens in your browser, running on this computer only. On it you can:
 - **Stop a release:** users who haven't installed it won't be offered it. This needs `gh auth login` once.
 - **Roll back:** send everyone back to an older version's code, shipped as a new version.
 
-The Publisher uses your own Git and GitHub sign-in. It isn't part of the app, so users never get it, and nobody without write access to the repo can publish with it.
+The Publisher uses your own Git and GitHub sign-in. It isn't in the public repo, so users never get it, and nobody without write access to the repo can publish with it.
 
 ## Ship an update from Terminal (one command)
 

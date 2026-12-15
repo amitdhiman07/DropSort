@@ -3,7 +3,7 @@
 # Runs when a version tag (v1.2.3) is pushed. Normal pushes to main do NOT trigger it,
 # so users only ever receive releases. The easy way to cut one:
 #
-#   python3 publisher/publish.py          (the Publisher page), or
+#   the DropSort Publisher page (private repo: dropsort-publisher), or
 #   python3 "Download folder organiser/scripts/release.py" 0.2.0 "What's new in one line"
 #
 name: Release
