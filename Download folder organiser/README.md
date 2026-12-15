@@ -25,7 +25,7 @@ DropSort automatically watches your `Downloads`, `Desktop`, `Documents`, and cus
 
 ## Quick Start (One-Click Launchers)
 
-No terminal commands are required for everyday launch:
+No terminal commands are required for everyday launch. On first run, the launcher opens **DropSort Setup** in your browser. It is a local-only page served from your own computer that explains what DropSort does, asks for privacy consent, lets you choose rules-only or on-device AI, and shows live install progress. (Use `--ui terminal` for the plain terminal installer; it is also used automatically if no browser is available.)
 
 - **macOS (11.0+ Intel & Apple Silicon, including macOS 15.8 Sequoia):** Double-click **`Launch DropSort.command`** once (which clears Gatekeeper quarantine, checks/installs Python 3.9+, builds `.venv`, and launches DropSort), or double-click **`DropSort.app`** (Universal `arm64` + `x86_64` launcher). On first launch it opens the animated **Welcome & Folder Picker** and registers automatic startup at login.
 - **Windows:** Double-click **`Setup DropSort.bat`** once to set up `.venv`, create a **DropSort** Desktop shortcut, and launch silently. Afterward, double-click **`Launch DropSort.vbs`** or the Desktop shortcut.

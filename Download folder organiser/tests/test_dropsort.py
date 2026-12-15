@@ -2479,3 +2479,134 @@ def test_installer_reports_dependency_failure(tmp_path: Path) -> None:
     assert rc == 1
     mock_shortcuts.assert_not_called()
     assert installer._venv_is_healthy(tmp_path) is False
+
+
+# ---------------------------------------------------------------- Browser setup (setup_web)
+
+
+def _setup_server(tmp_path: Path):
+    import threading as _th
+
+    from dropsort import setup_web
+
+    session = setup_web.SetupSession(tmp_path)
+    server = setup_web.create_server(session)
+    _th.Thread(target=server.serve_forever, daemon=True).start()
+    return setup_web, session, server, f"http://127.0.0.1:{server.server_address[1]}"
+
+
+def _http(url: str, method: str = "GET", headers: dict = None, body: dict = None):
+    import urllib.error
+    import urllib.request
+
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(url, data=data, method=method, headers=headers or {})
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return resp.status, resp.read()
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.read()
+
+
+def test_setup_web_requires_token_loopback_host_and_consent(tmp_path: Path) -> None:
+    setup_web, session, server, base = _setup_server(tmp_path)
+    try:
+        tok = server.token
+        assert _http(base + "/")[0] == 403
+        assert _http(base + "/?t=wrong")[0] == 403
+        code, page = _http(f"{base}/?t={tok}")
+        assert code == 200 and b"DropSort" in page and tok.encode() in page
+        assert _http(f"{base}/?t={tok}", headers={"Host": "evil.example:80"})[0] == 403  # DNS rebinding
+        assert _http(base + "/api/state")[0] == 403
+        auth = {setup_web.TOKEN_HEADER: tok, "Content-Type": "application/json"}
+        code, raw = _http(base + "/api/state", headers=auth)
+        assert code == 200 and json.loads(raw)["phase"] == "welcome"
+        # Starting without consent, or with an unknown model, is refused
+        assert _http(base + "/api/start", "POST", auth, {"model": ""})[0] == 400
+        assert _http(base + "/api/start", "POST", auth, {"model": "evil; rm -rf /", "consent": True})[0] == 409
+        assert session.phase == "welcome"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_setup_web_full_install_flow_with_progress(tmp_path: Path) -> None:
+    import time as _time
+
+    from dropsort import installer
+
+    def fake_deps(root, ansi, log):
+        installer._render_progress_line(ansi, 50, "Downloading PySide6", 0, 0, False)
+        return True, ""
+
+    setup_web, session, server, base = _setup_server(tmp_path)
+    try:
+        auth = {setup_web.TOKEN_HEADER: server.token, "Content-Type": "application/json"}
+        with patch.object(installer, "ensure_venv_and_deps", side_effect=fake_deps), patch.object(
+            installer, "setup_os_shortcuts", return_value=(True, "Shortcut added")
+        ), patch.object(installer, "install_ollama_binary") as mock_ol, patch.object(
+            installer, "launch_dropsort_app", return_value=True
+        ), patch.object(DropSortConfig, "config_path", return_value=tmp_path / "cfg.json"):
+            assert _http(base + "/api/start", "POST", auth, {"model": "", "consent": True})[0] == 200
+            for _ in range(100):
+                if session.phase != "installing":
+                    break
+                _time.sleep(0.05)
+            snap = json.loads(_http(base + "/api/state", headers=auth)[1])
+            assert snap["phase"] == "done" and snap["pct"] == 100
+            assert [s["status"] for s in snap["steps"]] == ["done", "skipped", "done"]
+            assert "Downloading PySide6" in snap["history"]
+            mock_ol.assert_not_called()
+            assert json.loads(_http(base + "/api/launch", "POST", auth, {})[1])["ok"] is True
+            for _ in range(100):
+                if session.launch_state == "running":
+                    break
+                _time.sleep(0.05)
+            assert session.launch_state == "running"
+        assert DropSortConfig.load(tmp_path / "cfg.json").privacy_consent_accepted is True
+        assert installer._PROGRESS_SINK is None  # sink always detached afterwards
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_setup_web_dependency_failure_shows_error_and_allows_retry(tmp_path: Path) -> None:
+    import time as _time
+
+    from dropsort import installer
+
+    setup_web, session, server, base = _setup_server(tmp_path)
+    try:
+        with patch.object(installer, "ensure_venv_and_deps", return_value=(False, "pip: connection timed out")):
+            assert session.start("") is True
+            for _ in range(100):
+                if session.phase != "installing":
+                    break
+                _time.sleep(0.05)
+        snap = session.snapshot()
+        assert snap["phase"] == "error"
+        assert "internet" in snap["error"]
+        assert "pip: connection timed out" in snap["history"]
+        assert snap["steps"][0]["status"] == "failed"
+        # Retry is allowed from the error state (kept mocked so no real install runs)
+        with patch.object(installer, "ensure_venv_and_deps", return_value=(False, "still offline")):
+            assert session.start("") is True
+            for _ in range(100):
+                if session.phase != "installing":
+                    break
+                _time.sleep(0.05)
+        assert session.phase == "error"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_installer_falls_back_to_terminal_when_no_browser(tmp_path: Path) -> None:
+    from dropsort import installer
+
+    with patch("dropsort.setup_web.webbrowser.open", return_value=False), patch.object(
+        installer, "run_installer", return_value=0
+    ) as mock_term:
+        rc = installer.main(["--project-root", str(tmp_path), "--no-launch"])
+    assert rc == 0
+    mock_term.assert_called_once()

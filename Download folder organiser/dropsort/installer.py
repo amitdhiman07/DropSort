@@ -31,6 +31,27 @@ AI_MODEL_CHOICES = {
 }
 
 
+# Optional observer for progress events, used by the browser-based setup UI (setup_web.py).
+# Signature: sink(kind, value, message) where kind is "progress" (value=pct int)
+# or "finish" (value=ok bool).
+_PROGRESS_SINK: Optional[Callable[[str, object, str], None]] = None
+
+
+def set_progress_sink(sink: Optional[Callable[[str, object, str], None]]) -> None:
+    """Route installer progress updates to a callback (None restores terminal-only output)."""
+    global _PROGRESS_SINK
+    _PROGRESS_SINK = sink
+
+
+def _emit(kind: str, value: object, message: str) -> None:
+    sink = _PROGRESS_SINK
+    if sink is not None:
+        try:
+            sink(kind, value, message)
+        except Exception:
+            pass
+
+
 class _Ansi:
     """Adaptive ANSI formatting enabled on macOS, Linux, and Windows 10/11 consoles."""
 
@@ -175,6 +196,7 @@ def _render_progress_line(
     spinner_idx: int,
     tty: bool,
 ) -> None:
+    _emit("progress", pct, status)
     frames = ("|", "/", "-", "\\")
     spin = frames[spinner_idx % len(frames)]
     bar = _format_bar(pct)
@@ -187,6 +209,7 @@ def _render_progress_line(
 
 
 def _finish_progress_line(ansi: _Ansi, ok: bool, msg: str, elapsed_s: float, tty: bool) -> None:
+    _emit("finish", ok, msg)
     mins, secs = divmod(int(elapsed_s), 60)
     badge = ansi.green("[OK]") if ok else ansi.red("[FAIL]")
     tail = ansi.dim(f"({mins:02d}:{secs:02d})")
@@ -792,7 +815,20 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--project-root", default=str(Path(__file__).resolve().parent.parent))
     parser.add_argument("--non-interactive", action="store_true", help="Install runtime without interactive prompts")
     parser.add_argument("--no-launch", action="store_true", help="Setup only without launching GUI afterward")
+    parser.add_argument(
+        "--ui",
+        choices=("web", "terminal"),
+        default="web",
+        help="Interactive setup style: polished browser page (default) or plain terminal prompts",
+    )
     args = parser.parse_args(argv)
+    if args.ui == "web" and not args.non_interactive:
+        from dropsort.setup_web import run_web_setup
+
+        rc = run_web_setup(project_root=Path(args.project_root).resolve(), no_launch=args.no_launch)
+        if rc is not None:
+            return rc
+        # Browser unavailable: fall through to the terminal installer
     return run_installer(
         project_root=Path(args.project_root).resolve(),
         non_interactive=args.non_interactive,

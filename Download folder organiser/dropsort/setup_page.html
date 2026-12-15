@@ -1,0 +1,453 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DropSort Setup</title>
+<link rel="icon" href="/icon.png">
+<style>
+:root {
+  color-scheme: light dark;
+  --bg: light-dark(#FFFFFF, #0F1014);
+  --panel: light-dark(#F5F6F8, #15171D);
+  --card: light-dark(#FFFFFF, #1B1E26);
+  --line: light-dark(#E5E7EB, #2A2E3A);
+  --line-soft: light-dark(#EEF0F3, #222531);
+  --ink: light-dark(#111216, #F3F4F7);
+  --ink-2: light-dark(#454A55, #C4C9D4);
+  --muted: light-dark(#717684, #8A90A0);
+  --blue: light-dark(#0066F5, #3D7BFF);
+  --blue-hover: light-dark(#0055D4, #5A8FFF);
+  --blue-soft: light-dark(#EBF2FF, #18264A);
+  --green: light-dark(#0A7A49, #4ADE80);
+  --green-soft: light-dark(#E7F6EE, #13301F);
+  --amber: light-dark(#B45309, #FBBF24);
+  --red: light-dark(#C42B1C, #FF7A6B);
+  --red-soft: light-dark(#FDEEEC, #36191A);
+}
+* { box-sizing: border-box; min-width: 0; }
+html, body { margin: 0; height: 100%; }
+body {
+  background: var(--bg); color: var(--ink);
+  font: 16px/1.55 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable Text", "Segoe UI", system-ui, Roboto, "Helvetica Neue", Arial, sans-serif;
+  -webkit-font-smoothing: antialiased; overflow-x: clip; display: flex; flex-direction: column; min-height: 100%;
+}
+
+/* Top bar */
+.top, .track { width: min(1160px, calc(100% - 2 * max(4vw, 20px))); margin-inline: auto; }
+.top { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 18px 0; }
+.brand { display: flex; align-items: center; gap: 10px; font-weight: 650; font-size: 16px; }
+.brand img { width: 28px; height: 28px; border-radius: 7px; }
+.where { font-size: 14px; color: var(--muted); }
+.where b { color: var(--ink); font-weight: 600; }
+.track { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; }
+.track i { height: 4px; border-radius: 2px; background: var(--line); transition: background .3s; }
+.track i.on { background: var(--blue); }
+
+/* Step layout */
+main { flex: 1; display: flex; align-items: center; padding: clamp(20px, 4vh, 52px) max(4vw, 20px); }
+.step { display: none; width: min(1160px, 100%); margin: 0 auto; grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr); gap: clamp(32px, 6vw, 88px); align-items: center; }
+.step.on { display: grid; animation: in .25s ease-out; }
+@keyframes in { from { opacity: 0; transform: translateY(6px); } }
+h1 { font-size: clamp(30px, 3.4vw, 40px); line-height: 1.1; letter-spacing: -.022em; font-weight: 680; margin: 0 0 14px; }
+h1:focus { outline: none; }
+.lead { font-size: 17.5px; color: var(--ink-2); margin: 0 0 24px; max-width: 34em; }
+.small { font-size: 14px; color: var(--muted); }
+
+/* Buttons */
+.actions { display: flex; align-items: center; gap: 12px; margin-top: 26px; flex-wrap: wrap; }
+button { font: inherit; cursor: pointer; }
+.btn { height: 48px; padding: 0 22px; border-radius: 10px; font-size: 16px; font-weight: 600; border: 1px solid var(--line); background: var(--card); color: var(--ink); }
+.btn:hover { background: var(--panel); }
+.btn.primary { background: var(--blue); border-color: var(--blue); color: #fff; min-width: 148px; }
+.btn.primary:hover { background: var(--blue-hover); border-color: var(--blue-hover); }
+.btn:disabled { opacity: .4; cursor: default; }
+.btn:focus-visible, .choice:focus-within, .agree:focus-within { outline: 2px solid var(--blue); outline-offset: 3px; }
+.keyhint { font-size: 13px; color: var(--muted); }
+kbd { font: 12px/1 inherit; padding: 3px 6px; border: 1px solid var(--line); border-bottom-width: 2px; border-radius: 5px; background: var(--panel); color: var(--ink-2); }
+
+/* Ticks list */
+.ticks { list-style: none; margin: 0; padding: 0; display: grid; gap: 12px; }
+.ticks li { display: grid; grid-template-columns: 22px minmax(0, 1fr); gap: 12px; font-size: 16px; color: var(--ink-2); }
+.ticks li::before { content: ""; width: 20px; height: 20px; margin-top: 2px; border-radius: 50%; background: var(--green-soft) center / 11px no-repeat; background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%230A7A49' stroke-width='4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M20 6 9 17l-5-5'/%3E%3C/svg%3E"); }
+
+/* Right-hand visual: the product itself */
+.visual { background: var(--panel); border-radius: 20px; padding: clamp(18px, 3vw, 36px); }
+.app { background: var(--card); border: 1px solid var(--line); border-radius: 14px; overflow: hidden; box-shadow: 0 1px 2px rgba(0,0,0,.04), 0 12px 32px rgba(0,0,0,.06); }
+.app-head { display: flex; justify-content: space-between; align-items: center; padding: 12px 16px; border-bottom: 1px solid var(--line); font-size: 13.5px; }
+.app-head b { font-weight: 600; }
+.app-head span { color: var(--muted); }
+.file { display: grid; grid-template-columns: 30px minmax(0, 1fr) auto; gap: 12px; align-items: center; padding: 12px 16px; border-bottom: 1px solid var(--line-soft); font-size: 14.5px; }
+.file:last-child { border-bottom: 0; }
+.ft { width: 30px; height: 34px; border-radius: 5px; display: grid; place-items: center; font-size: 9px; font-weight: 700; color: #fff; letter-spacing: .02em; }
+.fname { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.fwhy { font-size: 12.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.to { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 550; color: var(--ink-2); background: var(--panel); border: 1px solid var(--line-soft); padding: 4px 10px; border-radius: 7px; white-space: nowrap; transition: opacity .3s, transform .3s; }
+.to::before { content: ""; width: 13px; height: 10px; border-radius: 2px; background: var(--blue); opacity: .85; clip-path: polygon(0 0, 40% 0, 50% 18%, 100% 18%, 100% 100%, 0 100%); }
+.to.wait { opacity: 0; transform: translateX(-6px); }
+.caption { font-size: 13px; color: var(--muted); margin: 14px 2px 0; }
+
+/* Privacy */
+.agree { display: flex; gap: 12px; align-items: flex-start; padding: 16px 18px; border: 1px solid var(--line); border-radius: 12px; cursor: pointer; font-size: 16px; background: var(--card); }
+.agree.on { border-color: var(--blue); background: var(--blue-soft); }
+.agree input { width: 20px; height: 20px; margin: 2px 0 0; accent-color: var(--blue); flex: none; }
+.group + .group { margin-top: 18px; }
+.group h3 { font-size: 14px; font-weight: 600; color: var(--muted); margin: 0 0 8px 2px; }
+.items { background: var(--card); border: 1px solid var(--line); border-radius: 14px; }
+.item { padding: 12px 16px; border-bottom: 1px solid var(--line-soft); }
+.item:last-child { border-bottom: 0; }
+.item b { display: block; font-weight: 600; font-size: 15px; }
+.item span { font-size: 14px; color: var(--ink-2); }
+
+/* Sorting choices */
+.choices { display: grid; gap: 10px; }
+.choice { display: grid; grid-template-columns: 22px minmax(0, 1fr) auto; gap: 12px; padding: 14px 18px; border: 1px solid var(--line); border-radius: 12px; cursor: pointer; background: var(--card); transition: border-color .2s, background .2s; }
+.choice:hover { border-color: var(--muted); }
+.choice.on { border-color: var(--blue); background: var(--blue-soft); }
+.choice input { width: 20px; height: 20px; margin: 2px 0 0; accent-color: var(--blue); }
+.choice b { font-weight: 600; font-size: 16px; }
+.choice .rec { margin-left: 8px; font-size: 12.5px; font-weight: 600; color: var(--green); }
+.choice p { margin: 2px 0 0; font-size: 14px; color: var(--ink-2); }
+.choice .size { font-size: 13.5px; color: var(--muted); white-space: nowrap; }
+
+/* Install */
+.bar { height: 8px; border-radius: 4px; background: var(--line); overflow: hidden; }
+.bar i { display: block; height: 100%; width: 0; background: var(--blue); border-radius: 4px; transition: width .6s ease; }
+.status { display: flex; justify-content: space-between; gap: 16px; margin-top: 12px; font-size: 14.5px; }
+.status span:first-child { color: var(--ink-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.status span:last-child { color: var(--muted); font-variant-numeric: tabular-nums; flex: none; }
+.checklist .item { display: grid; grid-template-columns: 22px minmax(0, 1fr) auto; gap: 12px; align-items: center; }
+.checklist small { display: block; font-size: 13.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.checklist .pct { font-size: 13.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.dot { width: 20px; height: 20px; border-radius: 50%; border: 2px solid var(--line); display: grid; place-items: center; }
+.dot.active { border-color: var(--blue-soft); border-top-color: var(--blue); animation: spin .8s linear infinite; }
+.dot.done { background: var(--green); border-color: var(--green); }
+.dot.done::after { content: ""; width: 8px; height: 4px; border: solid #fff; border-width: 0 0 2px 2px; transform: translateY(-1px) rotate(-45deg); }
+.dot.warning { background: var(--amber); border-color: var(--amber); }
+.dot.failed { background: var(--red); border-color: var(--red); }
+.dot.warning::after, .dot.failed::after { content: "!"; color: #fff; font-size: 12px; font-weight: 800; line-height: 1; }
+.dot.skipped::after { content: ""; width: 8px; height: 2px; border-radius: 1px; background: var(--muted); }
+@keyframes spin { to { transform: rotate(360deg); } }
+.alert { display: none; margin: 0 0 22px; padding: 14px 16px; border-radius: 12px; background: var(--red-soft); border: 1px solid var(--red); font-size: 15px; }
+.alert.on { display: block; }
+.alert b { display: block; color: var(--red); }
+details { margin-top: 22px; }
+details summary { cursor: pointer; font-size: 14px; color: var(--muted); width: max-content; }
+details pre { margin: 10px 0 0; max-height: 160px; overflow: auto; padding: 12px 14px; background: var(--panel); border-radius: 10px; font: 12.5px/1.6 ui-monospace, "SF Mono", Menlo, Consolas, monospace; color: var(--ink-2); white-space: pre-wrap; }
+
+/* Done */
+.badge-ok { width: 48px; height: 48px; border-radius: 50%; background: var(--green); display: grid; place-items: center; margin-bottom: 22px; }
+.badge-ok::after { content: ""; width: 18px; height: 9px; border: solid #fff; border-width: 0 0 3.5px 3.5px; transform: translateY(-2px) rotate(-45deg); }
+.num { display: grid; grid-template-columns: 28px minmax(0, 1fr); gap: 12px; }
+.num em { font-style: normal; width: 26px; height: 26px; border-radius: 7px; background: var(--blue-soft); color: var(--blue); font-size: 13px; font-weight: 700; display: grid; place-items: center; }
+
+.closed { position: fixed; inset: 0; display: none; place-items: center; background: var(--bg); text-align: center; padding: 24px; z-index: 9; }
+.closed.on { display: grid; }
+
+@media (max-width: 860px) {
+  .step { grid-template-columns: minmax(0, 1fr); }
+  main { align-items: flex-start; }
+  .where span { display: none; }
+}
+@media (max-width: 480px) {
+  .file { grid-template-columns: 30px minmax(0, 1fr); }
+  .file .to { grid-column: 2; justify-self: start; }
+  .choice { grid-template-columns: 22px minmax(0, 1fr); }
+  .choice .size { grid-column: 2; }
+}
+@media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
+</style>
+</head>
+<body>
+<header class="top">
+  <div class="brand"><img src="/icon.png" alt="">DropSort</div>
+  <div class="where" id="where" aria-live="polite"></div>
+</header>
+<div class="track" id="track" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
+
+<main>
+  <!-- 1 Welcome -->
+  <section class="step" id="s-welcome" aria-labelledby="h1">
+    <div>
+      <h1 id="h1">Set up DropSort</h1>
+      <p class="lead">DropSort moves new files out of Downloads, Desktop and Documents into tidy folders as soon as they arrive. Setup takes about three minutes.</p>
+      <ul class="ticks">
+        <li>Sorts by file type, and PDFs by what they say</li>
+        <li>Never overwrites anything, and every move can be undone</li>
+        <li>Runs on your computer; your files are never uploaded</li>
+      </ul>
+      <div class="actions"><button class="btn primary" data-next>Get started</button><span class="keyhint">or press <kbd>Enter</kbd></span></div>
+    </div>
+    <div class="visual">
+      <div class="app">
+        <div class="app-head"><b>Downloads</b><span id="sortedCount">Sorting…</span></div>
+        <div id="welcomeRows"></div>
+      </div>
+      <p class="caption">Example of files DropSort has sorted</p>
+    </div>
+  </section>
+
+  <!-- 2 Privacy -->
+  <section class="step" id="s-privacy" aria-labelledby="h2">
+    <div>
+      <h1 id="h2">Your files stay on this computer</h1>
+      <p class="lead">DropSort reads and moves files locally. It only goes online for the three things listed here.</p>
+      <label class="agree" id="agreeRow"><input type="checkbox" id="consent"><span>I understand how DropSort uses my data</span></label>
+      <div class="actions"><button class="btn primary" data-next disabled id="privNext">Continue</button><button class="btn" data-back>Back</button></div>
+    </div>
+    <div class="visual">
+      <div class="group">
+        <h3>Never leaves your computer</h3>
+        <div class="items">
+          <div class="item"><b>Your files and folders</b><span>Moved on your disk, never uploaded.</span></div>
+          <div class="item"><b>Text inside PDFs and screenshots</b><span>Read only to choose the right folder.</span></div>
+          <div class="item"><b>History, rules and settings</b><span>Saved in DropSort's app data folder.</span></div>
+        </div>
+      </div>
+      <div class="group">
+        <h3>Goes online</h3>
+        <div class="items">
+          <div class="item"><b>Now, during setup</b><span>Downloads open-source components from the Python Package Index.</span></div>
+          <div class="item"><b>Checking for updates</b><span>Asks GitHub for the latest version. You can turn this off.</span></div>
+          <div class="item"><b>AI sorting, if you choose it</b><span>Downloads Ollama and a model from ollama.com, once.</span></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 3 Sorting -->
+  <section class="step" id="s-sorting" aria-labelledby="h3">
+    <div>
+      <h1 id="h3">How should files be sorted?</h1>
+      <p class="lead">You can change this at any time in Settings.</p>
+      <div class="choices" id="choices" role="radiogroup" aria-labelledby="h3"></div>
+      <p class="small" id="sysnote" style="margin:14px 2px 0"></p>
+      <div class="actions"><button class="btn primary" data-next>Install</button><button class="btn" data-back>Back</button></div>
+    </div>
+    <div class="visual">
+      <div class="app">
+        <div class="app-head"><b>Where these files would go</b><span id="modeLabel"></span></div>
+        <div id="exampleRows"></div>
+      </div>
+      <p class="caption">Example files</p>
+    </div>
+  </section>
+
+  <!-- 4 Install -->
+  <section class="step" id="s-install" aria-labelledby="h4">
+    <div>
+      <h1 id="h4">Installing DropSort</h1>
+      <p class="lead" id="installLead">This takes a few minutes the first time. You can keep using your computer.</p>
+      <div class="alert" id="alert"><b>Setup couldn't finish</b><span id="errMsg"></span></div>
+      <div class="bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-labelledby="h4" id="bar"><i id="fill"></i></div>
+      <div class="status"><span id="detail">Preparing…</span><span id="pct">0%</span></div>
+      <div class="actions" id="errActions" hidden><button class="btn primary" id="retry">Try again</button></div>
+      <details><summary>Show details</summary><pre id="log"></pre></details>
+    </div>
+    <div class="visual">
+      <div class="items checklist" id="checklist"></div>
+      <p class="caption" id="elapsed"></p>
+    </div>
+  </section>
+
+  <!-- Done -->
+  <section class="step" id="s-done" aria-labelledby="h5">
+    <div>
+      <div class="badge-ok" aria-hidden="true"></div>
+      <h1 id="h5">DropSort is ready</h1>
+      <p class="lead">It runs in your <span class="tray">menu bar</span> and sorts new files in the background.</p>
+      <div class="actions"><button class="btn primary" id="open">Open DropSort</button></div>
+      <p class="small" id="launchNote" aria-live="polite" style="margin-top:16px"></p>
+    </div>
+    <div class="visual">
+      <div class="group">
+        <h3>What happens next</h3>
+        <div class="items">
+          <div class="item num"><em>1</em><div><b>Pick your folders</b><span>Downloads is on by default. Add Desktop, Documents or any other folder.</span></div></div>
+          <div class="item num"><em>2</em><div><b>Download something</b><span>It's sorted the moment it finishes. Open DropSort to see recent moves.</span></div></div>
+          <div class="item num"><em>3</em><div><b>Undo if you need to</b><span>Press <kbd class="undo">⌘Z</kbd> or use History to put any file back.</span></div></div>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<div class="closed" id="closed"><div><h1>Setup has closed</h1><p class="lead">You can close this tab. To run setup again, open the DropSort launcher.</p></div></div>
+
+<script>
+{
+  const TOKEN = "__DROPSORT_TOKEN__";
+  const $ = s => document.querySelector(s);
+  const STEPS = ["welcome", "privacy", "sorting", "install"];
+  const NAMES = { welcome: "Welcome", privacy: "Privacy", sorting: "Sorting", install: "Install" };
+  const TYPES = { PDF: "#D93025", PNG: "#5F6368", DMG: "#1A73E8", MP3: "#188038", DOCX: "#2B579A", HEIC: "#8E5BD0" };
+  const esc = v => String(v).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const fileRow = ([type, name, why, dest], wait) =>
+    `<div class="file"><span class="ft" style="background:${TYPES[type]}">${type}</span><div><div class="fname">${esc(name)}</div><div class="fwhy">${esc(why)}</div></div><span class="to${wait ? " wait" : ""}">${esc(dest)}</span></div>`;
+
+  // Welcome: rows get their destination one by one, once.
+  const WELCOME = [
+    ["PDF", "invoice_march_2026.pdf", "Mentions “amount due”", "PDFs / Invoices & Receipts"],
+    ["PNG", "Screenshot 2026-12-14 at 09.41.png", "Screenshot", "Screenshots"],
+    ["DMG", "Figma-Installer.dmg", "Installer", "Tools & Installers"],
+    ["MP3", "interview-recording.mp3", "Audio", "Music"],
+    ["PDF", "boarding-pass-BLR-DEL.pdf", "Mentions “boarding pass”", "PDFs / Tickets & Travel"],
+  ];
+  $("#welcomeRows").innerHTML = WELCOME.map(r => fileRow(r, true)).join("");
+  const chips = [...document.querySelectorAll("#welcomeRows .to")];
+  chips.forEach((c, i) => setTimeout(() => {
+    c.classList.remove("wait");
+    $("#sortedCount").textContent = i === chips.length - 1 ? `${chips.length} files sorted` : "Sorting…";
+  }, 500 + i * 380));
+
+  // Sorting: same files, different results per option.
+  const RULES = [
+    ["PDF", "invoice_8812.pdf", "Mentions “invoice”", "PDFs / Invoices & Receipts"],
+    ["PDF", "Scan 2026-03-14.pdf", "No matching keywords", "PDFs / General"],
+    ["DOCX", "notes-q3-planning.docx", "Word document", "Documents"],
+    ["HEIC", "IMG_2231.HEIC", "Photo", "Images"],
+  ];
+  const AI = [
+    ["PDF", "invoice_8812.pdf", "Mentions “invoice”", "PDFs / Invoices & Receipts"],
+    ["PDF", "Scan 2026-03-14.pdf", "Reads as a bank statement", "Finance / Bank statements"],
+    ["DOCX", "notes-q3-planning.docx", "Reads as work planning notes", "Documents / Work / Planning"],
+    ["HEIC", "IMG_2231.HEIC", "Photo", "Images"],
+  ];
+
+  let state = null, step = null, model = null, timer = null, fails = 0;
+  const api = async (path, body) => {
+    const o = { headers: { "X-DropSort-Token": TOKEN }, cache: "no-store" };
+    if (body !== undefined) { o.method = "POST"; o.headers["Content-Type"] = "application/json"; o.body = JSON.stringify(body); }
+    return (await fetch(path, o)).json();
+  };
+
+  function show(name) {
+    step = name;
+    document.querySelectorAll(".step").forEach(s => s.classList.toggle("on", s.id === "s-" + name));
+    const i = name === "done" ? 4 : STEPS.indexOf(name);
+    document.querySelectorAll("#track i").forEach((b, j) => b.classList.toggle("on", j <= i));
+    $("#where").innerHTML = name === "done" ? "<b>Setup complete</b>" : `Step ${i + 1} of 4<span> · <b>${NAMES[name]}</b></span>`;
+    const h = document.querySelector(`#s-${name} h1`);
+    if (h) { h.tabIndex = -1; h.focus({ preventScroll: true }); }
+    window.scrollTo(0, 0);
+  }
+
+  async function start() {
+    const btn = document.querySelector("#s-sorting [data-next]");
+    btn.disabled = true;
+    try {
+      const r = await api("/api/start", { model: model ?? "", consent: $("#consent").checked });
+      if (r.ok) { state.phase = "installing"; show("install"); schedule(300); }
+    } catch (_) {}
+    btn.disabled = false;
+  }
+
+  document.addEventListener("click", e => {
+    if (e.target.closest("[data-back]")) show(STEPS[Math.max(0, STEPS.indexOf(step) - 1)]);
+    const n = e.target.closest("[data-next]");
+    if (n && !n.disabled) step === "sorting" ? start() : show(STEPS[STEPS.indexOf(step) + 1]);
+  });
+  document.addEventListener("keydown", e => {
+    const a = document.activeElement;
+    if (e.key !== "Enter" || e.repeat || (a && a !== document.body && a.tagName !== "H1")) return;
+    if (step === "sorting" || step === "install") return; // installing always needs an explicit click
+    const b = document.querySelector(`#s-${step} .btn.primary`);
+    if (b && !b.disabled && b.offsetParent) b.click();
+  });
+  $("#consent").addEventListener("change", e => {
+    $("#privNext").disabled = !e.target.checked;
+    $("#agreeRow").classList.toggle("on", e.target.checked);
+  });
+  $("#retry").addEventListener("click", () => show("sorting"));
+
+  function choices() {
+    const sys = state.system, rec = sys.recommended_model;
+    const info = {
+      "llama3.2": ["AI sorting", "Rules plus an on-device AI model that suggests more specific folders."],
+      "llama3.2:1b": ["AI sorting, lite", "A smaller model for computers with less memory."],
+      "": ["Rules only", "Sorts by file type and PDF keywords. Nothing extra to download."],
+    };
+    if (model === null) model = rec;
+    $("#choices").innerHTML = state.models.map(m => {
+      const [t, d] = info[m.id] || [m.label, ""];
+      const id = "c-" + (m.id || "rules").replace(/[^a-z0-9]/gi, "");
+      return `<label class="choice${m.id === model ? " on" : ""}" for="${id}">
+        <input type="radio" name="model" id="${id}" value="${esc(m.id)}"${m.id === model ? " checked" : ""}>
+        <span><b>${t}</b>${m.id === rec ? '<span class="rec">Recommended</span>' : ""}<p>${d}</p></span>
+        <span class="size">${m.id ? esc(m.size.replace("~", "")) : "No download"}</span></label>`;
+    }).join("");
+    document.querySelectorAll("#choices input").forEach(r => r.addEventListener("change", () => { model = r.value; choices(); }));
+    const ram = sys.ram_gb ? `This computer has ${sys.ram_gb} GB of memory.` : "";
+    const ol = model ? (sys.ollama_installed ? "Ollama is already installed." : "Ollama will be installed from ollama.com.") : "";
+    $("#sysnote").textContent = `${ram} ${ol}`.trim();
+    $("#exampleRows").innerHTML = (model ? AI : RULES).map(r => fileRow(r, false)).join("");
+    $("#modeLabel").textContent = model ? "AI sorting" : "Rules only";
+  }
+
+  const mmss = t => `${Math.floor(t / 60)}:${String(t % 60).padStart(2, "0")}`;
+  function renderInstall() {
+    const err = state.phase === "error";
+    $("#h4").textContent = err ? "Installation stopped" : "Installing DropSort";
+    $("#installLead").textContent = err ? "Nothing outside the DropSort folder was changed." : "This takes a few minutes the first time. You can keep using your computer.";
+    $("#alert").classList.toggle("on", err);
+    $("#errMsg").textContent = state.error || "";
+    $("#errActions").hidden = !err;
+    const pct = Math.max(0, Math.min(100, state.pct));
+    $("#fill").style.width = pct + "%";
+    $("#bar").setAttribute("aria-valuenow", pct);
+    $("#pct").textContent = pct + "%";
+    $("#detail").textContent = err ? "Stopped" : (state.detail || "Preparing…");
+    $("#elapsed").textContent = state.elapsed ? `Elapsed ${mmss(state.elapsed)}` : "";
+    const list = $("#checklist"); list.textContent = "";
+    state.steps.forEach(s => {
+      const row = document.createElement("div"); row.className = "item";
+      const d = document.createElement("span"); d.className = "dot " + s.status;
+      const body = document.createElement("div");
+      const b = document.createElement("b"); b.textContent = s.title;
+      const sm = document.createElement("small"); sm.textContent = s.status === "pending" ? "Waiting" : s.note;
+      body.append(b, sm);
+      const p = document.createElement("span"); p.className = "pct"; p.textContent = s.status === "active" ? s.pct + "%" : "";
+      row.append(d, body, p); list.appendChild(row);
+    });
+    $("#log").textContent = (state.history || []).join("\n") + (err && state.log_path ? `\n\nFull log: ${state.log_path}` : "");
+    if (err) $("#retry").focus({ preventScroll: true });
+  }
+
+  function renderDone() {
+    const mac = state.system.os === "macos";
+    document.querySelectorAll(".tray").forEach(e => e.textContent = mac ? "menu bar" : "system tray");
+    document.querySelectorAll(".undo").forEach(e => e.textContent = mac ? "⌘Z" : "Ctrl+Z");
+    const ls = state.launch_state, btn = $("#open");
+    if (state.no_launch) { btn.hidden = true; $("#launchNote").textContent = "Setup is complete. You can close this tab."; return; }
+    btn.disabled = ls === "launching" || ls === "running";
+    btn.textContent = ls === "launching" ? "Opening…" : ls === "running" ? "DropSort is open" : "Open DropSort";
+    $("#launchNote").textContent = ls === "running" ? "You can close this tab."
+      : ls === "failed" ? "DropSort didn't open. Try again, or use the DropSort shortcut."
+      : state.model ? "" : "AI sorting is off. You can turn it on in Settings.";
+  }
+  $("#open").addEventListener("click", async () => {
+    $("#open").disabled = true;
+    try { await api("/api/launch", {}); } catch (_) {}
+    state.launch_state = "launching"; renderDone(); schedule(400);
+  });
+
+  function apply(s) {
+    const first = state === null;
+    state = s;
+    if (first) choices();
+    if (s.phase === "installing" || (s.phase === "error" && (step === "install" || first))) { if (step !== "install") show("install"); renderInstall(); }
+    else if (s.phase === "done") { if (step === "install" || first) show("done"); renderDone(); }
+    else if (first) show("welcome");
+  }
+  async function poll() {
+    try { apply(await api("/api/state")); fails = 0; }
+    catch (_) { if (++fails >= 3) { $("#closed").classList.add("on"); return; } }
+    schedule(state && (state.phase === "installing" || state.launch_state === "launching") ? 600 : 4000);
+  }
+  function schedule(ms) { clearTimeout(timer); timer = setTimeout(poll, ms); }
+  window.addEventListener("pagehide", () => navigator.sendBeacon("/api/bye?t=" + encodeURIComponent(TOKEN)));
+  poll();
+}
+</script>
+</body>
+</html>
