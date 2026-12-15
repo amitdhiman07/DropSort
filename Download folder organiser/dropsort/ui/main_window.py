@@ -1221,7 +1221,7 @@ class DropSortMainWindow(QMainWindow):
 
     def _snooze_watching(self, seconds: int) -> None:
         self._set_paused(True, remember=seconds <= 0)
-        self.watcher.stop()
+        self._apply_watch_state()  # stops the watcher and records when, for the catch-up on resume
         self._snooze_remaining_secs = seconds
         if seconds > 0:
             self._snooze_timer.start()

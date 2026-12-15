@@ -3002,12 +3002,14 @@ def test_resume_sorts_files_that_arrived_while_paused_but_not_older_ones(tmp_pat
         store = HistoryStore(db_path=tmp_path / "r1.db")
         win = DropSortMainWindow(cfg, store, skip_splash=True)
         try:
-            win._snooze_watching(0)
+            win.watcher.stop()  # so the file below isn't sorted live
             already_there = dl / "already-there.txt"  # restored by a reset / undo, or never sorted
             already_there.write_text("old")
             os.utime(already_there, (1_000_000, 1_000_000))
             _time.sleep(1.3)  # not counted as arriving during the pause (creation time on macOS)
-            cfg.auto_sort_stopped_at = _time.time()
+            win.watcher.start()
+            win._snooze_watching(0)
+            assert cfg.auto_sort_stopped_at > 0  # pausing records when sorting stopped
             during = [dl / "photo.jpg", dl / "song.mp3"]
             for f in during:
                 f.write_bytes(f.name.encode())
@@ -3061,9 +3063,11 @@ def test_resume_after_reset_folder_does_not_resort_restored_files(tmp_path: Path
                 win._reset_folder(dl)
             assert _wait_until(lambda: not (win._reset_worker and win._reset_worker.isRunning()))
             app.processEvents()
+            assert cfg.auto_sort_stopped_at > 0
             new = dl / "new-download.pdf"
             new.write_bytes(b"%PDF-1.4 new")
             win._resume_watching()
+            assert win._caught_up == 1  # found by the catch-up, not by luck
             assert _wait_until(lambda: not new.exists())  # the download is sorted ...
             for name in ("a.jpg", "b.mp3", "c.zip", "d.mp4"):
                 assert (dl / name).exists(), name  # ... the restored files stay put
