@@ -163,6 +163,35 @@ def wait_for_file_stability(path: Path, wait_seconds: float) -> bool:
         return False
 
 
+_JUNK_FILES = {".DS_Store", "Thumbs.db", "desktop.ini"}
+
+
+def _remove_empty_dirs(dirs, stop_at: Path) -> int:
+    """Remove each directory (and then its parents) that is empty apart from OS junk files,
+    never touching ``stop_at`` itself or anything outside it. Returns how many were removed."""
+    stop = Path(stop_at).expanduser()
+    removed = 0
+    # Deepest first, so a parent is checked after its children are gone.
+    for d in sorted({Path(x) for x in dirs}, key=lambda p: len(p.parts), reverse=True):
+        cur = d
+        while cur != stop and stop in cur.parents:
+            try:
+                entries = list(cur.iterdir())
+            except OSError:
+                break
+            if any(e.name not in _JUNK_FILES for e in entries):
+                break
+            try:
+                for e in entries:
+                    e.unlink()
+                cur.rmdir()
+                removed += 1
+            except OSError:
+                break
+            cur = cur.parent
+    return removed
+
+
 class Organizer:
     """Coordinates classification, safe file moves, lock retries, dry runs, and single/batch undo."""
 
@@ -672,6 +701,44 @@ class Organizer:
         if failed == 0:
             return restored, 0, f"Restored all {restored} file(s) from the last batch."
         return restored, failed, f"Restored {restored} file(s); {failed} could not be restored."
+
+    def reset_folder(
+        self,
+        folder: Path,
+        progress_cb: Optional[Callable[[int, int, str], None]] = None,
+    ) -> Tuple[int, int, str]:
+        """Put every file DropSort moved in ``folder`` back where it started, newest move
+        first, then remove the sorting subfolders that are left empty.
+
+        Files the user has since deleted or moved elsewhere can't be restored and are
+        counted as failed; nothing else is touched.
+        """
+        folder = Path(folder).expanduser()
+        records = self.store.get_undoable_records_under(folder)
+        if not records:
+            return 0, 0, f"DropSort hasn't moved any files in {folder.name or folder}."
+        total = len(records)
+        restored = failed = 0
+        emptied: set = set()
+        for idx, rec in enumerate(records, start=1):
+            if progress_cb:
+                progress_cb(idx, total, rec.filename)
+            dest_parent = Path(rec.dest_path).parent
+            ok, _ = self.undo_move(rec.id)
+            if ok:
+                restored += 1
+                emptied.add(dest_parent)
+            else:
+                failed += 1
+        removed = _remove_empty_dirs(emptied, stop_at=folder)
+        name = folder.name or str(folder)
+        msg = f"{name} is back to how it was: restored {restored} file(s)"
+        if removed:
+            msg += f" and removed {removed} empty folder(s)"
+        msg += "."
+        if failed:
+            msg += f" {failed} file(s) couldn't be restored because they were moved or deleted since."
+        return restored, failed, msg
 
     def undo_last_batch(
         self,

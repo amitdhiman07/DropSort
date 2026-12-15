@@ -159,6 +159,27 @@ class UndoBatchWorker(QThread):
         self.finished_batch.emit(restored, failed, msg)
 
 
+class ResetFolderWorker(QThread):
+    """Puts every file DropSort moved in one folder back where it started, off the UI thread."""
+
+    progress = Signal(int, int, str)
+    finished_reset = Signal(int, int, str)
+
+    def __init__(self, organizer: Organizer, folder: Path) -> None:
+        super().__init__()
+        self.organizer = organizer
+        self.folder = folder
+
+    def run(self) -> None:
+        try:
+            restored, failed, msg = self.organizer.reset_folder(
+                self.folder, progress_cb=_interruptible_progress(self, self.progress)
+            )
+        except WorkerInterrupted:
+            return  # App is quitting; finished restores are already in history
+        self.finished_reset.emit(restored, failed, msg)
+
+
 class AIFolderReorgWorker(QThread):
     """Runs two-pass local Ollama folder taxonomy & nested move planning off the UI thread."""
 

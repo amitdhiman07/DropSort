@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+
 import re
 import sqlite3
 import threading
@@ -402,6 +404,32 @@ class HistoryStore:
                 (batch_id,),
             ).fetchall()
         return [self._row_to_record(r) for r in rows]
+
+    def get_last_action(self) -> List[MoveRecord]:
+        """Records of the most recent action, newest first: the whole batch if the last
+        move was part of one (an Organize run), otherwise that single auto-sorted file."""
+        last = self.get_last_undoable()
+        if last is None:
+            return []
+        if last.batch_id:
+            return self.get_batch_records(last.batch_id) or [last]
+        return [last]
+
+    def get_undoable_records_under(self, folder: Path) -> List[MoveRecord]:
+        """Every not-yet-undone move whose file originally lived in ``folder`` (or below it),
+        newest first, so restoring in this order unwinds history correctly."""
+        base = os.path.normcase(os.path.normpath(str(Path(folder).expanduser())))
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM move_history WHERE undone = 0 ORDER BY id DESC"
+            ).fetchall()
+        out: List[MoveRecord] = []
+        for row in rows:
+            rec = self._row_to_record(row)
+            orig = os.path.normcase(os.path.normpath(rec.original_path))
+            if orig.startswith(base + os.sep):
+                out.append(rec)
+        return out
 
     def get_last_undoable_batch(self) -> Tuple[str, List[MoveRecord]]:
         """Return (batch_id, records) for the most recent non-undone batch."""

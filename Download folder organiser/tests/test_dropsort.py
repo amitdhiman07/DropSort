@@ -2873,3 +2873,106 @@ def test_watcher_ignores_files_after_stop_and_resumes_cleanly(tmp_path: Path) ->
     finally:
         watcher.stop()
         store.close()
+
+
+# ---------------------------------------------------------------- undo last action / reset folder
+def _sorted_folder(tmp_path: Path):
+    dl = tmp_path / "Downloads"
+    dl.mkdir()
+    other = tmp_path / "Desktop"
+    other.mkdir()
+    cfg = DropSortConfig(watch_dirs=[str(dl), str(other)], stability_wait_seconds=0, smart_pdf_rename=False)
+    store = HistoryStore(db_path=tmp_path / "h.db")
+    org = Organizer(cfg, store)
+    # The user's own subfolder, with a file DropSort never touched.
+    (dl / "Taxes").mkdir()
+    (dl / "Taxes" / "keep.txt").write_text("mine")
+    # One Organize run of three files (a batch) ...
+    batch_files = [dl / "a.jpg", dl / "b.mp3", dl / "c.zip"]
+    for f in batch_files:
+        f.write_bytes(f.name.encode())
+    org.organize_plans([org.plan_file(f) for f in batch_files])
+    # ... then two files auto-sorted one at a time, the last one in another folder.
+    (dl / "d.mp4").write_bytes(b"d")
+    assert org.organize_file(dl / "d.mp4", check_stability=False)
+    (other / "e.png").write_bytes(b"e")
+    assert org.organize_file(other / "e.png", check_stability=False)
+    return cfg, store, org, dl, other
+
+
+def test_last_action_is_the_whole_batch_or_the_single_file(tmp_path: Path) -> None:
+    cfg, store, org, dl, other = _sorted_folder(tmp_path)
+    action = store.get_last_action()
+    assert [r.filename for r in action] == ["e.png"]  # last thing was one auto-sorted file
+    assert org.undo_move(action[0].id)[0]
+    assert [r.filename for r in store.get_last_action()] == ["d.mp4"]
+    assert org.undo_move(store.get_last_action()[0].id)[0]
+    batch = store.get_last_action()
+    assert sorted(r.filename for r in batch) == ["a.jpg", "b.mp3", "c.zip"]
+    restored, failed, _ = org.undo_batch(batch[0].batch_id)
+    assert (restored, failed) == (3, 0)
+    assert store.get_last_action() == []
+    store.close()
+
+
+def test_reset_folder_restores_everything_and_removes_empty_sort_folders(tmp_path: Path) -> None:
+    cfg, store, org, dl, other = _sorted_folder(tmp_path)
+    moved_dirs = {Path(r.dest_path).parent for r in store.get_undoable_records_under(dl)}
+    assert len(store.get_undoable_records_under(dl)) == 4
+    # Finder litters folders with .DS_Store; that shouldn't keep an empty folder alive.
+    some_dir = next(iter(moved_dirs))
+    (some_dir / ".DS_Store").write_bytes(b"junk")
+    # A file the user deleted after it was sorted can't come back.
+    gone = next(r for r in store.get_undoable_records_under(dl) if r.filename == "c.zip")
+    Path(gone.dest_path).unlink()
+
+    restored, failed, msg = org.reset_folder(dl)
+    assert (restored, failed) == (3, 1)
+    assert "moved or deleted" in msg
+    for name in ("a.jpg", "b.mp3", "d.mp4"):
+        assert (dl / name).exists()
+    assert (dl / "Taxes" / "keep.txt").read_text() == "mine"  # user's own folder untouched
+    for d in moved_dirs:
+        if d != Path(gone.dest_path).parent:
+            assert not d.exists(), d
+    assert dl.exists()
+    # The other watched folder is left exactly as it was.
+    assert not (other / "e.png").exists()
+    assert len(store.get_undoable_records_under(other)) == 1
+    assert org.reset_folder(dl)[0] == 0  # nothing left to reset
+    store.close()
+
+
+def test_reset_folder_from_the_window_pauses_auto_sort(tmp_path: Path) -> None:
+    from PySide6.QtWidgets import QApplication
+
+    from dropsort.ui.main_window import ConfirmDialog, DropSortMainWindow
+
+    app = QApplication.instance() or QApplication([])
+    with patch.object(DropSortConfig, "config_path", return_value=tmp_path / "cfg.json"):
+        cfg, store, org, dl, other = _sorted_folder(tmp_path)
+        cfg.onboarding_completed = cfg.privacy_consent_accepted = True
+        cfg.auto_watch, cfg.start_at_login, cfg.auto_check_updates = True, False, False
+        win = DropSortMainWindow(cfg, store, skip_splash=True)
+        try:
+            assert win.watcher.is_running
+            with patch.object(ConfirmDialog, "ask", return_value=True):
+                win._reset_folder(dl)
+            assert not win.watcher.is_running and cfg.auto_sort_paused
+            assert _wait_until(lambda: not (win._reset_worker and win._reset_worker.isRunning()))
+            app.processEvents()
+            for name in ("a.jpg", "b.mp3", "c.zip", "d.mp4"):
+                assert (dl / name).exists()
+            _wait_until(lambda: False, 1.0)  # give a (wrongly) running watcher time to act
+            assert (dl / "a.jpg").exists()  # still paused, so nothing is re-sorted
+
+            # Undo last action in the window: the last action is now the Desktop file.
+            with patch.object(ConfirmDialog, "ask", return_value=True):
+                win._undo_last_action()
+            assert (other / "e.png").exists()
+        finally:
+            win.watcher.stop()
+            win._quitting = True
+            win.close()
+            app.processEvents()
+            store.close()

@@ -25,6 +25,7 @@ _TABLE: Dict[str, Tuple[List[str], List[str], List[str]]] = {
     "open_folder": (["Ctrl+Shift+O"], ["Ctrl+Shift+O"], ["Ctrl+Shift+O"]),
     "close_window": (["Ctrl+W"], ["Ctrl+W"], ["Ctrl+W"]),
     "undo": (["Ctrl+Z"], ["Ctrl+Z"], ["Ctrl+Z"]),
+    "undo_file": (["Ctrl+Alt+Z"], ["Ctrl+Alt+Z"], ["Ctrl+Alt+Z"]),
     "undo_batch": (["Ctrl+Shift+Z"], ["Ctrl+Shift+Z"], ["Ctrl+Shift+Z"]),
     "find": (["Ctrl+F"], ["Ctrl+F"], ["Ctrl+F"]),
     "toggle_sidebar": (["Ctrl+\\"], ["Ctrl+\\"], ["Ctrl+\\"]),
@@ -77,7 +78,7 @@ def shortcuts_summary(os_name: Optional[str] = None) -> str:
     items = [
         (shortcut_label("organize", os_name), "Organize now"),
         (shortcut_label("find", os_name), "Search filenames & PDF contents"),
-        (shortcut_label("undo", os_name), "Undo last move"),
+        (shortcut_label("undo", os_name), "Undo last action"),
         (shortcut_label("check_folders", os_name), "Check folders"),
         (shortcut_label("toggle_sidebar", os_name), "Toggle sidebar"),
         (shortcut_label("page_1", os_name)[:-1] + "1–6", "Switch views"),

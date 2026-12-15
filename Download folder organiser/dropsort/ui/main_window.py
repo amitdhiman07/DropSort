@@ -104,6 +104,7 @@ from dropsort.ui.workers import (
     DropOrganizeWorker,
     OrganizeWorker,
     ScanWorker,
+    ResetFolderWorker,
     UndoBatchWorker,
     UpdateApplyWorker,
     UpdateCheckWorker,
@@ -156,6 +157,7 @@ class DropSortMainWindow(QMainWindow):
         self._org_worker: Optional[OrganizeWorker] = None
         self._drop_worker: Optional[DropOrganizeWorker] = None
         self._undo_batch_worker: Optional[UndoBatchWorker] = None
+        self._reset_worker: Optional[ResetFolderWorker] = None
         self._backfill_worker: Optional[ContentBackfillWorker] = None
         self._ai_reorg_worker: Optional[AIFolderReorgWorker] = None
         self._ai_reorg_folder: Optional[Path] = None
@@ -455,7 +457,8 @@ class DropSortMainWindow(QMainWindow):
         self.undo_last_btn = QPushButton("Undo last")
         self.undo_last_btn.setObjectName("TextBtn")
         self.undo_last_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.undo_last_btn.clicked.connect(self._undo_last)
+        self.undo_last_btn.setToolTip("Undo the last action, one file, or reset a folder")
+        self.undo_last_btn.clicked.connect(self._on_undo_btn_clicked)
         top_bar.addWidget(self.undo_last_btn)
 
         self.theme_toggle_btn = QPushButton()
@@ -885,11 +888,13 @@ class DropSortMainWindow(QMainWindow):
         file_menu.addAction(close_act)
 
         edit_menu = menubar.addMenu("Edit")
-        undo_act = self._shortcut_action("undo", "Undo Last Move", self._undo_last)
+        undo_act = self._shortcut_action("undo", "Undo Last Action", self._undo_last_action)
         edit_menu.addAction(undo_act)
-
+        edit_menu.addAction(self._shortcut_action("undo_file", "Undo Last File Only", self._undo_last))
         undo_batch_act = self._shortcut_action("undo_batch", "Undo Last Batch", self._undo_last_batch)
         edit_menu.addAction(undo_batch_act)
+        self._edit_reset_menu = edit_menu.addMenu("Reset Folder to How It Was")
+        self._edit_reset_menu.aboutToShow.connect(lambda: self._fill_reset_menu(self._edit_reset_menu))
 
         edit_menu.addSeparator()
         find_act = self._shortcut_action("find", "Find…", self._focus_search)
@@ -941,7 +946,8 @@ class DropSortMainWindow(QMainWindow):
             ("check_folders", "Check Folders Now", self._start_background_scan),
             ("open_folder", "Open Active Folder", self._open_active_folder),
             ("close_window", "Close Window", self.close),
-            ("undo", "Undo Last Move", self._undo_last),
+            ("undo", "Undo Last Action", self._undo_last_action),
+            ("undo_file", "Undo Last File Only", self._undo_last),
             ("undo_batch", "Undo Last Batch", self._undo_last_batch),
             ("find", "Find", self._focus_search),
             ("toggle_sidebar", "Toggle Sidebar", self._toggle_sidebar),
@@ -984,13 +990,20 @@ class DropSortMainWindow(QMainWindow):
         org_act.triggered.connect(self._organize_now)
         menu.addAction(org_act)
 
-        undo_act = QAction("Undo Last Move", self)
-        undo_act.triggered.connect(self._undo_last)
+        undo_act = QAction("Undo Last Action", self)
+        undo_act.triggered.connect(self._undo_last_action)
         menu.addAction(undo_act)
+
+        undo_file_act = QAction("Undo Last File Only", self)
+        undo_file_act.triggered.connect(self._undo_last)
+        menu.addAction(undo_file_act)
 
         undo_batch_act = QAction("Undo Last Batch", self)
         undo_batch_act.triggered.connect(self._undo_last_batch)
         menu.addAction(undo_batch_act)
+
+        tray_reset_menu = menu.addMenu("Reset Folder to How It Was")
+        tray_reset_menu.aboutToShow.connect(lambda m=tray_reset_menu: self._fill_reset_menu(m))
 
         open_dl_act = QAction("Open Primary Folder", self)
         open_dl_act.triggered.connect(self._open_active_folder)
@@ -1092,6 +1105,7 @@ class DropSortMainWindow(QMainWindow):
                 self._org_worker,
                 self._drop_worker,
                 self._undo_batch_worker,
+                self._reset_worker,
                 self._backfill_worker,
                 self._ai_reorg_worker,
                 self._update_check_worker,
@@ -1144,20 +1158,7 @@ class DropSortMainWindow(QMainWindow):
         if not self.watcher.is_running:
             self._resume_watching()
             return
-        menu = QMenu(self)
-        mpal = menu.palette()
-        mpal.setColor(QPalette.ColorRole.Window, QColor(self.palette.bg_surface))
-        mpal.setColor(QPalette.ColorRole.Base, QColor(self.palette.bg_surface))
-        mpal.setColor(QPalette.ColorRole.WindowText, QColor(self.palette.text_primary))
-        menu.setPalette(mpal)
-        menu.setAutoFillBackground(True)
-        menu.setStyleSheet(
-            f"QMenu {{ background-color: {self.palette.bg_surface}; color: {self.palette.text_primary}; "
-            f"border: 1px solid {self.palette.border}; padding: 5px; }} "
-            f"QMenu::item {{ background-color: {self.palette.bg_surface}; color: {self.palette.text_primary}; "
-            "padding: 7px 20px 7px 14px; border-radius: 6px; } "
-            f"QMenu::item:selected {{ background-color: {self.palette.bg_pill_active}; color: {self.palette.text_pill_active}; }}"
-        )
+        menu = self._themed_menu()
         menu.addAction("Pause for 30 minutes").triggered.connect(lambda: self._snooze_watching(30 * 60))
         menu.addAction("Pause for 1 hour").triggered.connect(lambda: self._snooze_watching(60 * 60))
         menu.addAction("Pause until resumed").triggered.connect(lambda: self._snooze_watching(0))
@@ -1186,6 +1187,25 @@ class DropSortMainWindow(QMainWindow):
         if self.config.auto_sort_paused != (paused and remember):
             self.config.auto_sort_paused = paused and remember
             self.config.save()
+
+    def _themed_menu(self, parent: Optional[QWidget] = None) -> QMenu:
+        menu = QMenu(parent or self)
+        mpal = menu.palette()
+        mpal.setColor(QPalette.ColorRole.Window, QColor(self.palette.bg_surface))
+        mpal.setColor(QPalette.ColorRole.Base, QColor(self.palette.bg_surface))
+        mpal.setColor(QPalette.ColorRole.WindowText, QColor(self.palette.text_primary))
+        menu.setPalette(mpal)
+        menu.setAutoFillBackground(True)
+        menu.setStyleSheet(
+            f"QMenu {{ background-color: {self.palette.bg_surface}; color: {self.palette.text_primary}; "
+            f"border: 1px solid {self.palette.border}; padding: 5px; }} "
+            f"QMenu::item {{ background-color: {self.palette.bg_surface}; color: {self.palette.text_primary}; "
+            "padding: 7px 20px 7px 14px; border-radius: 6px; } "
+            f"QMenu::item:disabled {{ color: {self.palette.text_secondary}; }} "
+            f"QMenu::item:selected {{ background-color: {self.palette.bg_pill_active}; color: {self.palette.text_pill_active}; }} "
+            f"QMenu::separator {{ height: 1px; background: {self.palette.border}; margin: 5px 8px; }}"
+        )
+        return menu
 
     def _snooze_watching(self, seconds: int) -> None:
         self._set_paused(True, remember=seconds <= 0)
@@ -2382,6 +2402,104 @@ class DropSortMainWindow(QMainWindow):
             )
             return
         self._undo_move(last.id)
+
+    # ------------------------------------------------------------------ Undo menu & folder reset
+    def _on_undo_btn_clicked(self) -> None:
+        menu = self._themed_menu()
+        action = self.store.get_last_action()
+        if action:
+            if len(action) > 1:
+                label = f"Undo last action  ·  {len(action)} files"
+            else:
+                label = f"Undo last action  ·  {self._short_name(action[0].filename)}"
+            menu.addAction(label).triggered.connect(self._undo_last_action)
+            if len(action) > 1:
+                last = self.store.get_last_undoable()
+                if last is not None:
+                    menu.addAction(f"Undo last file only  ·  {self._short_name(last.filename)}").triggered.connect(
+                        self._undo_last
+                    )
+        else:
+            menu.addAction("Nothing to undo").setEnabled(False)
+        menu.addSeparator()
+        reset_menu = menu.addMenu("Reset a folder to how it was")
+        reset_menu.setStyleSheet(menu.styleSheet())
+        self._fill_reset_menu(reset_menu)
+        menu.exec(self.undo_last_btn.mapToGlobal(self.undo_last_btn.rect().bottomLeft()))
+
+    @staticmethod
+    def _short_name(name: str, limit: int = 32) -> str:
+        return name if len(name) <= limit else name[: limit - 1] + "…"
+
+    def _fill_reset_menu(self, menu: QMenu) -> None:
+        menu.clear()
+        for d in self.config.watch_dirs:
+            folder = Path(d).expanduser()
+            count = len(self.store.get_undoable_records_under(folder))
+            label = f"{folder.name or folder}  ·  {count} file{'' if count == 1 else 's'} sorted" if count else f"{folder.name or folder}  ·  nothing to reset"
+            act = menu.addAction(label)
+            act.setEnabled(count > 0)
+            act.triggered.connect(lambda _=False, f=folder: self._reset_folder(f))
+        if not self.config.watch_dirs:
+            menu.addAction("No watched folders").setEnabled(False)
+
+    def _undo_last_action(self) -> None:
+        records = self.store.get_last_action()
+        if not records:
+            ConfirmDialog.notify(
+                self, self.palette, "Nothing to undo",
+                "No recent organized moves are available to restore.", tone="info",
+            )
+            return
+        if len(records) == 1:
+            self._undo_move(records[0].id)
+        else:
+            self._undo_specific_batch(records[0].batch_id)
+
+    def _reset_folder(self, folder: Path) -> None:
+        if self._reset_worker and self._reset_worker.isRunning():
+            return
+        records = self.store.get_undoable_records_under(folder)
+        name = folder.name or str(folder)
+        if not records:
+            ConfirmDialog.notify(
+                self, self.palette, "Nothing to reset",
+                f"DropSort hasn't moved any files in {name}.", tone="info",
+            )
+            return
+        confirmed = ConfirmDialog.ask(
+            parent=self,
+            palette=self.palette,
+            title=f"Reset {name} to how it was?",
+            message=(
+                f"All {len(records)} file{'' if len(records) == 1 else 's'} DropSort sorted in this folder go back to where they "
+                "started, and the sorting folders left empty are removed. Auto-sort is paused "
+                "so they stay put; press Resume when you want sorting again."
+            ),
+            confirm_text=f"Reset {len(records)} file{'' if len(records) == 1 else 's'}",
+            cancel_text="Cancel",
+            detail_pill=f"Folder: {folder}",
+            tone="warning",
+        )
+        if not confirmed:
+            return
+        # Pause first, so the watcher can't re-sort files as they're put back.
+        self._snooze_watching(0)
+        self.progress_strip.update_progress("Resetting folder", 0, len(records), "")
+        self._reset_worker = ResetFolderWorker(self.organizer, folder)
+        self._reset_worker.progress.connect(
+            lambda c, t, fn: self.progress_strip.update_progress("Restoring", c, t, fn)
+        )
+        self._reset_worker.finished_reset.connect(self._on_reset_finished)
+        self._reset_worker.start()
+
+    def _on_reset_finished(self, restored: int, failed: int, msg: str) -> None:
+        self.progress_strip.finish()
+        self._show_toast(msg, undo_cb=None)
+        if failed > 0:
+            ConfirmDialog.notify(self, self.palette, "Folder reset finished", msg, tone="warning")
+        self._mark_views_dirty_and_refresh_active()
+        self._start_background_scan()
 
     def _undo_last_batch_direct(self) -> None:
         bid, _ = self.store.get_last_undoable_batch()
