@@ -20,7 +20,15 @@
     <string>DropSort</string>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSSupportsAutomaticGraphicsSwitching</key>
+    <true/>
     <key>LSMinimumSystemVersion</key>
     <string>11.0</string>
+    <key>NSDownloadsFolderUsageDescription</key>
+    <string>DropSort watches your Downloads folder to automatically organize files into tidy subfolders.</string>
+    <key>NSDesktopFolderUsageDescription</key>
+    <string>DropSort can watch your Desktop folder when selected so screenshots and files stay organized.</string>
+    <key>NSDocumentsFolderUsageDescription</key>
+    <string>DropSort can watch your Documents folder when selected so PDFs and files stay organized.</string>
 </dict>
 </plist>

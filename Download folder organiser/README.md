@@ -27,7 +27,7 @@ DropSort automatically watches your `Downloads`, `Desktop`, `Documents`, and cus
 
 No terminal commands are required for everyday launch:
 
-- **macOS:** Double-click **`DropSort.app`** (native `arm64` launcher) or **`Launch DropSort.command`**. On first launch it sets up `.venv`, opens the animated **Welcome & Folder Picker**, and registers automatic startup at login.
+- **macOS (11.0+ Intel & Apple Silicon, including macOS 15.8 Sequoia):** Double-click **`Launch DropSort.command`** once (which clears Gatekeeper quarantine, checks/installs Python 3.9+, builds `.venv`, and launches DropSort), or double-click **`DropSort.app`** (Universal `arm64` + `x86_64` launcher). On first launch it opens the animated **Welcome & Folder Picker** and registers automatic startup at login.
 - **Windows:** Double-click **`Setup DropSort.bat`** once to set up `.venv`, create a **DropSort** Desktop shortcut, and launch silently. Afterward, double-click **`Launch DropSort.vbs`** or the Desktop shortcut.
 - **Linux:** Run `./install_linux.sh` to set up `.venv`, install a `dropsort.desktop` entry in your Application Menu, and start DropSort.
 
@@ -134,7 +134,7 @@ dropsort/
     ├── theme.py        # OS-adaptive Light & Dark palettes and QSS
     └── widgets.py      # Summary tiles, animated switches, toast banner & rows
 launchers/
-└── macos_launcher.swift  # Native arm64 Mach-O launcher compiled into DropSort.app
+└── macos_launcher.c      # Universal (arm64 + x86_64, macOS 11+) launcher compiled into DropSort.app
 tests/
 └── test_dropsort.py      # Automated test suite
 ```

@@ -223,7 +223,7 @@ def _locate_extracted_project_root(extract_dir: Path) -> Optional[Path]:
 def _copy_update_tree(src_root: Path, dst_root: Path) -> int:
     """Overlay updated source/launcher files onto dst_root while preserving .venv and .git."""
     copied = 0
-    sync_dirs = ("dropsort", "tests", "packaging", "launchers", ".github")
+    sync_dirs = ("dropsort", "tests", "packaging", "launchers", "DropSort.app", ".github")
     sync_files = (
         "requirements.txt",
         "pyproject.toml",
@@ -255,6 +255,18 @@ def _copy_update_tree(src_root: Path, dst_root: Path) -> int:
         if sfile.exists() and sfile.is_file():
             shutil.copy2(sfile, dst_root / rel_file)
             copied += 1
+
+    for exec_rel in (
+        "Launch DropSort.command",
+        "install_linux.sh",
+        "DropSort.app/Contents/MacOS/DropSort",
+    ):
+        exec_path = dst_root / exec_rel
+        if exec_path.exists():
+            try:
+                exec_path.chmod(exec_path.stat().st_mode | 0o755)
+            except OSError:
+                pass
     return copied
 
 

@@ -868,6 +868,37 @@ def test_packaging_and_ci_files_valid() -> None:
     assert "pytest -v" in ci_text
     assert "pyinstaller packaging/dropsort.spec" in ci_text
 
+    # macOS 11+ universal bundle & launcher sanity checks
+    import plistlib
+    import subprocess
+    import sys
+
+    c_launcher = repo_root / "launchers" / "macos_launcher.c"
+    cmd_launcher = repo_root / "Launch DropSort.command"
+    info_plist = repo_root / "DropSort.app" / "Contents" / "Info.plist"
+    app_exe = repo_root / "DropSort.app" / "Contents" / "MacOS" / "DropSort"
+    assert c_launcher.exists()
+    assert cmd_launcher.exists()
+    assert info_plist.exists()
+    assert app_exe.exists()
+
+    plist_data = plistlib.loads(info_plist.read_bytes())
+    assert plist_data.get("LSMinimumSystemVersion") == "11.0"
+    assert plist_data.get("NSDownloadsFolderUsageDescription")
+
+    cmd_text = cmd_launcher.read_text(encoding="utf-8")
+    assert "com.apple.quarantine" in cmd_text
+    assert "xcode-select" in cmd_text
+
+    if sys.platform == "darwin":
+        syntax = subprocess.run(["bash", "-n", str(cmd_launcher)], capture_output=True, text=True, check=False)
+        assert syntax.returncode == 0, syntax.stderr
+        file_out = subprocess.run(["file", str(app_exe)], capture_output=True, text=True, check=False)
+        assert "x86_64" in file_out.stdout and "arm64" in file_out.stdout, file_out.stdout
+        otool_out = subprocess.run(["otool", "-l", str(app_exe)], capture_output=True, text=True, check=False)
+        assert "minos 11.0" in otool_out.stdout
+        assert "minos 27" not in otool_out.stdout
+
 
 def test_macos_native_seamless_integration(tmp_path: Path) -> None:
     import sys
