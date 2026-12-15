@@ -2976,3 +2976,100 @@ def test_reset_folder_from_the_window_pauses_auto_sort(tmp_path: Path) -> None:
             win.close()
             app.processEvents()
             store.close()
+
+
+# ---------------------------------------------------------------- resume catches up
+def test_resume_sorts_files_that_arrived_while_paused_but_not_older_ones(tmp_path: Path) -> None:
+    import time as _time
+
+    from PySide6.QtWidgets import QApplication
+
+    from dropsort.ui.main_window import ConfirmDialog, DropSortMainWindow
+
+    app = QApplication.instance() or QApplication([])
+    dl = tmp_path / "Downloads"
+    dl.mkdir()
+
+    def make_cfg(**kw) -> DropSortConfig:
+        return DropSortConfig(
+            watch_dirs=[str(dl)], onboarding_completed=True, privacy_consent_accepted=True,
+            auto_watch=True, start_at_login=False, auto_check_updates=False,
+            stability_wait_seconds=0, smart_pdf_rename=False, **kw,
+        )
+
+    with patch.object(DropSortConfig, "config_path", return_value=tmp_path / "cfg.json"):
+        cfg = make_cfg()
+        store = HistoryStore(db_path=tmp_path / "r1.db")
+        win = DropSortMainWindow(cfg, store, skip_splash=True)
+        try:
+            win._snooze_watching(0)
+            already_there = dl / "already-there.txt"  # restored by a reset / undo, or never sorted
+            already_there.write_text("old")
+            os.utime(already_there, (1_000_000, 1_000_000))
+            _time.sleep(1.3)  # not counted as arriving during the pause (creation time on macOS)
+            cfg.auto_sort_stopped_at = _time.time()
+            during = [dl / "photo.jpg", dl / "song.mp3"]
+            for f in during:
+                f.write_bytes(f.name.encode())
+            toasts = []
+            with patch.object(win, "_show_toast", side_effect=lambda t, **k: toasts.append(t)):
+                win._resume_watching()
+            assert "sorting 2 files that arrived while paused" in toasts[-1]
+            assert _wait_until(lambda: not any(f.exists() for f in during))
+            assert already_there.exists()
+            assert cfg.auto_sort_stopped_at == 0.0
+        finally:
+            win.watcher.stop()
+            win._quitting = True
+            win.close()
+            app.processEvents()
+
+        # Paused, app quit, files downloaded, app reopened, Resume pressed.
+        cfg2 = make_cfg(auto_sort_paused=True, auto_sort_stopped_at=_time.time() - 5)
+        (dl / "while-closed.zip").write_bytes(b"z")
+        store = HistoryStore(db_path=tmp_path / "r2.db")
+        win2 = DropSortMainWindow(cfg2, store, skip_splash=True)
+        try:
+            assert not win2.watcher.is_running
+            assert _wait_until(lambda: False, 0.8) is False and (dl / "while-closed.zip").exists()
+            win2._resume_watching()
+            assert _wait_until(lambda: not (dl / "while-closed.zip").exists())
+        finally:
+            win2.watcher.stop()
+            win2._quitting = True
+            win2.close()
+            app.processEvents()
+            store.close()
+
+
+def test_resume_after_reset_folder_does_not_resort_restored_files(tmp_path: Path) -> None:
+    import time as _time
+
+    from PySide6.QtWidgets import QApplication
+
+    from dropsort.ui.main_window import ConfirmDialog, DropSortMainWindow
+
+    app = QApplication.instance() or QApplication([])
+    with patch.object(DropSortConfig, "config_path", return_value=tmp_path / "cfg.json"):
+        cfg, store, org, dl, other = _sorted_folder(tmp_path)
+        cfg.onboarding_completed = cfg.privacy_consent_accepted = True
+        cfg.auto_watch, cfg.start_at_login, cfg.auto_check_updates = True, False, False
+        _time.sleep(1.3)  # the sorted files were created well before the pause
+        win = DropSortMainWindow(cfg, store, skip_splash=True)
+        try:
+            with patch.object(ConfirmDialog, "ask", return_value=True):
+                win._reset_folder(dl)
+            assert _wait_until(lambda: not (win._reset_worker and win._reset_worker.isRunning()))
+            app.processEvents()
+            new = dl / "new-download.pdf"
+            new.write_bytes(b"%PDF-1.4 new")
+            win._resume_watching()
+            assert _wait_until(lambda: not new.exists())  # the download is sorted ...
+            for name in ("a.jpg", "b.mp3", "c.zip", "d.mp4"):
+                assert (dl / name).exists(), name  # ... the restored files stay put
+        finally:
+            win.watcher.stop()
+            win._quitting = True
+            win.close()
+            app.processEvents()
+            store.close()

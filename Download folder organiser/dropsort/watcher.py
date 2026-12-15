@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import queue
+import sys
 import threading
 import time
 from pathlib import Path
@@ -63,6 +65,22 @@ class _DownloadsEventHandler(FileSystemEventHandler):
         # Browsers download to .crdownload/.part and rename on completion
         if not event.is_directory and hasattr(event, "dest_path"):
             self._maybe_enqueue(event.dest_path)
+
+
+def file_arrival_time(path: Path) -> float:
+    """When a file appeared in its folder, as well as the OS can tell.
+
+    macOS and Windows keep a creation time that a download or copy sets, but a plain
+    move (for example DropSort putting a file back) does not change. Linux usually has
+    no creation time, so the last-modified time stands in.
+    """
+    st = path.stat()
+    birth = getattr(st, "st_birthtime", None)
+    if birth:
+        return float(birth)
+    if sys.platform.startswith("win"):
+        return float(st.st_ctime)
+    return float(st.st_mtime)
 
 
 class DownloadsWatcher:
@@ -173,6 +191,31 @@ class DownloadsWatcher:
                 with self._pending_lock:
                     self._pending.discard(str(item))
                 work.task_done()
+
+    def catch_up(self, since: float) -> int:
+        """Queue files that arrived in the watched folders at or after ``since`` (while
+        auto-sort was off). Files that were already there are left alone. Returns how many
+        were queued; they go through the same checks as a live download."""
+        if not self._running:
+            return 0
+        queued = 0
+        for wd in self.organizer.watch_dirs:
+            try:
+                entries = list(os.scandir(wd))
+            except OSError:
+                continue
+            for entry in entries:
+                if entry.name.startswith(".") or not entry.is_file(follow_symlinks=False):
+                    continue
+                path = Path(entry.path)
+                try:
+                    if file_arrival_time(path) < since - 1.0:
+                        continue
+                except OSError:
+                    continue
+                self._enqueue(path)
+                queued += 1
+        return queued
 
     def start(self) -> None:
         if self._running:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import shutil
+import time
 from typing import Callable, Dict, List, Optional, Tuple
 
 from PySide6.QtCore import (
@@ -171,6 +172,7 @@ class DropSortMainWindow(QMainWindow):
         # True while the user has paused auto-sort (timed or until resumed). Nothing may
         # restart the watcher while this is set, except Resume.
         self._paused = bool(self.config.auto_sort_paused)
+        self._caught_up = 0
         self._snooze_timer = QTimer(self)
         self._snooze_timer.setInterval(30_000)
         self._snooze_timer.timeout.connect(self._on_snooze_tick)
@@ -1173,13 +1175,23 @@ class DropSortMainWindow(QMainWindow):
         Every code path that might (re)start auto-sort goes through here, so a pause
         can't be undone by saving a setting or adding a folder.
         """
+        was_running = self.watcher.is_running
         if self._watch_should_run():
-            if restart and self.watcher.is_running:
+            if restart and was_running:
                 self.watcher.restart()
             else:
                 self.watcher.start()
+            since = self.config.auto_sort_stopped_at
+            if not was_running and since and self.watcher.is_running:
+                # Coming back on: sort what arrived while auto-sort was off.
+                self.config.auto_sort_stopped_at = 0.0
+                self.config.save()
+                self._caught_up = self.watcher.catch_up(since)
         else:
             self.watcher.stop()
+            if not self.config.auto_sort_stopped_at:
+                self.config.auto_sort_stopped_at = time.time()
+                self.config.save()
         self._sync_watch_state()
 
     def _set_paused(self, paused: bool, remember: bool) -> None:
@@ -1232,8 +1244,13 @@ class DropSortMainWindow(QMainWindow):
                 self.sw_auto_watch.blockSignals(True)
                 self.sw_auto_watch.setChecked(True)
                 self.sw_auto_watch.blockSignals(False)
+        self._caught_up = 0
         self._apply_watch_state()
-        self._show_toast("Auto-sort resumed")
+        if self._caught_up:
+            n = self._caught_up
+            self._show_toast(f"Auto-sort resumed · sorting {n} file{'' if n == 1 else 's'} that arrived while paused")
+        else:
+            self._show_toast("Auto-sort resumed")
 
     def _on_snooze_tick(self) -> None:
         if self._snooze_remaining_secs <= 0:

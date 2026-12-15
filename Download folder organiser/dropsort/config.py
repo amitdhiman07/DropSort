@@ -271,6 +271,9 @@ class DropSortConfig:
     show_popup_widget: bool = True
     auto_watch: bool = True
     auto_sort_paused: bool = False  # "Pause until resumed" survives a restart
+    # When auto-sort last stopped (paused or switched off); files that arrive after this
+    # are sorted as soon as it runs again. 0 = nothing to catch up.
+    auto_sort_stopped_at: float = 0.0
     organize_on_startup: bool = False
     start_at_login: bool = True
     auto_check_updates: bool = True
