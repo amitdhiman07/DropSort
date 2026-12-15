@@ -889,6 +889,10 @@ def test_packaging_and_ci_files_valid() -> None:
     cmd_text = cmd_launcher.read_text(encoding="utf-8")
     assert "com.apple.quarantine" in cmd_text
     assert "xcode-select" in cmd_text
+    assert "PRIVACY & LOCAL DATA DISCLAIMER" in cmd_text
+    bat_text = (repo_root / "Setup DropSort.bat").read_text(encoding="utf-8")
+    assert "PRIVACY ^& LOCAL DATA DISCLAIMER" in bat_text
+    assert "strictly on your device" in bat_text
 
     if sys.platform == "darwin":
         syntax = subprocess.run(["bash", "-n", str(cmd_launcher)], capture_output=True, text=True, check=False)
@@ -1197,6 +1201,21 @@ def test_cartoon_avatars_and_profile_onboarding(tmp_path: Path) -> None:
     store = HistoryStore(db_path=tmp_path / "profile.db")
     with patch.object(DropSortConfig, "config_path", return_value=cfg_file):
         win = DropSortMainWindow(cfg, store, skip_splash=True)
+        # Privacy disclaimer & explicit local consent gate before proceeding
+        assert not win.onboarding_view.privacy_consent_chk.isChecked()
+        assert not win.onboarding_view.get_started_btn.isEnabled()
+        assert not win.onboarding_view.skip_btn.isEnabled()
+        win.onboarding_view._on_get_started()
+        assert win.onboarding_view.stack.currentIndex() == 0
+        win.onboarding_view._on_skip_setup()
+        assert win.config.onboarding_completed is False
+
+        win.onboarding_view.privacy_consent_chk.setChecked(True)
+        win.onboarding_view._on_consent_toggled(True)
+        assert win.onboarding_view.get_started_btn.isEnabled()
+        assert win.onboarding_view.skip_btn.isEnabled()
+        assert win.config.privacy_consent_accepted is True
+
         # Clicking Get Started opens the Profile step (index 1)
         win.onboarding_view._on_get_started()
         assert win.onboarding_view.stack.currentIndex() == 1

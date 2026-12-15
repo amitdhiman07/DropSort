@@ -97,6 +97,29 @@ install_python_macos() {
 }
 
 if ! venv_is_healthy; then
+    if [ "$NON_INTERACTIVE" -eq 0 ] && [ "$SETUP_ONLY" -eq 0 ] && [ -t 0 ] && [ ! -f "$PROJECT_DIR/.venv/.consent_accepted" ]; then
+        echo "------------------------------------------------------------"
+        echo "  PRIVACY & LOCAL DATA DISCLAIMER"
+        echo "------------------------------------------------------------"
+        echo "  DropSort runs 100% locally on your Mac."
+        echo "  All file sorting, PDF/OCR analysis, history, and optional"
+        echo "  local AI stay strictly on your device — no files or user"
+        echo "  data are ever uploaded or shared with external servers."
+        echo "------------------------------------------------------------"
+        echo ""
+        printf "Do you understand and consent to proceed with local setup? (Y/N): "
+        read -r CONSENT_REPLY
+        case "$CONSENT_REPLY" in
+            [Yy]|[Yy][Ee][Ss]) ;;
+            *)
+                echo ""
+                echo "Setup cancelled because consent was not provided."
+                exit 1
+                ;;
+        esac
+        echo ""
+    fi
+
     LOG_FILE="/tmp/dropsort_setup.log"
     if [ "$NON_INTERACTIVE" -eq 1 ]; then
         exec > "$LOG_FILE" 2>&1
@@ -133,6 +156,7 @@ if ! venv_is_healthy; then
         echo "[DropSort] Dependency verification failed. See $LOG_FILE for details."
         exit 1
     fi
+    touch "$PROJECT_DIR/.venv/.consent_accepted" 2>/dev/null || true
     echo "[DropSort] Environment ready!"
 fi
 

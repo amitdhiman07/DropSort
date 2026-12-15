@@ -240,8 +240,10 @@ class DropSortMainWindow(QMainWindow):
             self.config.watch_dirs,
             initial_name=self.config.user_name,
             initial_avatar=self.config.user_avatar,
+            initial_consent=self.config.privacy_consent_accepted,
         )
         self.onboarding_view.profile_selected.connect(self._on_profile_updated)
+        self.onboarding_view.consent_accepted.connect(self._on_privacy_consent_updated)
         self.onboarding_view.completed.connect(self._on_onboarding_completed)
         self.onboarding_view.skipped.connect(self._on_onboarding_skipped)
         self.root_stack.addWidget(self.onboarding_view)
@@ -1240,9 +1242,14 @@ class DropSortMainWindow(QMainWindow):
             return f"Welcome back, {name} — newest organized files appear first."
         return "Newest organized files across your folders appear first."
 
+    def _on_privacy_consent_updated(self, accepted: bool) -> None:
+        self.config.privacy_consent_accepted = bool(accepted)
+        self.config.save()
+
     def _on_onboarding_completed(self, selected_dirs: List[str]) -> None:
         self.config.watch_dirs = selected_dirs
         self.config.watch_dir = selected_dirs[0]
+        self.config.privacy_consent_accepted = True
         self.config.onboarding_completed = True
         self.config.save()
         self.watch_dirs_summary.setText(self._format_watch_dirs_summary())
@@ -1261,6 +1268,7 @@ class DropSortMainWindow(QMainWindow):
         self._run_organize_worker()
 
     def _on_onboarding_skipped(self) -> None:
+        self.config.privacy_consent_accepted = True
         self.config.onboarding_completed = True
         self.config.save()
         self.setUpdatesEnabled(False)

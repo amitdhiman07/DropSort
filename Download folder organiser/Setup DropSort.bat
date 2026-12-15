@@ -7,6 +7,27 @@ echo   DropSort - First-Time Setup ^& Launcher
 echo ==========================================
 echo.
 
+if not exist ".venv\.consent_accepted" (
+    echo ------------------------------------------------------------
+    echo  PRIVACY ^& LOCAL DATA DISCLAIMER
+    echo ------------------------------------------------------------
+    echo  DropSort runs 100%% locally on your computer.
+    echo  All file sorting, PDF/OCR analysis, history, and optional
+    echo  local AI stay strictly on your device -- no files or user
+    echo  data are ever uploaded or shared with external servers.
+    echo ------------------------------------------------------------
+    echo.
+    set "CONSENT="
+    set /p "CONSENT=Do you understand and consent to proceed with local setup? (Y/N): "
+    if /i not "!CONSENT!"=="Y" if /i not "!CONSENT!"=="YES" (
+        echo.
+        echo Setup cancelled because consent was not provided.
+        pause
+        exit /b 1
+    )
+    echo.
+)
+
 set "NEED_VENV=0"
 if not exist ".venv\Scripts\pythonw.exe" (
     set "NEED_VENV=1"
@@ -88,6 +109,9 @@ if errorlevel 1 (
 )
 
 :after_venv
+if exist ".venv" (
+    > ".venv\.consent_accepted" echo accepted
+)
 
 echo [3/3] Creating Desktop shortcut...
 set "SHORTCUT_VBS=%TEMP%\dropsort_shortcut_%RANDOM%.vbs"

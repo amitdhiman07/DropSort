@@ -256,6 +256,7 @@ class DropSortConfig:
     watch_dir: str = field(default_factory=lambda: str(get_downloads_dir()))
     watch_dirs: List[str] = field(default_factory=list)
     onboarding_completed: bool = False
+    privacy_consent_accepted: bool = False
     user_name: str = ""
     user_avatar: str = "fox"
     coffee_count: int = 0

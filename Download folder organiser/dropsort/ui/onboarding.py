@@ -328,10 +328,11 @@ class _FolderOptionRow(QFrame):
 
 
 class OnboardingView(QWidget):
-    """Multi-step editorial welcome, cartoon profile personalization & folder-selection experience."""
+    """Multi-step editorial welcome, privacy consent, profile personalization & folder-selection experience."""
 
     completed = Signal(list)
     profile_selected = Signal(str, str)
+    consent_accepted = Signal(bool)
     skipped = Signal()
 
     def __init__(
@@ -340,11 +341,13 @@ class OnboardingView(QWidget):
         initial_dirs: List[str],
         initial_name: str = "",
         initial_avatar: str = "fox",
+        initial_consent: bool = False,
     ) -> None:
         super().__init__()
         self.palette = palette
         self.initial_dirs = {str(Path(d).expanduser()) for d in initial_dirs}
         self._initial_name = initial_name
+        self._initial_consent = initial_consent
         self.selected_avatar = initial_avatar or "fox"
         self._avatar_buttons: Dict[str, QPushButton] = {}
         self._folder_rows: List[_FolderOptionRow] = []
@@ -413,10 +416,62 @@ class OnboardingView(QWidget):
         )
         self.welcome_sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.welcome_sub.setWordWrap(True)
-        self.welcome_sub.setFixedWidth(500)
+        self.welcome_sub.setFixedWidth(520)
         lay.addWidget(self.welcome_sub, alignment=Qt.AlignmentFlag.AlignCenter)
 
-        lay.addSpacing(12)
+        lay.addSpacing(8)
+
+        # Local-first Privacy Disclaimer & Explicit User Consent Card
+        self.privacy_card = QFrame()
+        self.privacy_card.setFixedWidth(540)
+        pc_lay = QVBoxLayout(self.privacy_card)
+        pc_lay.setContentsMargins(18, 14, 18, 14)
+        pc_lay.setSpacing(8)
+
+        self.privacy_title = QLabel("100% Local & Private — Your Data Stays on This Device")
+        pc_lay.addWidget(self.privacy_title)
+
+        self.privacy_body = QLabel(
+            "DropSort processes files, PDFs, OCR text, optional local Ollama AI, and history purely "
+            "on this computer. No files, filenames, folder structures, or personal data are ever "
+            "uploaded to external servers."
+        )
+        self.privacy_body.setWordWrap(True)
+        pc_lay.addWidget(self.privacy_body)
+
+        consent_row = QFrame()
+        consent_row.setCursor(Qt.CursorShape.PointingHandCursor)
+        consent_lay = QHBoxLayout(consent_row)
+        consent_lay.setContentsMargins(0, 4, 0, 0)
+        consent_lay.setSpacing(10)
+
+        self.privacy_consent_chk = ModernCheckBox(self._initial_consent, self.palette)
+        self.privacy_consent_chk.toggled.connect(self._on_consent_toggled)
+        consent_lay.addWidget(self.privacy_consent_chk, alignment=Qt.AlignmentFlag.AlignTop)
+
+        self.privacy_consent_lbl = QLabel(
+            "I understand my data remains strictly local on this device, and I consent to DropSort "
+            "scanning and organizing the folders I select."
+        )
+        self.privacy_consent_lbl.setWordWrap(True)
+        consent_lay.addWidget(self.privacy_consent_lbl, stretch=1)
+
+        def _toggle_consent_row(ev: QMouseEvent) -> None:
+            if ev.button() == Qt.MouseButton.LeftButton:
+                new_val = not self.privacy_consent_chk.isChecked()
+                self.privacy_consent_chk.setChecked(new_val)
+                self._on_consent_toggled(new_val)
+            QFrame.mouseReleaseEvent(consent_row, ev)
+
+        consent_row.mouseReleaseEvent = _toggle_consent_row  # type: ignore[method-assign]
+        pc_lay.addWidget(consent_row)
+        lay.addWidget(self.privacy_card, alignment=Qt.AlignmentFlag.AlignCenter)
+
+        self.consent_hint_lbl = QLabel("Please confirm consent above before continuing.")
+        self.consent_hint_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lay.addWidget(self.consent_hint_lbl, alignment=Qt.AlignmentFlag.AlignCenter)
+
+        lay.addSpacing(6)
 
         self.get_started_btn = QPushButton("Get Started")
         self.get_started_btn.setFixedSize(220, 44)
@@ -427,9 +482,10 @@ class OnboardingView(QWidget):
         self.skip_btn = QPushButton("Skip setup")
         self.skip_btn.setObjectName("TextBtn")
         self.skip_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.skip_btn.clicked.connect(self.skipped.emit)
+        self.skip_btn.clicked.connect(self._on_skip_setup)
         lay.addWidget(self.skip_btn, alignment=Qt.AlignmentFlag.AlignCenter)
 
+        self._sync_consent_state()
         return page
 
     def _build_profile_step(self) -> QWidget:
@@ -602,9 +658,33 @@ class OnboardingView(QWidget):
         outer.addWidget(container)
         return page
 
+    def _on_consent_toggled(self, accepted: bool) -> None:
+        self._sync_consent_state()
+        self.consent_accepted.emit(bool(accepted))
+
+    def _sync_consent_state(self) -> None:
+        accepted = self.privacy_consent_chk.isChecked()
+        self.get_started_btn.setEnabled(accepted)
+        self.skip_btn.setEnabled(accepted)
+        self.consent_hint_lbl.setVisible(not accepted)
+        tip = "" if accepted else "Please acknowledge the local data privacy disclaimer above to proceed."
+        self.get_started_btn.setToolTip(tip)
+        self.skip_btn.setToolTip(tip)
+
     def _on_get_started(self) -> None:
+        if not self.privacy_consent_chk.isChecked():
+            self._sync_consent_state()
+            return
+        self.consent_accepted.emit(True)
         self.stack.setCurrentIndexAnimated(1)
         QTimer.singleShot(140, lambda: self.name_input.setFocus())
+
+    def _on_skip_setup(self) -> None:
+        if not self.privacy_consent_chk.isChecked():
+            self._sync_consent_state()
+            return
+        self.consent_accepted.emit(True)
+        self.skipped.emit()
 
     def open_folder_picker(self) -> None:
         """Jump straight into checking and selecting watched folders."""
@@ -703,10 +783,30 @@ class OnboardingView(QWidget):
         self.welcome_sub.setStyleSheet(
             f"color: {palette.text_muted}; font-size: 14px;"
         )
+        self.privacy_card.setStyleSheet(
+            f"QFrame {{ background-color: {palette.bg_surface}; border: 1.5px solid {palette.border}; "
+            "border-radius: 14px; }"
+        )
+        self.privacy_title.setStyleSheet(
+            f"color: {palette.text_primary}; font-size: 13.5px; font-weight: 700; "
+            "background: transparent; border: none;"
+        )
+        self.privacy_body.setStyleSheet(
+            f"color: {palette.text_secondary}; font-size: 12px; background: transparent; border: none;"
+        )
+        self.privacy_consent_chk.apply_palette(palette)
+        self.privacy_consent_lbl.setStyleSheet(
+            f"color: {palette.text_primary}; font-size: 12.5px; font-weight: 600; "
+            "background: transparent; border: none;"
+        )
+        self.consent_hint_lbl.setStyleSheet(
+            f"color: {palette.warning}; font-size: 11.5px; font-weight: 600;"
+        )
         pill_cta = (
             f"QPushButton {{ background-color: {palette.accent}; color: {palette.accent_text_on}; "
             "border: none; border-radius: 22px; font-size: 14px; font-weight: 600; } "
-            f"QPushButton:hover {{ background-color: {palette.accent_hover}; }}"
+            f"QPushButton:hover {{ background-color: {palette.accent_hover}; }} "
+            f"QPushButton:disabled {{ background-color: {palette.border}; color: {palette.text_muted}; }}"
         )
         self.get_started_btn.setStyleSheet(pill_cta)
         self.profile_next_btn.setStyleSheet(pill_cta)
