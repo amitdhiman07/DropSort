@@ -463,8 +463,6 @@ def test_encrypted_corrupt_and_large_pdf_guards(tmp_path: Path) -> None:
 
 
 def test_file_lock_retry_and_backoff(tmp_path: Path) -> None:
-    import shutil
-
     cfg = DropSortConfig(watch_dir=str(tmp_path), stability_wait_seconds=0)
     store = HistoryStore(db_path=tmp_path / "retry.db")
     org = Organizer(cfg, store)
@@ -472,16 +470,16 @@ def test_file_lock_retry_and_backoff(tmp_path: Path) -> None:
     song = tmp_path / "locked_track.mp3"
     song.write_bytes(b"audio-bytes")
 
-    real_move = shutil.move
+    real_replace = os.replace
     attempts = {"count": 0}
 
-    def flaky_move(src: str, dst: str) -> str:
+    def flaky_replace(src: str, dst: str) -> None:
         attempts["count"] += 1
         if attempts["count"] < 3:
             raise PermissionError("Simulated OS file lock")
-        return real_move(src, dst)
+        return real_replace(src, dst)
 
-    with patch("dropsort.organizer.shutil.move", side_effect=flaky_move), patch("dropsort.organizer.time.sleep"):
+    with patch("dropsort.organizer.os.replace", side_effect=flaky_replace), patch("dropsort.organizer.time.sleep"):
         rec = org.organize_file(song, check_stability=False)
 
     assert attempts["count"] == 3
@@ -2053,10 +2051,12 @@ def test_local_ai_nested_sorting_cache_and_folder_reorg(tmp_path: Path) -> None:
     assert restored == 2 and failed == 0
     assert m_pdf.exists() and m_doc.exists()
 
-    # Settings UI + Preview AI Organize integration
+    # Settings UI + Preview AI Organize integration (Ollama mocked: tests must never hit a real local model)
     app = QApplication.instance() or QApplication([])
     win = DropSortMainWindow(cfg, store, skip_splash=True)
-    with patch.object(DropSortConfig, "config_path", return_value=tmp_path / "ai_ui_cfg.json"):
+    with patch.object(DropSortConfig, "config_path", return_value=tmp_path / "ai_ui_cfg.json"), patch(
+        "dropsort.ai_sorter._post_ollama_generate", return_value=None
+    ):
         win.sw_ai_nesting.setChecked(True)
         win.sw_ai_rename.setChecked(True)
         win.ai_depth_combo.setCurrentIndex(2)  # 4 levels
@@ -2070,9 +2070,9 @@ def test_local_ai_nested_sorting_cache_and_folder_reorg(tmp_path: Path) -> None:
         assert "AI plan: MessyFolder" in win.dry_run_summary.text()
         assert len(win._preview_rows) == 2
 
-    win._quitting = True
-    win.close()
-    app.processEvents()
+        win._quitting = True
+        win.close()
+        app.processEvents()
 
 
 def test_github_update_check_notification_and_inplace_apply(tmp_path: Path) -> None:
@@ -2329,3 +2329,153 @@ def test_interactive_installer_consent_ai_progress_and_config(tmp_path: Path) ->
     assert saved.use_ollama_fallback is True
     assert saved.ai_smart_nesting is True
     assert saved.ollama_model == "llama3.2:1b"
+
+
+# ---------------------------------------------------------------- Production-hardening regressions
+
+
+def test_corrupt_config_is_backed_up_not_silently_discarded(tmp_path: Path) -> None:
+    cfg_path = tmp_path / "config.json"
+    cfg = DropSortConfig(watch_dirs=[str(tmp_path / "custom")])
+    cfg.custom_keyword_rules = {"Work": ["acme"]}
+    cfg.save(cfg_path)
+    original = cfg_path.read_text(encoding="utf-8")
+
+    cfg_path.write_text(original[:-5], encoding="utf-8")  # simulate truncated write
+    loaded = DropSortConfig.load(cfg_path)
+
+    assert loaded.custom_keyword_rules == {}
+    backups = list(tmp_path.glob("config.json.corrupt-*"))
+    assert len(backups) == 1
+    assert backups[0].read_text(encoding="utf-8") == original[:-5]
+
+
+def test_config_save_is_atomic_and_leaves_no_temp_files(tmp_path: Path) -> None:
+    cfg_path = tmp_path / "config.json"
+    cfg = DropSortConfig(watch_dirs=[str(tmp_path)])
+    cfg.save(cfg_path)
+    cfg.theme = "dark"
+
+    with patch("dropsort.config.os.replace", side_effect=OSError("disk full")):
+        with pytest.raises(OSError):
+            cfg.save(cfg_path)
+
+    # Old file untouched, and no stray temp files left behind
+    assert json.loads(cfg_path.read_text(encoding="utf-8"))["theme"] == "light"
+    assert [p.name for p in tmp_path.iterdir()] == ["config.json"]
+    cfg.save(cfg_path)
+    assert DropSortConfig.load(cfg_path).theme == "dark"
+
+
+def test_watcher_does_not_retry_intentionally_skipped_duplicates(tmp_path: Path) -> None:
+    import time as _time
+
+    from dropsort.watcher import DownloadsWatcher
+
+    cfg = DropSortConfig(watch_dirs=[str(tmp_path)], stability_wait_seconds=0, duplicate_policy="skip_exact")
+    store = HistoryStore(db_path=tmp_path / "dup.db")
+    org = Organizer(cfg, store)
+    (tmp_path / "Music").mkdir()
+    (tmp_path / "Music" / "song.mp3").write_bytes(b"same-bytes")
+    dup = tmp_path / "song.mp3"
+    dup.write_bytes(b"same-bytes")
+
+    outcome: dict = {}
+    assert org.organize_file(dup, check_stability=False, outcome=outcome) is None
+    assert outcome["status"] == "duplicate"
+
+    calls = {"n": 0}
+    real_plan = org.plan_file
+
+    def counting_plan(*a, **k):
+        calls["n"] += 1
+        return real_plan(*a, **k)
+
+    watcher = DownloadsWatcher(org)
+    with patch.object(org, "plan_file", side_effect=counting_plan), patch("dropsort.watcher.time.sleep"):
+        watcher._running = True
+        watcher._enqueue(dup)
+        watcher._queue.put(None)
+        watcher._worker_loop()
+        _time.sleep(2.0)  # any (incorrect) retry timer would fire at 1.5s
+        watcher._running = False
+
+    assert calls["n"] == 1
+    assert watcher._retry_counts == {}
+    assert dup.exists()
+    store.close()
+
+
+def test_safe_move_never_overwrites_a_file_claimed_concurrently(tmp_path: Path) -> None:
+    from dropsort.organizer import safe_move_into, unique_destination_path
+
+    dest = tmp_path / "Music"
+    dest.mkdir()
+    src = tmp_path / "track.mp3"
+    src.write_bytes(b"new")
+
+    # Simulate another mover creating 'track.mp3' right after the free-name check
+    real_unique = unique_destination_path
+    raced = {"done": False}
+
+    def racing_unique(d: Path, name: str) -> Path:
+        candidate = real_unique(d, name)
+        if not raced["done"]:
+            raced["done"] = True
+            candidate.write_bytes(b"existing")
+        return candidate
+
+    with patch("dropsort.organizer.unique_destination_path", side_effect=racing_unique):
+        final = safe_move_into(src, dest, "track.mp3")
+
+    assert (dest / "track.mp3").read_bytes() == b"existing"
+    assert final == dest / "track (2).mp3"
+    assert final.read_bytes() == b"new"
+    assert not src.exists()
+
+
+def test_safe_move_cleans_placeholder_when_move_fails(tmp_path: Path) -> None:
+    from dropsort.organizer import safe_move_into
+
+    src = tmp_path / "a.txt"
+    src.write_bytes(b"x")
+    with patch("dropsort.organizer.os.replace", side_effect=PermissionError("locked")):
+        with pytest.raises(PermissionError):
+            safe_move_into(src, tmp_path / "Documents", "a.txt")
+    assert src.exists()
+    assert list((tmp_path / "Documents").iterdir()) == []
+
+
+def test_installer_non_interactive_never_prompts_or_installs_ai(tmp_path: Path) -> None:
+    from dropsort import installer
+
+    with patch.object(installer, "ensure_venv_and_deps", return_value=(True, "")), patch.object(
+        installer, "setup_os_shortcuts", return_value=(True, "shortcut")
+    ), patch.object(installer, "install_ollama_binary") as mock_ollama, patch.object(
+        installer, "launch_dropsort_app"
+    ) as mock_launch, patch(
+        "builtins.input", side_effect=AssertionError("must not prompt")
+    ), patch.object(
+        DropSortConfig, "config_path", return_value=tmp_path / "cfg.json"
+    ):
+        rc = installer.main(["--project-root", str(tmp_path), "--non-interactive", "--no-launch"])
+
+    assert rc == 0
+    mock_ollama.assert_not_called()
+    mock_launch.assert_not_called()
+    saved = DropSortConfig.load(tmp_path / "cfg.json")
+    assert saved.privacy_consent_accepted is False
+    assert saved.ai_smart_nesting is False
+
+
+def test_installer_reports_dependency_failure(tmp_path: Path) -> None:
+    from dropsort import installer
+
+    with patch.object(installer, "ensure_venv_and_deps", return_value=(False, "pip exploded")), patch.object(
+        installer, "setup_os_shortcuts"
+    ) as mock_shortcuts:
+        rc = installer.main(["--project-root", str(tmp_path), "--non-interactive", "--no-launch"])
+
+    assert rc == 1
+    mock_shortcuts.assert_not_called()
+    assert installer._venv_is_healthy(tmp_path) is False

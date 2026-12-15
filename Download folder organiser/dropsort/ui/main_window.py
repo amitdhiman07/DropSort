@@ -1067,19 +1067,34 @@ class DropSortMainWindow(QMainWindow):
             self.popup_widget.shutdown()
         if hasattr(self, "onboarding_view"):
             self.onboarding_view.stop_background()
-        for worker in (
-            self._scan_worker,
-            self._org_worker,
-            self._drop_worker,
-            self._undo_batch_worker,
-            self._backfill_worker,
-            self._ai_reorg_worker,
-            self._update_check_worker,
-            self._update_apply_worker,
-        ):
-            if worker and worker.isRunning():
-                worker.requestInterruption()
-                worker.wait(1500)
+        workers = [
+            w
+            for w in (
+                self._scan_worker,
+                self._org_worker,
+                self._drop_worker,
+                self._undo_batch_worker,
+                self._backfill_worker,
+                self._ai_reorg_worker,
+                self._update_check_worker,
+                self._update_apply_worker,
+            )
+            if w and w.isRunning()
+        ]
+        if not workers:
+            return
+        # Hide UI first so a slow in-flight step (OCR / Ollama / network) never looks like a hang.
+        self.hide()
+        if hasattr(self, "tray"):
+            self.tray.hide()
+        QApplication.processEvents()
+        for worker in workers:
+            worker.requestInterruption()
+        for worker in workers:
+            # Workers stop at the next file boundary; allow one in-flight Ollama/OCR/network
+            # call (<=20s timeout) to finish rather than destroying a running QThread, which
+            # Qt reports as "Destroyed while thread is still running" and can crash on exit.
+            worker.wait(25000)
 
     def closeEvent(self, event: QCloseEvent) -> None:
         if not self._quitting and QSystemTrayIcon.isSystemTrayAvailable():
@@ -1541,12 +1556,16 @@ class DropSortMainWindow(QMainWindow):
 
     # ------------------------------------------------------------------ Async Workers
     def _start_content_backfill(self) -> None:
+        if self._quitting:
+            return  # Deferred timers must not spawn workers during shutdown
         if self._backfill_worker and self._backfill_worker.isRunning():
             return
         self._backfill_worker = ContentBackfillWorker(self.store, limit=80)
         self._backfill_worker.start()
 
     def _start_background_scan(self) -> None:
+        if self._quitting:
+            return  # Deferred timers must not spawn workers during shutdown
         if self._scan_worker and self._scan_worker.isRunning():
             return
         self._ai_reorg_folder = None
@@ -1622,6 +1641,8 @@ class DropSortMainWindow(QMainWindow):
         self._update_preview_badge()
 
     def _organize_now(self) -> None:
+        if self._quitting:
+            return  # Deferred timers must not spawn workers during shutdown
         if self._org_worker and self._org_worker.isRunning():
             return
         pending = len(self._all_plans)
@@ -2887,6 +2908,8 @@ class DropSortMainWindow(QMainWindow):
             ConfirmDialog.notify(self, self.palette, "Trash Notice", errs[0], tone="warning")
 
     def _run_auto_installer_cleanup(self) -> None:
+        if self._quitting:
+            return  # Deferred timers must not spawn workers during shutdown
         days = self.config.auto_clean_installers_days
         if days <= 0:
             return
@@ -3036,6 +3059,8 @@ class DropSortMainWindow(QMainWindow):
         return Path(__file__).resolve().parents[2]
 
     def _check_for_updates(self, manual: bool = False) -> None:
+        if self._quitting:
+            return  # Deferred timers must not spawn workers during shutdown
         if self._update_apply_worker and self._update_apply_worker.isRunning():
             return
         if self._update_check_worker and self._update_check_worker.isRunning():

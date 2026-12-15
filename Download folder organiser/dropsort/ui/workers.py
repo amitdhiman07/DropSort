@@ -15,6 +15,25 @@ from dropsort.storage import HistoryStore
 from dropsort.updater import UpdateInfo, apply_in_place_update, check_for_updates
 
 
+class WorkerInterrupted(Exception):
+    """Raised from a progress callback when the app asks a worker to stop (e.g. on quit)."""
+
+
+def _interruptible_progress(worker: QThread, signal):
+    """Build a progress callback that emits progress and stops cleanly between items.
+
+    Organizer loops call progress_cb *before* handling each item, so raising here never
+    leaves a file half-moved: completed moves are already recorded in the history store.
+    """
+
+    def _cb(current: int, total: int, name: str) -> None:
+        if worker.isInterruptionRequested():
+            raise WorkerInterrupted()
+        signal.emit(current, total, name)
+
+    return _cb
+
+
 class ScanWorker(QThread):
     """Runs dry-run scanning across all watched folders off the UI thread."""
 
@@ -26,8 +45,14 @@ class ScanWorker(QThread):
         self.organizer = organizer
 
     def run(self) -> None:
+        try:
+            self._run()
+        except WorkerInterrupted:
+            pass  # App is quitting; finished moves are already in history
+
+    def _run(self) -> None:
         plans = self.organizer.scan_plans(
-            progress_cb=lambda c, t, fn: self.progress.emit(c, t, fn)
+            progress_cb=_interruptible_progress(self, self.progress)
         )
         self.finished_plans.emit(plans)
 
@@ -45,23 +70,29 @@ class OrganizeWorker(QThread):
         self.plans = plans
 
     def run(self) -> None:
+        try:
+            self._run()
+        except WorkerInterrupted:
+            pass  # App is quitting; finished moves are already in history
+
+    def _run(self) -> None:
         self.stage.emit("starting", "watched folders")
         if self.plans is not None:
             self.stage.emit("analyzing", f"{len(self.plans)} selected file(s)")
             records = self.organizer.organize_plans(
                 self.plans,
-                progress_cb=lambda c, t, fn: self.progress.emit(c, t, fn),
+                progress_cb=_interruptible_progress(self, self.progress),
             )
         else:
             self.stage.emit("analyzing", "files & PDF content")
             plans = self.organizer.scan_plans(
-                progress_cb=lambda c, t, fn: self.progress.emit(c, t, fn)
+                progress_cb=_interruptible_progress(self, self.progress)
             )
             if plans:
                 self.stage.emit("organizing", f"{len(plans)} pending file(s)")
             records = self.organizer.organize_plans(
                 plans,
-                progress_cb=lambda c, t, fn: self.progress.emit(c, t, fn),
+                progress_cb=_interruptible_progress(self, self.progress),
             )
         self.stage.emit("cleaning", "Updating Latest index")
         self.finished_records.emit(records)
@@ -86,12 +117,18 @@ class DropOrganizeWorker(QThread):
         self.default_root = default_root
 
     def run(self) -> None:
+        try:
+            self._run()
+        except WorkerInterrupted:
+            pass  # App is quitting; finished moves are already in history
+
+    def _run(self) -> None:
         self.stage.emit("starting", f"{len(self.paths)} dropped item(s)")
         self.stage.emit("analyzing", "dropped files & PDF content")
         records = self.organizer.organize_dropped_paths(
             self.paths,
             default_root=self.default_root,
-            progress_cb=lambda c, t, fn: self.progress.emit(c, t, fn),
+            progress_cb=_interruptible_progress(self, self.progress),
         )
         self.stage.emit("cleaning", "Updating Latest index")
         self.finished_records.emit(records)
@@ -109,9 +146,15 @@ class UndoBatchWorker(QThread):
         self.batch_id = batch_id
 
     def run(self) -> None:
+        try:
+            self._run()
+        except WorkerInterrupted:
+            pass  # App is quitting; finished moves are already in history
+
+    def _run(self) -> None:
         restored, failed, msg = self.organizer.undo_batch(
             self.batch_id,
-            progress_cb=lambda c, t, fn: self.progress.emit(c, t, fn),
+            progress_cb=_interruptible_progress(self, self.progress),
         )
         self.finished_batch.emit(restored, failed, msg)
 
@@ -129,9 +172,15 @@ class AIFolderReorgWorker(QThread):
         self.max_files = max_files
 
     def run(self) -> None:
+        try:
+            self._run()
+        except WorkerInterrupted:
+            pass  # App is quitting; finished moves are already in history
+
+    def _run(self) -> None:
         plans = self.organizer.plan_ai_folder_reorganization(
             self.folder,
-            progress_cb=lambda c, t, fn: self.progress.emit(c, t, fn),
+            progress_cb=_interruptible_progress(self, self.progress),
             max_files=self.max_files,
         )
         self.finished_reorg.emit(str(self.folder), plans)

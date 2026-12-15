@@ -11,7 +11,6 @@ from typing import Callable, Dict, Optional, Set
 from watchdog.events import FileSystemEvent, FileSystemEventHandler
 from watchdog.observers import Observer
 
-from dropsort.classifier import is_ignorable_file
 from dropsort.organizer import Organizer
 from dropsort.storage import MoveRecord
 
@@ -132,23 +131,21 @@ class DownloadsWatcher:
             try:
                 # Brief initial pause for OS/browser rename flush
                 time.sleep(0.25)
+                outcome: Dict[str, str] = {}
                 record = self.organizer.organize_file(
                     item,
                     check_stability=True,
                     stage_cb=self.on_stage,
+                    outcome=outcome,
                 )
                 key = str(item)
                 if record:
                     self._retry_counts.pop(key, None)
                     if self.on_organized:
                         self.on_organized(record)
-                elif (
-                    self._running
-                    and item.exists()
-                    and not is_ignorable_file(item, self.organizer.config)
-                    and self.organizer.plan_file(item) is not None
-                ):
-                    # Browser/OS is still writing/flushing; schedule a bounded retry
+                elif self._running and outcome.get("status") == "unstable" and item.exists():
+                    # Browser/OS is still writing/flushing; schedule a bounded retry.
+                    # Intentional skips (duplicates, ignored, unmatched) are never retried.
                     attempts = self._retry_counts.get(key, 0)
                     if attempts < 12:
                         self._retry_counts[key] = attempts + 1

@@ -3,12 +3,18 @@
 from __future__ import annotations
 
 import json
+import logging
+import os
+import tempfile
+import time
 from dataclasses import asdict, dataclass, field
 from datetime import date
 from pathlib import Path
 from typing import Dict, List, Optional
 
 from dropsort.platform_utils import get_app_data_dir, get_downloads_dir
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_PDF_RULES: Dict[str, List[str]] = {
     "Invoices & Receipts": [
@@ -340,14 +346,38 @@ class DropSortConfig:
             return cfg
         try:
             raw = json.loads(target.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                raise ValueError("config root is not a JSON object")
             defaults = asdict(cls())
             filtered = {k: v for k, v in raw.items() if k in defaults}
             defaults.update(filtered)
             return cls(**defaults)
-        except Exception:
+        except Exception as exc:
+            # Never silently discard user settings: keep the unreadable file aside so the
+            # next save() cannot destroy the only copy of the user's rules and folders.
+            backup = target.with_name(f"{target.name}.corrupt-{int(time.time())}")
+            try:
+                os.replace(target, backup)
+                logger.warning("Unreadable config %s (%s); backed up to %s", target, exc, backup)
+            except OSError as move_exc:
+                logger.warning("Unreadable config %s (%s); backup failed: %s", target, exc, move_exc)
             return cls()
 
     def save(self, path: Path | None = None) -> None:
+        """Atomically write config (temp file + fsync + replace) so a crash never truncates it."""
         target = path or self.config_path()
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(json.dumps(asdict(self), indent=2), encoding="utf-8")
+        payload = json.dumps(asdict(self), indent=2)
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_name, target)
+        except BaseException:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise

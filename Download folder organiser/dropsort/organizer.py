@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
+import os
 import re
 import shutil
 import time
@@ -97,6 +99,41 @@ def unique_destination_path(dest_dir: Path, filename: str) -> Path:
         if not alt.exists():
             return alt
         counter += 1
+
+
+def safe_move_into(src: Path, dest_dir: Path, filename: str) -> Path:
+    """Move src into dest_dir under a collision-free name without ever overwriting a file.
+
+    The destination name is reserved atomically with O_CREAT|O_EXCL before the move, so a
+    concurrent move (watcher + batch, or two batches) can never land on the same path.
+    """
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    for _ in range(10000):
+        candidate = unique_destination_path(dest_dir, filename)
+        try:
+            fd = os.open(str(candidate), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            continue  # Lost the race for this name; pick the next free one
+        os.close(fd)
+        try:
+            try:
+                os.replace(str(src), str(candidate))
+            except OSError as exc:
+                if exc.errno != errno.EXDEV:
+                    raise
+                # Different volume: copy onto our reserved placeholder, then remove source
+                shutil.copy2(str(src), str(candidate))
+                os.unlink(str(src))
+        except BaseException:
+            # Only drop the placeholder if the source was not moved
+            if src.exists() or src.is_symlink():
+                try:
+                    os.unlink(str(candidate))
+                except OSError:
+                    pass
+            raise
+        return candidate
+    raise FileExistsError(f"No free destination name for {filename} in {dest_dir}")
 
 
 def wait_for_file_stability(path: Path, wait_seconds: float) -> bool:
@@ -386,13 +423,10 @@ class Organizer:
             return None
 
         dest_dir = plan.dest_path.parent
-        dest_dir.mkdir(parents=True, exist_ok=True)
-
-        final_dest = unique_destination_path(dest_dir, plan.dest_path.name)
         file_size = retry_on_file_lock(lambda: src.stat().st_size)
         file_hash = retry_on_file_lock(lambda: compute_sha256(src))
 
-        retry_on_file_lock(lambda: shutil.move(str(src), str(final_dest)))
+        final_dest = retry_on_file_lock(lambda: safe_move_into(src, dest_dir, plan.dest_path.name))
 
         return self.store.record_move(
             filename=final_dest.name,
@@ -415,13 +449,25 @@ class Organizer:
         path: Path,
         check_stability: bool = True,
         stage_cb: Optional[Callable[[str, str], None]] = None,
+        outcome: Optional[Dict[str, str]] = None,
     ) -> Optional[MoveRecord]:
-        """Plan and execute organization for a single newly arrived file."""
+        """Plan and execute organization for a single newly arrived file.
+
+        If ``outcome`` is given, ``outcome["status"]`` is set to one of: ``ignored``,
+        ``unstable`` (still being written; worth retrying), ``unplanned``, ``duplicate``,
+        ``missing`` or ``moved``.
+        """
+        def _status(value: str) -> None:
+            if outcome is not None:
+                outcome["status"] = value
+
         if is_ignorable_file(path, self.config):
+            _status("ignored")
             return None
         if stage_cb:
             stage_cb("starting", path.name)
         if check_stability and not wait_for_file_stability(path, self.config.stability_wait_seconds):
+            _status("unstable")
             if stage_cb:
                 stage_cb("idle", path.name)
             return None
@@ -429,6 +475,7 @@ class Organizer:
             stage_cb("analyzing", path.name)
         plan = self.plan_file(path)
         if not plan or (plan.is_exact_duplicate and self.config.duplicate_policy == "skip_exact"):
+            _status("duplicate" if plan else "unplanned")
             if stage_cb:
                 stage_cb("idle", path.name)
             return None
@@ -440,6 +487,7 @@ class Organizer:
         if stage_cb:
             stage_cb("organizing", f"{path.name} → {dest}")
         rec = self.execute_plan(plan, check_stability=False)
+        _status("moved" if rec else "missing")
         if stage_cb:
             if rec:
                 stage_cb("cleaning", path.name)
@@ -547,11 +595,9 @@ class Organizer:
         root = Path(rec.source_root) if rec.source_root else Path(rec.original_path).parent
         rel = Path(new_category) / new_subcategory if new_subcategory else Path(new_category)
         dest_dir = root / rel
-        dest_dir.mkdir(parents=True, exist_ok=True)
-        final_dest = unique_destination_path(dest_dir, src.name)
 
         try:
-            retry_on_file_lock(lambda: shutil.move(str(src), str(final_dest)))
+            final_dest = retry_on_file_lock(lambda: safe_move_into(src, dest_dir, src.name))
         except OSError as exc:
             return False, f"Could not move '{src.name}': {exc}"
 
@@ -579,10 +625,8 @@ class Organizer:
             return False, f"File no longer exists at {src}."
 
         orig = Path(rec.original_path)
-        orig.parent.mkdir(parents=True, exist_ok=True)
-        restore_target = unique_destination_path(orig.parent, orig.name)
         try:
-            retry_on_file_lock(lambda: shutil.move(str(src), str(restore_target)))
+            restore_target = retry_on_file_lock(lambda: safe_move_into(src, orig.parent, orig.name))
         except OSError as exc:
             return False, f"Could not restore '{orig.name}': {exc}"
         self.store.mark_undone(record_id)
