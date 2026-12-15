@@ -2,7 +2,24 @@
 
 Users get updates **only when you publish a release**. Pushing to `main` on its own changes nothing for them.
 
-## Ship an update (one command)
+## The easy way: DropSort Publisher
+
+From the repo root (the `DropSort` folder):
+
+```bash
+python3 publisher/publish.py
+```
+
+A page opens in your browser, running on this computer only. On it you can:
+
+- **Save your changes to GitHub:** the same as commit and push. This doesn't send anything to users.
+- **Publish an update:** pick the version, write the message users see, and click Publish.
+- **Stop a release:** users who haven't installed it won't be offered it. This needs `gh auth login` once.
+- **Roll back:** send everyone back to an older version's code, shipped as a new version.
+
+The Publisher uses your own Git and GitHub sign-in. It isn't part of the app, so users never get it, and nobody without write access to the repo can publish with it.
+
+## Ship an update from Terminal (one command)
 
 From the `Download folder organiser` folder, on `main`, with everything committed:
 
