@@ -224,6 +224,12 @@ class DropSortMainWindow(QMainWindow):
             QTimer.singleShot(1800, self._run_auto_installer_cleanup)
         if self.config.auto_check_updates:
             QTimer.singleShot(2500, lambda: self._check_for_updates(manual=False))
+        self._update_check_timer = QTimer(self)
+        self._update_check_timer.setInterval(10 * 60 * 1000)
+        self._update_check_timer.timeout.connect(
+            lambda: self._check_for_updates(manual=False) if self.config.auto_check_updates else None
+        )
+        self._update_check_timer.start()
 
         if self.config.auto_watch:
             self.watcher.start()
@@ -970,6 +976,11 @@ class DropSortMainWindow(QMainWindow):
         check_upd_act.triggered.connect(lambda: self._check_for_updates(manual=True))
         menu.addAction(check_upd_act)
 
+        self.tray_install_upd_act = QAction("Install Update", self)
+        self.tray_install_upd_act.triggered.connect(self._apply_pending_update)
+        self.tray_install_upd_act.setVisible(False)
+        menu.addAction(self.tray_install_upd_act)
+
         menu.addSeparator()
         quit_act = QAction("Quit DropSort", self)
         quit_act.triggered.connect(self._quit_app)
@@ -1040,6 +1051,8 @@ class DropSortMainWindow(QMainWindow):
 
     def _stop_workers(self) -> None:
         self._snooze_timer.stop()
+        if hasattr(self, "_update_check_timer"):
+            self._update_check_timer.stop()
         if hasattr(self, "_coffee_day_timer"):
             self._coffee_day_timer.stop()
         if hasattr(self, "_backfill_timer"):
@@ -3044,6 +3057,9 @@ class DropSortMainWindow(QMainWindow):
                 self.install_update_btn.setText(f"Update to {info.short_id}")
                 self.install_update_btn.setEnabled(True)
                 self.install_update_btn.setVisible(True)
+            if hasattr(self, "tray_install_upd_act"):
+                self.tray_install_upd_act.setText(f"Install Update ({info.short_id})")
+                self.tray_install_upd_act.setVisible(True)
             if manual or info.remote_id != self.config.last_notified_update:
                 self.config.last_notified_update = info.remote_id
                 self.config.save()
@@ -3055,6 +3071,7 @@ class DropSortMainWindow(QMainWindow):
                     action_cb=self._apply_pending_update,
                     force=manual,
                     stage_badge="UPDATE",
+                    persistent=True,
                 )
         else:
             self._pending_update = None
@@ -3063,6 +3080,8 @@ class DropSortMainWindow(QMainWindow):
                 self.update_status_lbl.setText(f"Up to date ({rev})")
             if hasattr(self, "install_update_btn"):
                 self.install_update_btn.setVisible(False)
+            if hasattr(self, "tray_install_upd_act"):
+                self.tray_install_upd_act.setVisible(False)
             if manual:
                 self._show_toast(f"DropSort is up to date ({rev})")
 
@@ -3095,6 +3114,8 @@ class DropSortMainWindow(QMainWindow):
             self._pending_update = None
             if hasattr(self, "install_update_btn"):
                 self.install_update_btn.setVisible(False)
+            if hasattr(self, "tray_install_upd_act"):
+                self.tray_install_upd_act.setVisible(False)
             if hasattr(self, "update_status_lbl"):
                 self.update_status_lbl.setText(msg)
             self._relaunch_on_quit = True

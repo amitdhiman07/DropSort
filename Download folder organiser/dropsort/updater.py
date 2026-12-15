@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import shutil
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -82,6 +83,23 @@ def get_local_revision(project_root: Path) -> Tuple[str, Optional[Path]]:
     return "", git_root
 
 
+def _ssl_context() -> ssl.SSLContext:
+    """Build a reliable TLS context on macOS (python.org) and Windows."""
+    try:
+        import certifi  # type: ignore
+
+        return ssl.create_default_context(cafile=certifi.where())
+    except Exception:
+        pass
+    mac_pem = Path("/etc/ssl/cert.pem")
+    if mac_pem.exists():
+        try:
+            return ssl.create_default_context(cafile=str(mac_pem))
+        except Exception:
+            pass
+    return ssl.create_default_context()
+
+
 def _fetch_json(url: str, timeout: float = 5.0) -> Optional[dict]:
     req = urllib.request.Request(
         url,
@@ -92,11 +110,48 @@ def _fetch_json(url: str, timeout: float = 5.0) -> Optional[dict]:
         method="GET",
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with urllib.request.urlopen(req, timeout=timeout, context=_ssl_context()) as resp:
             data = json.loads(resp.read().decode("utf-8"))
             return data if isinstance(data, dict) else None
     except Exception:
         return None
+
+
+def _is_ancestor(git_root: Path, remote_sha: str) -> bool:
+    if not shutil.which("git"):
+        return False
+    try:
+        anc = subprocess.run(
+            ["git", "-C", str(git_root), "merge-base", "--is-ancestor", remote_sha, "HEAD"],
+            capture_output=True,
+            timeout=3,
+            check=False,
+        )
+        return anc.returncode == 0
+    except Exception:
+        return False
+
+
+def _git_remote_head_sha(git_root: Path, timeout: float = 8.0) -> str:
+    """Query origin/main via git ls-remote (works for private repos and avoids API rate limits)."""
+    if not shutil.which("git"):
+        return ""
+    try:
+        res = subprocess.run(
+            ["git", "-C", str(git_root), "ls-remote", "origin", "refs/heads/main"],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            first_line = res.stdout.strip().splitlines()[0]
+            sha = first_line.split()[0].strip()
+            if len(sha) >= 7:
+                return sha
+    except Exception:
+        pass
+    return ""
 
 
 def _parse_iso_ts(raw: str) -> float:
@@ -145,6 +200,25 @@ def check_for_updates(
     # 2. Check main branch head commit
     commit_data = _fetch_json(f"https://api.github.com/repos/{repo}/commits/main", timeout=timeout)
     if not commit_data or not commit_data.get("sha"):
+        # Fallback for private repos or GitHub REST API rate limits when running inside a git clone
+        if git_root is not None:
+            remote_sha = _git_remote_head_sha(git_root, timeout=max(timeout, 8.0))
+            if remote_sha:
+                short_sha = remote_sha[:7]
+                is_newer = bool(local_sha and local_sha != remote_sha and not _is_ancestor(git_root, remote_sha))
+                return UpdateInfo(
+                    available=is_newer,
+                    remote_id=remote_sha,
+                    short_id=short_sha,
+                    title=f"DropSort update ({short_sha})" if is_newer else "Up to date",
+                    summary=(
+                        "New changes pushed to GitHub — click Update now to install."
+                        if is_newer
+                        else f"Up to date ({short_sha})"
+                    ),
+                    download_url=f"https://github.com/{repo}/archive/refs/heads/main.zip",
+                    source="git",
+                )
         if rel_data is not None:
             return UpdateInfo(
                 available=False,
@@ -170,24 +244,14 @@ def check_for_updates(
         if local_sha != remote_sha:
             is_newer = True
             # If running from a git clone that is ahead of origin/main, don't flag as needing update
-            if git_root is not None and shutil.which("git"):
-                try:
-                    anc = subprocess.run(
-                        ["git", "-C", str(git_root), "merge-base", "--is-ancestor", remote_sha, "HEAD"],
-                        capture_output=True,
-                        timeout=3,
-                        check=False,
-                    )
-                    if anc.returncode == 0:
-                        is_newer = False
-                except Exception:
-                    pass
+            if git_root is not None and _is_ancestor(git_root, remote_sha):
+                is_newer = False
     else:
         # Fresh ZIP install without .git or .dropsort_update_sha: compare commit date vs local code mtime
         init_file = project_root / "dropsort" / "__init__.py"
         local_mtime = init_file.stat().st_mtime if init_file.exists() else 0.0
         remote_ts = _parse_iso_ts(published_at)
-        is_newer = remote_ts > (local_mtime + 120.0) if (remote_ts and local_mtime) else False
+        is_newer = remote_ts > local_mtime if (remote_ts and local_mtime) else False
 
     return UpdateInfo(
         available=is_newer,
@@ -325,7 +389,7 @@ def apply_in_place_update(
                 headers={"User-Agent": f"DropSort/{__version__}"},
                 method="GET",
             )
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with urllib.request.urlopen(req, timeout=timeout, context=_ssl_context()) as resp:
                 zip_path.write_bytes(resp.read())
 
             if progress_cb:

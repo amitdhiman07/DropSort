@@ -2167,7 +2167,22 @@ def test_github_update_check_notification_and_inplace_apply(tmp_path: Path) -> N
     assert up_to_date is not None
     assert up_to_date.available is False
 
-    # 4. MainWindow notification, Settings UI controls, and preference persistence
+    # 3b. Private-repo / API-rate-limit git ls-remote fallback when _fetch_json returns None
+    git_proj = tmp_path / "GitCloneProj"
+    (git_proj / "dropsort").mkdir(parents=True)
+    with (
+        patch.object(updater, "get_local_revision", return_value=("111111111111", git_proj)),
+        patch.object(updater, "_fetch_json", return_value=None),
+        patch.object(updater, "_git_remote_head_sha", return_value="cafebabe9876543210"),
+        patch.object(updater, "_is_ancestor", return_value=False),
+    ):
+        git_info = updater.check_for_updates(git_proj, current_version="0.1.0")
+    assert git_info is not None
+    assert git_info.available is True
+    assert git_info.source == "git"
+    assert git_info.short_id == "cafebab"
+
+    # 4. MainWindow notification, Settings UI controls, periodic timer & tray action
     dl = tmp_path / "Downloads"
     dl.mkdir()
     cfg = DropSortConfig(
@@ -2180,6 +2195,7 @@ def test_github_update_check_notification_and_inplace_apply(tmp_path: Path) -> N
     store = HistoryStore(tmp_path / "upd_ui.db")
     app = QApplication.instance() or QApplication([])
     win = DropSortMainWindow(cfg, store, skip_splash=True)
+    assert win._update_check_timer.isActive()
     with patch.object(DropSortConfig, "config_path", return_value=tmp_path / "update_ui_cfg.json"):
         win.sw_auto_updates.setChecked(True)
         win._save_settings(toast_text="Update preference saved")
@@ -2189,13 +2205,17 @@ def test_github_update_check_notification_and_inplace_apply(tmp_path: Path) -> N
         assert win._pending_update == branch_info
         assert "deadbee" in win.update_status_lbl.text()
         assert not win.install_update_btn.isHidden()
+        assert win.tray_install_upd_act.isVisible()
+        assert "deadbee" in win.tray_install_upd_act.text()
         assert win.config.last_notified_update == remote_sha
         assert win.popup_widget.isVisible()
+        assert win.popup_widget._persistent is True
         assert win.popup_widget.action_btn.text() == "Update now"
 
         win._on_update_check_finished(False, up_to_date)
         assert win._pending_update is None
         assert win.install_update_btn.isHidden()
+        assert not win.tray_install_upd_act.isVisible()
         assert "Up to date" in win.update_status_lbl.text()
 
     win._quitting = True
