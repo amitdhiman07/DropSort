@@ -262,7 +262,7 @@ class DropSortMainWindow(QMainWindow):
 
         self.onboarding_view = OnboardingView(
             self.palette,
-            self.config.watch_dirs,
+            self.config.watch_dirs if self.config.onboarding_completed else [],
             initial_name=self.config.user_name,
             initial_avatar=self.config.user_avatar,
             initial_consent=self.config.privacy_consent_accepted,

@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Callable, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 from PySide6.QtCore import (
     QEasingCurve,
+    QPointF,
     QRectF,
     Qt,
     QThread,
@@ -14,7 +15,17 @@ from PySide6.QtCore import (
     QVariantAnimation,
     Signal,
 )
-from PySide6.QtGui import QColor, QMouseEvent, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtGui import (
+    QColor,
+    QFont,
+    QFontMetrics,
+    QLinearGradient,
+    QMouseEvent,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPixmap,
+)
 from PySide6.QtWidgets import (
     QFileDialog,
     QFrame,
@@ -206,8 +217,43 @@ class _FolderProbeWorker(QThread):
         self.finished_counts.emit(results)
 
 
+_FOLDER_PALETTES: Tuple[Tuple[str, str, str], ...] = (
+    ("#3B82F6", "#60A5FA", "#1D4ED8"),  # Royal Blue (Downloads)
+    ("#7C3AED", "#9D7BFF", "#5B3BE8"),  # Glossy Violet (Desktop)
+    ("#059669", "#34D399", "#047857"),  # Emerald (Documents)
+    ("#D97706", "#FBBF24", "#EA580C"),  # Sunset Amber (Pictures)
+    ("#0E8A9C", "#22D3EE", "#0284C7"),  # Cyan Teal
+    ("#E11D48", "#FB7185", "#BE123C"),  # Rose
+)
+
+
+def _lerp_color(c0: QColor, c1: QColor, t: float) -> QColor:
+    clamped = max(0.0, min(1.0, float(t)))
+    return QColor(
+        int(c0.red() + (c1.red() - c0.red()) * clamped),
+        int(c0.green() + (c1.green() - c0.green()) * clamped),
+        int(c0.blue() + (c1.blue() - c0.blue()) * clamped),
+        int(c0.alpha() + (c1.alpha() - c0.alpha()) * clamped),
+    )
+
+
+def _folder_accent_for(label: str, path: Path) -> Tuple[QColor, QColor, QColor]:
+    low = label.lower()
+    if "download" in low:
+        b, t, bot = _FOLDER_PALETTES[0]
+    elif "desktop" in low:
+        b, t, bot = _FOLDER_PALETTES[1]
+    elif "document" in low:
+        b, t, bot = _FOLDER_PALETTES[2]
+    elif "picture" in low or "photo" in low or "image" in low:
+        b, t, bot = _FOLDER_PALETTES[3]
+    else:
+        b, t, bot = _FOLDER_PALETTES[4 + (abs(hash(str(path))) % 2)]
+    return QColor(b), QColor(t), QColor(bot)
+
+
 class _FolderOptionRow(QFrame):
-    """Clean selectable folder card for Desktop, Downloads, Documents, etc."""
+    """Interactive 3D glossy folder card: gray unselected -> colorful animated with item-driven doc stack."""
 
     changed = Signal()
 
@@ -222,61 +268,99 @@ class _FolderOptionRow(QFrame):
         super().__init__()
         self.label = label
         self.path = path
+        self.item_count = max(0, int(item_count))
         self.palette = palette
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-
-        lay = QHBoxLayout(self)
-        lay.setContentsMargins(16, 12, 16, 12)
-        lay.setSpacing(12)
+        self.setFixedHeight(148)
+        self.setMinimumWidth(220)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
 
         self.checkbox = ModernCheckBox(checked, palette)
-        self.checkbox.toggled.connect(lambda _: (self._update_style(), self.changed.emit()))
-        lay.addWidget(self.checkbox)
+        self.checkbox.setParent(self)
+        self.checkbox.hide()
+        self.checkbox.toggled.connect(self._on_checkbox_toggled)
+        self.changed.connect(self._sync_anim_from_checkbox)
 
-        text_col = QVBoxLayout()
-        text_col.setSpacing(2)
-        self._title = QLabel(label)
-        self._path_lbl = QLabel(str(path))
-        self._path_lbl.setMinimumWidth(120)
-        self._path_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        text_col.addWidget(self._title)
-        text_col.addWidget(self._path_lbl)
-        lay.addLayout(text_col, stretch=1)
+        self._color_t = 1.0 if checked else 0.0
+        self._target_color_t = self._color_t
+        self._hover_t = 0.0
 
-        count_text = f"{item_count} item(s)" if path.exists() else "Will create"
-        self._count_lbl = QLabel(count_text)
-        self._count_lbl.setMinimumWidth(75)
-        self._count_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        lay.addWidget(self._count_lbl)
+        self._color_anim = QVariantAnimation(self)
+        self._color_anim.setDuration(320)
+        self._color_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._color_anim.valueChanged.connect(self._on_color_tick)
 
-        self._update_style()
+        self._hover_anim = QVariantAnimation(self)
+        self._hover_anim.setDuration(180)
+        self._hover_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._hover_anim.valueChanged.connect(self._on_hover_tick)
+
+        self.setToolTip(f"{label} ({path}) — {self._count_text()}")
+
+    def visible_doc_count(self) -> int:
+        if self.item_count <= 0:
+            return 0
+        return min(5, self.item_count)
+
+    def _count_text(self) -> str:
+        if not self.path.exists():
+            return "Will create"
+        noun = "item" if self.item_count == 1 else "items"
+        return f"{self.item_count} {noun}"
+
+    def _short_path_text(self) -> str:
+        try:
+            home = Path.home()
+            if self.path == home or home in self.path.parents:
+                return f"~/{self.path.relative_to(home).as_posix()}"
+        except Exception:
+            pass
+        return str(self.path)
+
+    def _on_color_tick(self, val) -> None:
+        self._color_t = float(val)
+        self.update()
+
+    def _on_hover_tick(self, val) -> None:
+        self._hover_t = float(val)
+        self.update()
+
+    def _animate_color(self, target: float) -> None:
+        self._target_color_t = target
+        self._color_anim.stop()
+        self._color_anim.setStartValue(self._color_t)
+        self._color_anim.setEndValue(target)
+        self._color_anim.start()
+
+    def _sync_anim_from_checkbox(self) -> None:
+        target = 1.0 if self.checkbox.isChecked() else 0.0
+        if abs(target - self._target_color_t) > 0.01:
+            self._animate_color(target)
+
+    def _on_checkbox_toggled(self, checked: bool) -> None:
+        self._animate_color(1.0 if checked else 0.0)
+        self.changed.emit()
 
     def is_selected(self) -> bool:
         return self.checkbox.isChecked()
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
-            self.checkbox.setChecked(not self.checkbox.isChecked())
-            self._update_style()
+            new_val = not self.checkbox.isChecked()
+            self.checkbox.setChecked(new_val)
+            self._animate_color(1.0 if new_val else 0.0)
             self.changed.emit()
         super().mouseReleaseEvent(event)
 
     def _update_style(self, hovered: bool = False) -> None:
-        sel = self.checkbox.isChecked()
-        border = "#1680FB" if (sel or hovered) else self.palette.border
-        bg = self.palette.bg_pill_active if sel else (self.palette.bg_hover if hovered else self.palette.bg_surface)
-        self.setStyleSheet(
-            f"QFrame {{ background-color: {bg}; border: 1.5px solid {border}; border-radius: 14px; }}"
-        )
-        self._title.setStyleSheet(
-            f"color: {self.palette.text_primary}; font-size: 14px; font-weight: 600; background: transparent; border: none;"
-        )
-        self._path_lbl.setStyleSheet(
-            f"color: {self.palette.text_muted}; font-size: 11.5px; background: transparent; border: none;"
-        )
-        self._count_lbl.setStyleSheet(
-            f"color: {self.palette.text_secondary}; font-size: 12px; font-weight: 500; background: transparent; border: none;"
-        )
+        target = 1.0 if hovered else 0.0
+        self._hover_anim.stop()
+        self._hover_anim.setStartValue(self._hover_t)
+        self._hover_anim.setEndValue(target)
+        self._hover_anim.start()
+        self._sync_anim_from_checkbox()
+        self.update()
 
     def enterEvent(self, event) -> None:  # noqa: N802
         self._update_style(hovered=True)
@@ -285,6 +369,181 @@ class _FolderOptionRow(QFrame):
     def leaveEvent(self, event) -> None:  # noqa: N802
         self._update_style(hovered=False)
         super().leaveEvent(event)
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        dark = self.palette.name == "dark"
+        t = self._color_t
+        ht = self._hover_t
+
+        box = QRectF(self.rect()).adjusted(6.0, 10.0, -6.0, -6.0)
+        left, top, right, bottom = box.left(), box.top(), box.right(), box.bottom()
+        w = box.width()
+        tab_w = min(98.0, w * 0.37)
+        tab_h = 13.0
+        r = 14.0
+
+        # Folder gray vs colorful stops
+        gray_back = QColor("#2D3340") if dark else QColor("#B9C2CF")
+        gray_top = QColor("#3A4252") if dark else QColor("#DCE2EA")
+        gray_bot = QColor("#272C37") if dark else QColor("#C1CAD6")
+
+        col_back, col_top, col_bot = _folder_accent_for(self.label, self.path)
+        back_col = _lerp_color(gray_back, col_back, t)
+        flap_top_col = _lerp_color(gray_top, col_top, t)
+        flap_bot_col = _lerp_color(gray_bot, col_bot, t)
+
+        # Soft ambient drop shadow
+        sh_alpha = int((14 + 16 * t + 10 * ht) if not dark else (22 + 20 * t + 10 * ht))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(0, 0, 0, sh_alpha))
+        p.drawRoundedRect(QRectF(left + 2.0, top + tab_h + 5.0, w - 4.0, box.height() - tab_h), r, r)
+
+        # 1. Folder back plate with smooth rounded tab
+        back_path = QPainterPath()
+        shoulder_top = top + tab_h
+        back_path.moveTo(left + r, top)
+        back_path.lineTo(left + tab_w - 14.0, top)
+        back_path.cubicTo(
+            left + tab_w - 4.0,
+            top,
+            left + tab_w,
+            shoulder_top,
+            left + tab_w + 12.0,
+            shoulder_top,
+        )
+        back_path.lineTo(right - r, shoulder_top)
+        back_path.arcTo(QRectF(right - 2 * r, shoulder_top, 2 * r, 2 * r), 90.0, -90.0)
+        back_path.lineTo(right, bottom - r)
+        back_path.arcTo(QRectF(right - 2 * r, bottom - 2 * r, 2 * r, 2 * r), 0.0, -90.0)
+        back_path.lineTo(left + r, bottom)
+        back_path.arcTo(QRectF(left, bottom - 2 * r, 2 * r, 2 * r), 270.0, -90.0)
+        back_path.lineTo(left, top + r)
+        back_path.arcTo(QRectF(left, top, 2 * r, 2 * r), 180.0, -90.0)
+        back_path.closeSubpath()
+
+        p.setBrush(back_col)
+        p.drawPath(back_path)
+
+        # 2. Fanned document sheets inside folder based on item_count
+        pocket_top = shoulder_top + 19.0
+        doc_n = self.visible_doc_count()
+        if doc_n > 0:
+            p.save()
+            # Clip documents cleanly above the bottom of the folder and within horizontal pocket
+            inner_clip = QPainterPath()
+            inner_clip.addRoundedRect(QRectF(left + 8.0, top + 2.0, w - 16.0, bottom - top - 4.0), 10.0, 10.0)
+            p.setClipPath(inner_clip)
+
+            lift = 4.5 * t + 3.0 * ht
+            sheet_w = min(132.0, w * 0.56)
+            sheet_h = 46.0
+            cx_docs = left + w * 0.50
+
+            for i in range(doc_n):
+                frac = (i / max(1, doc_n - 1)) - 0.5 if doc_n > 1 else 0.0
+                angle = frac * (13.0 + 3.0 * t + 2.0 * ht) - 3.0
+                dx = frac * (24.0 + 6.0 * doc_n)
+                dy = abs(frac) * 3.5 - lift - (doc_n - 1 - i) * 1.1
+
+                p.save()
+                p.translate(cx_docs + dx, pocket_top + 4.0 + dy)
+                p.rotate(angle)
+                doc_rect = QRectF(-sheet_w * 0.5, -20.0, sheet_w, sheet_h)
+                sheet_col = QColor("#E5E7EB") if (dark and t < 0.3) else QColor("#FFFFFF")
+                sheet_tint = sheet_col.darker(100 + (doc_n - 1 - i) * 3)
+                p.setBrush(sheet_tint)
+                p.setPen(QPen(QColor(15, 23, 42, 34), 0.9))
+                p.drawRoundedRect(doc_rect, 8.0, 8.0)
+                p.restore()
+            p.restore()
+
+        # 3. Glossy front pocket flap
+        flap_rect = QRectF(left, pocket_top, w, bottom - pocket_top)
+        flap_path = QPainterPath()
+        flap_path.addRoundedRect(flap_rect, r, r)
+
+        flap_grad = QLinearGradient(flap_rect.topLeft(), flap_rect.bottomRight())
+        flap_grad.setColorAt(0.0, flap_top_col)
+        flap_grad.setColorAt(1.0, flap_bot_col)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(flap_grad)
+        p.drawPath(flap_path)
+
+        # Diagonal specular gloss reflection across front flap
+        p.save()
+        p.setClipPath(flap_path)
+        sheen = QPainterPath()
+        sheen.moveTo(left + w * 0.25, bottom)
+        sheen.lineTo(left + w * 0.68, pocket_top)
+        sheen.lineTo(right, pocket_top)
+        sheen.lineTo(right - w * 0.14, bottom)
+        sheen.closeSubpath()
+        p.setBrush(QColor(255, 255, 255, int(20 + 26 * t)))
+        p.drawPath(sheen)
+        p.restore()
+
+        # Crisp top edge rim
+        rim_col = QColor(255, 255, 255, int(65 + 75 * t) if not dark else int(35 + 65 * t))
+        p.setPen(QPen(rim_col, 1.1))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawPath(flap_path)
+
+        # 4. Typography & select indicator on front pocket
+        gray_title = QColor("#E2E8F0") if dark else QColor("#1F2937")
+        gray_sub = QColor("#94A3B8") if dark else QColor("#4B5563")
+        title_col = _lerp_color(gray_title, QColor("#FFFFFF"), t)
+        sub_col = _lerp_color(gray_sub, QColor(255, 255, 255, 225), t)
+        meta_col = _lerp_color(gray_sub, QColor(255, 255, 255, 195), t)
+
+        pad_x = left + 16.0
+        # Top-right circular selection badge
+        badge_cx = right - 22.0
+        badge_cy = pocket_top + 20.0
+        if t > 0.08:
+            chk_bg = _lerp_color(QColor(255, 255, 255, 0), QColor(255, 255, 255, 235), t)
+            p.setBrush(chk_bg)
+            p.setPen(QPen(QColor(255, 255, 255, int(140 + 115 * t)), 1.4))
+            p.drawEllipse(QPointF(badge_cx, badge_cy), 9.0, 9.0)
+            if t > 0.35:
+                chk_pen = QPen(col_back, 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+                p.setPen(chk_pen)
+                chk = QPainterPath()
+                chk.moveTo(badge_cx - 3.6, badge_cy + 0.3)
+                chk.lineTo(badge_cx - 1.0, badge_cy + 3.0)
+                chk.lineTo(badge_cx + 4.0, badge_cy - 2.6)
+                p.drawPath(chk)
+        else:
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.setPen(QPen(QColor(255, 255, 255, 110) if dark else QColor(75, 85, 99, 120), 1.4))
+            p.drawEllipse(QPointF(badge_cx, badge_cy), 9.0, 9.0)
+
+        title_font = QFont(self.font())
+        title_font.setPointSize(14)
+        title_font.setBold(True)
+        p.setFont(title_font)
+        p.setPen(title_col)
+        fm_t = QFontMetrics(title_font)
+        elided_title = fm_t.elidedText(self.label, Qt.TextElideMode.ElideRight, int(w - 56))
+        p.drawText(QRectF(pad_x, pocket_top + 11.0, w - 56.0, 22.0), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, elided_title)
+
+        sub_font = QFont(self.font())
+        sub_font.setPointSize(11)
+        sub_font.setWeight(QFont.Weight.Medium)
+        p.setFont(sub_font)
+        p.setPen(sub_col)
+        p.drawText(QRectF(pad_x, pocket_top + 32.0, w - 36.0, 18.0), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, self._count_text())
+
+        meta_font = QFont(self.font())
+        meta_font.setPointSize(10)
+        p.setFont(meta_font)
+        p.setPen(meta_col)
+        fm_m = QFontMetrics(meta_font)
+        elided_path = fm_m.elidedText(self._short_path_text(), Qt.TextElideMode.ElideMiddle, int(w - 32))
+        p.drawText(QRectF(pad_x, bottom - 24.0, w - 32.0, 16.0), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, elided_path)
+        p.end()
 
 
 class OnboardingView(QWidget):
@@ -591,7 +850,7 @@ class OnboardingView(QWidget):
         outer.setSpacing(0)
 
         container = QWidget()
-        container.setFixedWidth(560)
+        container.setFixedWidth(620)
         lay = QVBoxLayout(container)
         lay.setContentsMargins(0, 8, 0, 8)
         lay.setSpacing(10)
@@ -611,13 +870,14 @@ class OnboardingView(QWidget):
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        scroll.setMinimumHeight(250)
-        scroll.setMaximumHeight(320)
+        scroll.setMinimumHeight(315)
+        scroll.setMaximumHeight(370)
         list_holder = QWidget()
         list_holder.setObjectName("ScrollContainer")
-        self.folder_list_lay = QVBoxLayout(list_holder)
-        self.folder_list_lay.setContentsMargins(0, 4, 0, 4)
-        self.folder_list_lay.setSpacing(8)
+        self.folder_list_lay = QGridLayout(list_holder)
+        self.folder_list_lay.setContentsMargins(2, 6, 2, 6)
+        self.folder_list_lay.setHorizontalSpacing(14)
+        self.folder_list_lay.setVerticalSpacing(14)
         scroll.setWidget(list_holder)
         lay.addWidget(scroll)
         lay.addSpacing(8)
@@ -711,12 +971,12 @@ class OnboardingView(QWidget):
                 w.deleteLater()
         self._folder_rows.clear()
 
-        for label, path, count in results:
-            checked = str(path) in self.initial_dirs or (not self.initial_dirs and label == "Downloads")
+        for idx, (label, path, count) in enumerate(results):
+            checked = str(path) in self.initial_dirs
             row = _FolderOptionRow(label, path, count, checked, self.palette)
             row.changed.connect(self._sync_finish_state)
             self._folder_rows.append(row)
-            self.folder_list_lay.addWidget(row)
+            self.folder_list_lay.addWidget(row, idx // 2, idx % 2)
         self._sync_finish_state()
 
     def _add_custom_folder(self) -> None:
@@ -735,8 +995,9 @@ class OnboardingView(QWidget):
             count = sum(1 for e in p.iterdir() if not e.is_dir() and not e.name.startswith("."))
         row = _FolderOptionRow(p.name, p, count, True, self.palette)
         row.changed.connect(self._sync_finish_state)
+        idx = len(self._folder_rows)
         self._folder_rows.append(row)
-        self.folder_list_lay.addWidget(row)
+        self.folder_list_lay.addWidget(row, idx // 2, idx % 2)
         self._sync_finish_state()
 
     def _sync_finish_state(self) -> None:

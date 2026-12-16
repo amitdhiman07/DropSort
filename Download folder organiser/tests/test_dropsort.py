@@ -2681,19 +2681,25 @@ def test_onboarding_requires_name_and_at_least_one_folder(tmp_path: Path) -> Non
             view._on_profile_continue()
             probe.assert_called_once()
 
-        # At least one folder is required
+        # Initially all folders start unselected (gray) and require explicit selection
         done = []
         view.completed.connect(done.append)
-        view._populate_folder_rows([("Downloads", dl, 0), ("Desktop", tmp_path / "Desktop", 0)])
-        assert view.finish_btn.isEnabled()  # Downloads pre-selected
-        for row in view._folder_rows:
-            row.checkbox.setChecked(False)
-            row.changed.emit()
+        view._populate_folder_rows(
+            [("Downloads", dl, 5), ("Desktop", tmp_path / "Desktop", 2), ("Documents", tmp_path / "Docs", 0)]
+        )
+        assert all(not row.is_selected() and row._color_t == 0.0 for row in view._folder_rows)
+        assert view._folder_rows[0].visible_doc_count() == 5
+        assert view._folder_rows[1].visible_doc_count() == 2
+        assert view._folder_rows[2].visible_doc_count() == 0
+        assert not view._folder_rows[0].grab().isNull()
         assert not view.finish_btn.isEnabled()
         view._finish_selection()
         assert done == []  # no silent fallback to the first folder
+
+        # Selecting a folder starts the smooth gray -> colorful animation and enables Start Organizing
         view._folder_rows[1].checkbox.setChecked(True)
         view._folder_rows[1].changed.emit()
+        assert view._folder_rows[1]._target_color_t == 1.0
         assert view.finish_btn.isEnabled()
         view._finish_selection()
         assert done == [[str(tmp_path / "Desktop")]]
