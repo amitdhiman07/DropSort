@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
     QGraphicsDropShadowEffect,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QPushButton,
     QVBoxLayout,
     QWidget,
@@ -37,6 +38,7 @@ class ConfirmDialog(QDialog):
         detail_pill: str = "",
         tone: str = "info",  # "info", "success", "warning"
         show_cancel: bool = True,
+        input_placeholder: str = "",
     ) -> None:
         super().__init__(parent)
         self.palette = palette
@@ -108,6 +110,18 @@ class ConfirmDialog(QDialog):
                 "padding: 8px 12px; font-size: 12px; font-weight: 500;"
             )
             lay.addWidget(pill)
+
+        self.line_edit: Optional[QLineEdit] = None
+        if input_placeholder:
+            self.line_edit = QLineEdit()
+            self.line_edit.setPlaceholderText(input_placeholder)
+            self.line_edit.setStyleSheet(
+                f"QLineEdit {{ background-color: {palette.bg_surface_alt}; color: {palette.text_primary}; "
+                f"border: 1px solid {palette.border}; border-radius: 10px; padding: 8px 12px; font-size: 13px; }} "
+                f"QLineEdit:focus {{ border-color: {palette.accent}; }}"
+            )
+            self.line_edit.returnPressed.connect(self.accept)
+            lay.addWidget(self.line_edit)
 
         lay.addSpacing(4)
 
@@ -201,3 +215,32 @@ class ConfirmDialog(QDialog):
             show_cancel=False,
         )
         dlg.exec()
+
+    @classmethod
+    def prompt_text(
+        cls,
+        parent: Optional[QWidget],
+        palette: Palette,
+        title: str,
+        message: str,
+        placeholder: str = "Folder name",
+        confirm_text: str = "Create",
+        cancel_text: str = "Cancel",
+    ) -> Optional[str]:
+        """Prompt for a short single-line text value using a themed modal dialog."""
+        dlg = cls(
+            parent=parent,
+            palette=palette,
+            title=title,
+            message=message,
+            confirm_text=confirm_text,
+            cancel_text=cancel_text,
+            tone="info",
+            show_cancel=True,
+            input_placeholder=placeholder,
+        )
+        if dlg.line_edit is not None:
+            dlg.line_edit.setFocus()
+        if dlg.exec() == QDialog.DialogCode.Accepted and dlg.line_edit is not None:
+            return dlg.line_edit.text().strip()
+        return None

@@ -656,11 +656,11 @@ def test_phase1_to_3_ui_controls(tmp_path: Path) -> None:
         assert win.sidebar.width() == 68
         assert win.nav_buttons[0].text() == ""
         assert win.nav_buttons[0].width() == 40
-        assert win.fab_btn.width() == 40
+        assert not win.sidebar.isAncestorOf(win.fab_btn)
+        assert win.fab_btn.width() >= 140
         assert "Latest" in win.nav_buttons[0].toolTip()
         collapsed_tiles = [
             win.sidebar_toggle_btn,
-            win.fab_btn,
             *win.nav_buttons,
             win.side_add_btn,
             *(
@@ -1797,8 +1797,28 @@ def test_audit_polish_health_analytics_rules_tester_and_flow_chips(tmp_path: Pat
     store = HistoryStore(db_path=tmp_path / "audit_polish.db")
     win = DropSortMainWindow(cfg, store, skip_splash=True)
 
-    # Latest category chips include Code & Data inside FlowLayout
-    assert "Code & Data" in win.chip_buttons
+    # Latest category filter shows 6 primary chips + More > dropdown including overflow & custom folders
+    assert list(win.chip_buttons.keys()) == [
+        "All",
+        "Screenshots",
+        "Images",
+        "PDFs",
+        "Documents",
+        "Archives",
+    ]
+    (dl / "Tax 2026").mkdir()
+    win._populate_more_chips_menu()
+    menu_data = [act.data() for act in win.more_chips_menu.actions() if act.data()]
+    assert "Code & Data" in menu_data
+    assert "Tax 2026" in menu_data
+    assert "Music" not in menu_data
+    assert "Tax 2026" in [t[0] for t in win._move_targets()]
+    win._select_category_filter("Tax 2026")
+    assert win.more_chips_btn.property("active") == "true"
+    assert "Tax 2026" in win.more_chips_btn.text()
+    win._select_category_filter("All")
+    assert win.more_chips_btn.property("active") == "false"
+    assert win.more_chips_btn.text() == "More ›"
 
     # Live Rules filename tester updates label without touching disk
     win.rule_test_filename_input.setText("acme_invoice.pdf")

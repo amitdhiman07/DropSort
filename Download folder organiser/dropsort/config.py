@@ -339,6 +339,7 @@ class DropSortConfig:
         """Return folder names created inside watch_dir that the watcher must never re-sort."""
         names = [self.screenshots_folder, self.pdfs_folder]
         names.extend(self.category_extensions.keys())
+        names.extend(self.custom_keyword_rules.keys())
         if self.use_extension_registry:
             try:
                 from dropsort.extension_registry import get_extension_registry

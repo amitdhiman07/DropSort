@@ -45,7 +45,7 @@ from PySide6.QtWidgets import (
 
 from dropsort import __app_name__, __version__
 from dropsort.classifier import preview_filename_route, suggest_keyword_from_filename
-from dropsort.config import DropSortConfig
+from dropsort.config import DEFAULT_CATEGORY_EXTENSIONS, DropSortConfig
 from dropsort.extension_registry import evaluate_protection, get_extension_registry, resolve_extension
 from dropsort.organizer import MovePlan, Organizer
 from dropsort.pdf_analyzer import classify_pdf, test_ollama_connection
@@ -89,7 +89,6 @@ from dropsort.ui.pages import build_rules_page, build_settings_page
 from dropsort.ui.popup_widget import AvatarNotificationWidget
 from dropsort.ui.theme import build_stylesheet, get_palette
 from dropsort.ui.widgets import (
-    FlowLayout,
     GoogleSearchBar,
     HintBadgeButton,
     MaterialSwitch,
@@ -321,19 +320,7 @@ class DropSortMainWindow(QMainWindow):
         self.sidebar_toggle_btn.clicked.connect(self._toggle_sidebar)
         self.brand_row.addWidget(self.sidebar_toggle_btn)
         side.addLayout(self.brand_row)
-
-        self.fab_btn = PrimaryActionButton("Organize now", "organize", self.palette)
-        self.fab_btn.setToolTip("Organize pending files across all watched folders")
-        self.fab_btn.setProperty("hover_label", "Organize now")
-        self.fab_btn.installEventFilter(self)
-        self.fab_btn.clicked.connect(self._organize_now)
-        side.addWidget(self.fab_btn)
-        side.addSpacing(10)
-        # Shown only when collapsed: separates the action button from the nav icons
-        self.div_fab = QFrame()
-        self.div_fab.setObjectName("SidebarDivider")
-        self.div_fab.setVisible(self._sidebar_collapsed)
-        side.addWidget(self.div_fab)
+        side.addSpacing(4)
 
         self.views_heading = QLabel("MENU")
         self.views_heading.setObjectName("SidebarHeading")
@@ -564,6 +551,13 @@ class DropSortMainWindow(QMainWindow):
         self.open_dl_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.open_dl_btn.clicked.connect(self._open_active_folder)
         hdr.addWidget(self.open_dl_btn)
+
+        self.fab_btn = PrimaryActionButton("Organize now", "organize", self.palette)
+        self.fab_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.fab_btn.setFixedWidth(154)
+        self.fab_btn.setToolTip("Organize pending files across all watched folders")
+        self.fab_btn.clicked.connect(self._organize_now)
+        hdr.addWidget(self.fab_btn)
         main_layout.addLayout(hdr)
 
         # Stacked Pages (animated)
@@ -618,47 +612,43 @@ class DropSortMainWindow(QMainWindow):
         chips_bar = QHBoxLayout()
         chips_bar.setContentsMargins(0, 0, 0, 0)
         chips_bar.setSpacing(8)
-        chips_row = FlowLayout(spacing=7)
+        self.chips_row = QHBoxLayout()
+        self.chips_row.setContentsMargins(0, 0, 0, 0)
+        self.chips_row.setSpacing(7)
         self.chip_buttons: Dict[str, QPushButton] = {}
-        categories = [
-            "All",
-            self.config.screenshots_folder,
-            "Images",
-            self.config.pdfs_folder,
-            "Documents",
-            "Music & Audio",
-            "Videos",
-            "Archives",
-            "Tools & Installers",
-            "Emails",
-            "Code & Data",
-            "Design & Creative",
-            "Fonts",
-            "eBooks & Publications",
-            "Web Files",
-        ]
-        for cat in categories:
+        for cat in self._primary_chip_categories():
             btn = QPushButton(cat.replace("&", "&&"))
             btn.setObjectName("ChipBtn")
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.clicked.connect(lambda checked=False, c=cat: self._select_category_filter(c))
-            chips_row.addWidget(btn)
+            self.chips_row.addWidget(btn)
             self.chip_buttons[cat] = btn
-        chips_bar.addLayout(chips_row, stretch=1)
+        chips_bar.addLayout(self.chips_row)
+
+        self.more_chips_menu = QMenu(self)
+        self.more_chips_menu.aboutToShow.connect(self._populate_more_chips_menu)
+        self.more_chips_btn = QPushButton("More ›")
+        self.more_chips_btn.setObjectName("ChipBtn")
+        self.more_chips_btn.setProperty("active", "false")
+        self.more_chips_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.more_chips_btn.setToolTip("Show more folders & create a new folder")
+        self.more_chips_btn.clicked.connect(self._open_more_chips_menu)
+        chips_bar.addWidget(self.more_chips_btn)
+        chips_bar.addStretch(1)
 
         self.latest_view_feed_btn = QPushButton("Feed")
         self.latest_view_feed_btn.setObjectName("ChipBtn")
         self.latest_view_feed_btn.setProperty("active", "true")
         self.latest_view_feed_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.latest_view_feed_btn.clicked.connect(lambda: self._set_latest_view_mode("feed"))
-        chips_bar.addWidget(self.latest_view_feed_btn, alignment=Qt.AlignmentFlag.AlignTop)
+        chips_bar.addWidget(self.latest_view_feed_btn, alignment=Qt.AlignmentFlag.AlignVCenter)
 
         self.latest_view_table_btn = QPushButton("Table")
         self.latest_view_table_btn.setObjectName("ChipBtn")
         self.latest_view_table_btn.setProperty("active", "false")
         self.latest_view_table_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.latest_view_table_btn.clicked.connect(lambda: self._set_latest_view_mode("table"))
-        chips_bar.addWidget(self.latest_view_table_btn, alignment=Qt.AlignmentFlag.AlignTop)
+        chips_bar.addWidget(self.latest_view_table_btn, alignment=Qt.AlignmentFlag.AlignVCenter)
         layout.addLayout(chips_bar)
 
         self.latest_sheet = QFrame()
@@ -1564,7 +1554,6 @@ class DropSortMainWindow(QMainWindow):
         self.views_heading.setVisible(not collapsed)
         self.folders_heading.setVisible(not collapsed)
         self.folders_spacer.setVisible(not collapsed)
-        self.div_fab.setVisible(collapsed)
         side_key = shortcut_label("toggle_sidebar")
         self.sidebar_toggle_btn.setToolTip(
             f"Expand sidebar ({side_key})" if collapsed else f"Collapse sidebar ({side_key})"
@@ -1591,7 +1580,6 @@ class DropSortMainWindow(QMainWindow):
             else:
                 self.folders_card_layout.setContentsMargins(6, 6, 6, 8)
 
-        self.fab_btn.set_collapsed(collapsed)
         self.side_add_btn.setProperty("collapsed", "true" if collapsed else "false")
         self.side_add_btn.style().unpolish(self.side_add_btn)
         self.side_add_btn.style().polish(self.side_add_btn)
@@ -2047,13 +2035,19 @@ class DropSortMainWindow(QMainWindow):
             ("Images", []),
             (self.config.pdfs_folder, list(self.config.pdf_rules.keys()) + [self.config.pdf_fallback_folder]),
         ]
+        seen = {t[0].lower() for t in targets}
         for cat in self.config.category_extensions.keys():
-            if cat != "Images":
+            if cat.lower() not in seen:
                 targets.append((cat, []))
+                seen.add(cat.lower())
+        custom_list, req_list, _counts = self._discover_overflow_categories()
+        for folder in custom_list + req_list:
+            if folder.lower() not in seen:
+                targets.append((folder, []))
+                seen.add(folder.lower())
         return targets
 
-    def _open_move_menu_for_record(self, record_id: int, global_pos: QPoint) -> None:
-        menu = QMenu(self)
+    def _style_popup_menu(self, menu: QMenu) -> None:
         menu_pal = menu.palette()
         menu_pal.setColor(QPalette.ColorRole.Window, QColor(self.palette.bg_surface))
         menu_pal.setColor(QPalette.ColorRole.Base, QColor(self.palette.bg_surface))
@@ -2068,6 +2062,12 @@ class DropSortMainWindow(QMainWindow):
             f"QMenu::item:selected {{ background-color: {self.palette.bg_pill_active}; color: {self.palette.text_pill_active}; }}"
         )
         menu.setStyleSheet(menu_qss)
+
+    def _open_move_menu_for_record(self, record_id: int, global_pos: QPoint) -> None:
+        menu = QMenu(self)
+        self._style_popup_menu(menu)
+        menu_pal = menu.palette()
+        menu_qss = menu.styleSheet()
         for cat_name, sub_list in self._move_targets():
             safe_cat = cat_name.replace("&", "&&")
             if sub_list:
@@ -2394,6 +2394,188 @@ class DropSortMainWindow(QMainWindow):
             btn.style().polish(btn)
         self._update_preview_badge()
 
+    def _primary_chip_categories(self) -> List[str]:
+        """Return the 6 primary filter chips displayed directly on the Latest bar."""
+        return [
+            "All",
+            self.config.screenshots_folder,
+            "Images",
+            self.config.pdfs_folder,
+            "Documents",
+            "Archives",
+        ]
+
+    def _scan_watched_custom_folders(self) -> List[str]:
+        """Discover non-system top-level folders created inside active watched directory(ies)."""
+        reg = get_extension_registry()
+        roots = (
+            [Path(self._active_folder).expanduser()]
+            if self._active_folder != "All"
+            else [Path(d).expanduser() for d in self.config.watch_dirs]
+        )
+        bundle_suffixes = (".app", ".framework", ".bundle", ".plugin", ".appex")
+        found: List[str] = []
+        seen: set = set()
+        for root in roots:
+            if not root.exists() or not root.is_dir():
+                continue
+            try:
+                children = sorted(root.iterdir(), key=lambda p: p.name.lower())
+            except OSError:
+                continue
+            for entry in children:
+                if not entry.is_dir() or entry.is_symlink():
+                    continue
+                name = entry.name
+                low = name.lower()
+                if not name or name.startswith(".") or any(low.endswith(s) for s in bundle_suffixes):
+                    continue
+                if low in reg.protected_dir_names or low in reg.project_build_dirs:
+                    continue
+                try:
+                    if any((entry / vcs).is_dir() for vcs in (".git", ".svn", ".hg")):
+                        continue
+                except OSError:
+                    continue
+                if low not in seen:
+                    seen.add(low)
+                    found.append(name)
+        return found
+
+    def _discover_overflow_categories(self) -> Tuple[List[str], List[str], Dict[str, int]]:
+        """Collect custom/newly created folders and remaining required categories for the More dropdown."""
+        reg = get_extension_registry()
+        folder_filter = "" if self._active_folder == "All" else self._active_folder
+        counts = self.store.get_category_counts(source_root=folder_filter)
+        primary = self._primary_chip_categories()
+        primary_low = {c.lower() for c in primary}
+        registry_names_low = {c.name.lower() for c in reg.categories}
+
+        custom_folders: List[str] = []
+        seen: set = set(primary_low)
+
+        def _add_custom(name: str) -> None:
+            clean = (name or "").strip()
+            low = clean.lower()
+            if not clean or low in seen:
+                return
+            seen.add(low)
+            custom_folders.append(clean)
+
+        # 1. User-defined rule folders & extension mappings
+        for name in self.config.custom_keyword_rules.keys():
+            if name.lower() not in registry_names_low:
+                _add_custom(name)
+        for dest in self.config.domain_rules.values():
+            top = (dest or "").split("/", 1)[0].strip()
+            if top and top.lower() not in registry_names_low:
+                _add_custom(top)
+        for name in self.config.category_extensions.keys():
+            if (
+                name.lower() not in registry_names_low
+                and name != self.config.other_folder
+                and (not self.config.use_extension_registry or name not in DEFAULT_CATEGORY_EXTENSIONS)
+            ):
+                _add_custom(name)
+
+        # 2. Newly created or existing folders on disk in watched folder(s)
+        for disk_name in self._scan_watched_custom_folders():
+            if disk_name.lower() not in registry_names_low:
+                _add_custom(disk_name)
+
+        # 3. Categories present in organized history not in standard registry
+        for cat_name in counts.keys():
+            if cat_name.lower() not in registry_names_low:
+                _add_custom(cat_name)
+
+        # 4. Required enabled registry categories (active/with files first, then remaining enabled)
+        enabled_candidates: List[str] = []
+        for cat in reg.categories:
+            if cat.name.lower() in seen:
+                continue
+            if self.config.is_category_enabled(cat.id) or counts.get(cat.name, 0) > 0:
+                enabled_candidates.append(cat.name)
+                seen.add(cat.name.lower())
+        for disk_name in self._scan_watched_custom_folders():
+            if disk_name.lower() not in seen:
+                enabled_candidates.append(disk_name)
+                seen.add(disk_name.lower())
+
+        enabled_candidates.sort(key=lambda n: (-counts.get(n, 0), 0 if counts.get(n, 0) > 0 else 1))
+        return custom_folders, enabled_candidates, counts
+
+    def _populate_more_chips_menu(self) -> None:
+        self.more_chips_menu.clear()
+        self._style_popup_menu(self.more_chips_menu)
+        custom_list, category_list, counts = self._discover_overflow_categories()
+
+        def _add_item(cat_name: str) -> None:
+            cnt = counts.get(cat_name, 0)
+            label = f"{cat_name}  ({cnt})" if cnt > 0 else cat_name
+            act = self.more_chips_menu.addAction(label.replace("&", "&&"))
+            act.setCheckable(True)
+            act.setChecked(cat_name == self._active_category)
+            act.setData(cat_name)
+            act.triggered.connect(lambda _c=False, c=cat_name: self._select_category_filter(c))
+
+        if custom_list:
+            for cname in custom_list:
+                _add_item(cname)
+            if category_list:
+                self.more_chips_menu.addSeparator()
+
+        for cname in category_list:
+            _add_item(cname)
+
+        self.more_chips_menu.addSeparator()
+        new_act = self.more_chips_menu.addAction("+ New Folder…")
+        new_act.triggered.connect(self._create_custom_folder_from_filter)
+
+    def _open_more_chips_menu(self) -> None:
+        pos = self.more_chips_btn.mapToGlobal(QPoint(0, self.more_chips_btn.height() + 4))
+        self.more_chips_menu.exec(pos)
+
+    def _create_custom_folder_from_filter(self) -> None:
+        raw_name = ConfirmDialog.prompt_text(
+            parent=self,
+            palette=self.palette,
+            title="New Destination Folder",
+            message="Create a new folder inside your watched directory and add it to the filter menu.",
+            placeholder="e.g. Tax 2026, Client Docs, Invoices",
+            confirm_text="Create Folder",
+        )
+        if not raw_name:
+            return
+        folder_name = raw_name.strip().replace("/", " ").replace("\\", " ").strip()
+        if not folder_name or folder_name.startswith("."):
+            ConfirmDialog.notify(
+                self,
+                self.palette,
+                "Invalid Folder Name",
+                "Please enter a standard folder name without leading dots or slashes.",
+                tone="warning",
+            )
+            return
+
+        target_root = (
+            Path(self._active_folder).expanduser()
+            if self._active_folder != "All"
+            else Path(self.config.watch_dirs[0]).expanduser()
+        )
+        try:
+            (target_root / folder_name).mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            ConfirmDialog.notify(self, self.palette, "Could Not Create Folder", str(exc), tone="warning")
+            return
+
+        if folder_name not in self.config.custom_keyword_rules:
+            self.config.custom_keyword_rules[folder_name] = []
+            self.config.save()
+        if hasattr(self, "_rule_mode") and self._rule_mode == "custom":
+            self._populate_rule_list(select_name=folder_name)
+        self._select_category_filter(folder_name)
+        self._show_toast(f"Created folder '{folder_name}'")
+
     def _select_category_filter(self, category: str) -> None:
         self._active_category = category
         self._refresh_chip_styles()
@@ -2405,6 +2587,20 @@ class DropSortMainWindow(QMainWindow):
             btn.setProperty("active", "true" if active else "false")
             btn.style().unpolish(btn)
             btn.style().polish(btn)
+        if hasattr(self, "more_chips_btn"):
+            overflow_active = self._active_category not in self.chip_buttons
+            if overflow_active:
+                lbl = self._active_category
+                short = (lbl[:16] + "…") if len(lbl) > 17 else lbl
+                self.more_chips_btn.setText(f"{short.replace('&', '&&')} ›")
+                self.more_chips_btn.setToolTip(f"Filtering by folder: {lbl}")
+                self.more_chips_btn.setProperty("active", "true")
+            else:
+                self.more_chips_btn.setText("More ›")
+                self.more_chips_btn.setToolTip("Show more folders & create a new folder")
+                self.more_chips_btn.setProperty("active", "false")
+            self.more_chips_btn.style().unpolish(self.more_chips_btn)
+            self.more_chips_btn.style().polish(self.more_chips_btn)
 
     def _select_history_status(self, status: str) -> None:
         self._history_status = status
@@ -2821,6 +3017,7 @@ class DropSortMainWindow(QMainWindow):
             self.latest_list_view.set_records(records)
             self.latest_body_stack.setCurrentIndex(0)
 
+        self._refresh_chip_styles()
         self._refresh_folder_controls()
         self._update_summary_tiles()
         self._sync_latest_table()
@@ -3106,6 +3303,7 @@ class DropSortMainWindow(QMainWindow):
         if items:
             self.rule_cat_list.setCurrentItem(items[0])
         self.new_cat_input.clear()
+        self._refresh_chip_styles()
 
     def _remove_rule_category(self) -> None:
         item = self.rule_cat_list.currentItem()
@@ -3283,6 +3481,7 @@ class DropSortMainWindow(QMainWindow):
         self.config.save()
         state = "enabled" if checked else "disabled"
         self._show_toast(f"Professional categories {state} (8 families)")
+        self._refresh_chip_styles()
         self._start_background_scan()
 
     def _add_custom_extension_rule(self) -> None:
@@ -3295,6 +3494,7 @@ class DropSortMainWindow(QMainWindow):
         self.config.save()
         self.custom_ext_input.clear()
         self._show_toast(msg)
+        self._refresh_chip_styles()
         self._start_background_scan()
 
     def _save_settings(self, toast_text: str = "Settings saved") -> None:
