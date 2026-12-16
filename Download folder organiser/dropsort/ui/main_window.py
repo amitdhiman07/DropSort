@@ -528,7 +528,10 @@ class DropSortMainWindow(QMainWindow):
         self.coffee_count_badge.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self.coffee_count_badge.setVisible(False)
         coffee_badge_lay.addWidget(self.coffee_count_badge)
-        side.addWidget(self.coffee_btn)
+        # "Buy coffee" is hidden for now; the widget is kept (not in the layout) so the
+        # support flow can return by adding it back here.
+        self.coffee_btn.setParent(self.sidebar_body)
+        self.coffee_btn.hide()
 
         side.addSpacing(6)
         self.profile_btn = QPushButton()
@@ -2885,7 +2888,7 @@ class DropSortMainWindow(QMainWindow):
             ("History", "Chronological log of batches and files DropSort organized or restored."),
             ("Analytics", "Detailed storage sorted, 14-day activity trends, PDF topics, and methods."),
             ("Rules", "Customize PDF subfolders, filename keyword rules, and file extensions."),
-            ("Settings", "Customize watched folders, destination names, Trash safety, and local AI."),
+            ("Settings", "Choose how DropSort watches, sorts, and protects your files."),
         ]
         title, sub = titles[index]
         self.page_title.setText(title)
@@ -4918,7 +4921,7 @@ class DropSortMainWindow(QMainWindow):
             if not q:
                 self.settings_search_count_lbl.setText("12 sections")
             else:
-                self.settings_search_count_lbl.setText(f"{total_matches} matching setting(s)")
+                self.settings_search_count_lbl.setText("1 result" if total_matches == 1 else f"{total_matches} results")
         cur = self.settings_stack.currentIndex() if hasattr(self, "settings_stack") else 0
         if q and matching_sections and cur not in matching_sections:
             self._switch_settings_section(matching_sections[0])
@@ -5222,19 +5225,19 @@ class DropSortMainWindow(QMainWindow):
             return
         dirs = [Path(d).expanduser() for d in self.config.watch_dirs]
         ok_dirs = sum(1 for d in dirs if d.exists() and d.is_dir())
-        self.health_folders_lbl.setText(f"Folders: {ok_dirs}/{len(dirs)} ready")
+        self.health_folders_lbl.setText(f"{ok_dirs} of {len(dirs)} available")
 
         if not self.config.start_at_login:
-            self.health_autostart_lbl.setText("Login: Off")
+            self.health_autostart_lbl.setText("Off")
         else:
             active, _ = get_autostart_status()
-            self.health_autostart_lbl.setText("Login: Active" if active else "Login: Needs repair")
+            self.health_autostart_lbl.setText("On" if active else "Not working. Use Fix in General.")
 
         indexed = self.store.get_content_index_count()
-        self.health_search_lbl.setText(f"Memory: {indexed} indexed")
+        self.health_search_lbl.setText("1 file" if indexed == 1 else f"{indexed} files")
 
         ocr_ready = bool(shutil.which("tesseract") and shutil.which("pdftoppm"))
-        self.health_ocr_lbl.setText("OCR: Ready" if ocr_ready else "OCR: Not installed")
+        self.health_ocr_lbl.setText("Ready" if ocr_ready else "Not installed")
 
         if hasattr(self, "health_diagnostics_list_layout"):
             while self.health_diagnostics_list_layout.count():

@@ -669,7 +669,6 @@ def test_phase1_to_3_ui_controls(tmp_path: Path) -> None:
                 win.sidebar_folders_layout.itemAt(i).widget()
                 for i in range(win.sidebar_folders_layout.count())
             ),
-            win.coffee_btn,
             win.profile_btn,
         ]
         for tile in collapsed_tiles:
@@ -1849,9 +1848,9 @@ def test_audit_polish_health_analytics_rules_tester_and_flow_chips(tmp_path: Pat
     assert "Destination: Music" in win.pdf_test_label.text()
 
     # Settings System Health bar shows live status
-    assert "Folders: 1/1 ready" in win.health_folders_lbl.text()
-    assert "Login: Off" in win.health_autostart_lbl.text()
-    assert "Memory: 0 indexed" in win.health_search_lbl.text()
+    assert "1 of 1 available" in win.health_folders_lbl.text()
+    assert win.health_autostart_lbl.text() == "Off"
+    assert win.health_search_lbl.text() == "0 files"
 
     win._quitting = True
     win.close()
@@ -4667,4 +4666,72 @@ def test_main_window_responsive_breakpoints(tmp_path: Path) -> None:
         win.resize(1200, 800)
         app.processEvents()
         assert win._sidebar_collapsed is True and cfg.sidebar_collapsed is True
+        win.close()
+
+
+def test_settings_sections_states_wording_and_hidden_coffee(tmp_path: Path) -> None:
+    os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QApplication
+
+    from dropsort.ui.main_window import DropSortMainWindow
+    from dropsort.ui.pages.settings_page import SETTINGS_SECTION_SPECS
+
+    app = QApplication.instance() or QApplication([])
+    dl = tmp_path / "Downloads"
+    dl.mkdir()
+    cfg = DropSortConfig(
+        watch_dirs=[str(dl)], onboarding_completed=True, auto_watch=False,
+        start_at_login=False, stability_wait_seconds=0, auto_check_updates=False,
+    )
+    with patch.object(DropSortConfig, "config_path", return_value=tmp_path / "cfg.json"):
+        win = DropSortMainWindow(cfg, HistoryStore(db_path=tmp_path / "s.db"))
+        win.resize(1200, 800)
+        win.show()
+        app.processEvents()
+
+        # "Buy coffee" is hidden from the sidebar and Settings, but still safe to save
+        assert win.coffee_btn.isHidden()
+        assert win.coffee_btn.parent() is win.sidebar_body
+        assert win.sidebar_body.layout().indexOf(win.coffee_btn) == -1
+        win._save_settings()
+
+        # Section names: clear, and "&" renders (escaped mnemonic)
+        titles = [t for _k, t, _kw in SETTINGS_SECTION_SPECS]
+        assert titles == [
+            "General", "Profile & Appearance", "Watched Folders", "Sorting", "AI & Text Recognition",
+            "Notifications", "Privacy & Safety", "Performance", "Backup & Restore",
+            "Keyboard Shortcuts", "Diagnostics", "About & Updates",
+        ]
+        btns = win.settings_nav_buttons
+        assert btns[1].text() == "Profile && Appearance"
+
+        # States: exactly one selected section, styled hover/pressed/selected/focus/disabled
+        win._switch_settings_section(3)
+        assert [b.property("active") for b in btns].count("true") == 1
+        assert btns[3].property("active") == "true"
+        css = win.styleSheet()
+        for state in (
+            "QPushButton#SubTabBtn:hover", "QPushButton#SubTabBtn:pressed",
+            'QPushButton#SubTabBtn[active="true"]', "QPushButton#SubTabBtn:focus",
+            "QPushButton#SubTabBtn:disabled",
+        ):
+            assert state in css, state
+        assert all(b.styleSheet() == "" for b in btns)  # no inline override of the theme
+        assert btns[0].focusPolicy() == Qt.FocusPolicy.TabFocus
+
+        # Search narrows sections and reports results plainly
+        win.settings_search_input.setText("quiet hours")
+        app.processEvents()
+        assert win.settings_search_count_lbl.text().endswith(("result", "results"))
+        assert btns[5].isEnabled() and not btns[0].isEnabled()
+        win.settings_search_input.setText("")
+
+        # Wording spot-checks: plain language, no internal jargon in titles
+        row_titles = [row._title.text() for row in win._setting_rows]
+        for expected in ("Sort new files automatically", "Open at login", "Theme", "Sorting mode",
+                         "Keep AI on this computer", "Reset all settings", "Software update"):
+            assert expected in row_titles, expected
+        assert not [t for t in row_titles if "SHA-256" in t or "SQLite" in t or "Obsidian" in t]
+        assert "Support DropSort" not in row_titles
         win.close()

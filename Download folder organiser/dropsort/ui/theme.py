@@ -496,6 +496,45 @@ def build_stylesheet(p: Palette) -> str:
         padding: 0px;
     }}
 
+    /* Settings section list: rest, hover, pressed, selected, keyboard focus, disabled */
+    QPushButton#SubTabBtn {{
+        text-align: left;
+        padding: 0px 12px;
+        min-height: 34px;
+        max-height: 34px;
+        border: 1px solid transparent;
+        border-radius: {p.radius_nav}px;
+        background-color: transparent;
+        color: {p.text_secondary};
+        font-size: 13px;
+        font-weight: 500;
+    }}
+    QPushButton#SubTabBtn:hover {{
+        background-color: {p.bg_hover};
+        color: {p.text_primary};
+    }}
+    QPushButton#SubTabBtn:pressed {{
+        background-color: {p.bg_input};
+        color: {p.text_primary};
+    }}
+    QPushButton#SubTabBtn[active="true"] {{
+        background-color: {p.bg_pill_active};
+        color: {p.text_pill_active};
+        font-weight: 600;
+        {win_active_border}
+    }}
+    QPushButton#SubTabBtn[active="true"]:hover {{
+        background-color: {p.bg_pill_active};
+        color: {p.text_pill_active};
+    }}
+    QPushButton#SubTabBtn:focus {{
+        border: 1px solid {p.text_pill_active};
+    }}
+    QPushButton#SubTabBtn:disabled {{
+        background-color: transparent;
+        color: {p.text_muted};
+    }}
+
     /* Elevated Rounded Folders Card (Light white card / Dark slate card) */
     QWidget#SidebarFoldersCard {{
         background-color: {folders_card_bg};
