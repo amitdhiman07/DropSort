@@ -112,7 +112,28 @@ def build_settings_page(win: DropSortMainWindow) -> QWidget:
     nav_panel = QFrame()
     nav_panel.setObjectName("SurfaceSheet")
     nav_panel.setFixedWidth(214)
-    nav_lay = QVBoxLayout(nav_panel)
+    win.settings_nav_panel = nav_panel
+    nav_panel_lay = QVBoxLayout(nav_panel)
+    nav_panel_lay.setContentsMargins(0, 0, 0, 0)
+    # The section list scrolls on short windows instead of squashing its buttons
+    nav_scroll = QScrollArea()
+    nav_scroll.setObjectName("SettingsNavScroll")
+    nav_scroll.setWidgetResizable(True)
+    nav_scroll.setFrameShape(QFrame.Shape.NoFrame)
+    nav_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+    nav_scroll.setStyleSheet(
+        "QScrollArea#SettingsNavScroll, QScrollArea#SettingsNavScroll > QWidget > QWidget "
+        "{ background: transparent; border: none; }"
+        "QScrollArea#SettingsNavScroll QScrollBar:vertical { width: 6px; background: transparent; margin: 2px; }"
+        "QScrollArea#SettingsNavScroll QScrollBar::handle:vertical { background: rgba(128,128,128,0.35);"
+        " border-radius: 3px; min-height: 24px; }"
+        "QScrollArea#SettingsNavScroll QScrollBar::add-line, QScrollArea#SettingsNavScroll QScrollBar::sub-line"
+        " { height: 0px; }"
+    )
+    nav_body = QWidget()
+    nav_scroll.setWidget(nav_body)
+    nav_panel_lay.addWidget(nav_scroll)
+    nav_lay = QVBoxLayout(nav_body)
     nav_lay.setContentsMargins(8, 10, 8, 10)
     nav_lay.setSpacing(4)
 
@@ -121,8 +142,9 @@ def build_settings_page(win: DropSortMainWindow) -> QWidget:
     win._settings_section_rows: Dict[int, List[Tuple[SettingRow, str]]] = {}
 
     for idx, (_key, title, _kw) in enumerate(SETTINGS_SECTION_SPECS):
-        btn = QPushButton(title)
+        btn = QPushButton(title.replace("&", "&&"))  # "&" is a mnemonic marker in Qt
         btn.setObjectName("SubTabBtn")
+        btn.setToolTip(title)
         btn.setCursor(Qt.CursorShape.PointingHandCursor)
         btn.setStyleSheet("text-align: left; padding: 8px 12px;")
         btn.clicked.connect(lambda _c=False, i=idx: win._switch_settings_section(i))
@@ -231,7 +253,7 @@ def build_settings_page(win: DropSortMainWindow) -> QWidget:
     ts_idx = win.text_scale_combo.findData(int(getattr(win.config, "text_scale_pct", 100)))
     if ts_idx >= 0:
         win.text_scale_combo.setCurrentIndex(ts_idx)
-    _add_row(1, sec1_rows, "Text scale", "Adjust readable typography scale across views.", win.text_scale_combo, "font size zoom accessibility")
+    _add_row(1, sec1_rows, "Text size", "Text already adapts to your screen; fine-tune it here. Applies instantly.", win.text_scale_combo, "font size zoom accessibility")
 
     win.density_combo = win._make_combo()
     win.density_combo.setFixedWidth(200)

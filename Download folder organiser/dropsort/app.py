@@ -125,6 +125,10 @@ def run_gui(start_in_tray: bool = False) -> int:
 
     config = DropSortConfig.load()
     store = HistoryStore()
+    # Screen-aware type scale: must be installed before any window is built
+    from dropsort.ui import responsive
+
+    responsive.install(user_pct=int(getattr(config, "text_scale_pct", 100) or 100))
     window = DropSortMainWindow(config=config, store=store, start_in_tray=start_in_tray)
 
     class _DockReopenFilter(QObject):

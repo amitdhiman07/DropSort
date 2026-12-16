@@ -131,6 +131,8 @@ from dropsort.ui.shortcuts import (
 from dropsort.ui.pages import build_rules_page, build_settings_page
 from dropsort.ui.popup_widget import AvatarNotificationWidget
 from dropsort.ui.theme import build_stylesheet, category_color, get_palette
+from dropsort.ui import responsive
+from dropsort.ui.responsive import Breakpoint, ElidedLabel, ResizeWatcher
 from dropsort.ui.widgets import (
     FloatingDropdownPopup,
     GoogleSearchBar,
@@ -270,8 +272,14 @@ class DropSortMainWindow(QMainWindow):
         icon_file = Path(__file__).resolve().parent / icon_name
         if icon_file.exists():
             self.setWindowIcon(QIcon(str(icon_file)))
-        self.resize(1140, 740)
-        self.setMinimumSize(920, 620)
+        self._breakpoint: Optional[Breakpoint] = None
+        self._sidebar_auto_collapsed = False
+        self._screen_hooked = False
+        scr = QApplication.primaryScreen()
+        avail = scr.availableGeometry().size() if scr else QSize(1440, 900)
+        saved = self.config.window_geometry if getattr(self.config, "remember_window_geometry", True) else ""
+        self.setMinimumSize(responsive.minimum_window_size(avail))
+        self.resize(responsive.initial_window_size(avail, saved))
 
         self._shortcut_actions: Dict[str, QAction] = {}
         self._build_ui()
@@ -348,7 +356,29 @@ class DropSortMainWindow(QMainWindow):
         init_side_w = 68 if self._sidebar_collapsed else 236
         self.sidebar.setMinimumWidth(init_side_w)
         self.sidebar.setMaximumWidth(init_side_w)
-        side = QVBoxLayout(self.sidebar)
+        side_outer = QVBoxLayout(self.sidebar)
+        side_outer.setContentsMargins(0, 0, 0, 0)
+        side_outer.setSpacing(0)
+        self.sidebar_scroll = QScrollArea()
+        self.sidebar_scroll.setObjectName("SidebarScroll")
+        self.sidebar_scroll.setWidgetResizable(True)
+        self.sidebar_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.sidebar_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.sidebar_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.sidebar_scroll.setStyleSheet(
+            "QScrollArea#SidebarScroll, QScrollArea#SidebarScroll > QWidget > QWidget "
+            "{ background: transparent; border: none; }"
+            "QScrollArea#SidebarScroll QScrollBar:vertical { width: 6px; background: transparent; margin: 2px; }"
+            "QScrollArea#SidebarScroll QScrollBar::handle:vertical { background: rgba(128,128,128,0.35);"
+            " border-radius: 3px; min-height: 24px; }"
+            "QScrollArea#SidebarScroll QScrollBar::add-line, QScrollArea#SidebarScroll QScrollBar::sub-line"
+            " { height: 0px; }"
+        )
+        self.sidebar_body = QWidget()
+        self.sidebar_body.setObjectName("SidebarBody")
+        self.sidebar_scroll.setWidget(self.sidebar_body)
+        side_outer.addWidget(self.sidebar_scroll)
+        side = QVBoxLayout(self.sidebar_body)
         side_top = 42 if get_os_name() == "macos" else 18
         side.setContentsMargins(14, side_top, 14, 16)
         side.setSpacing(4)
@@ -592,23 +622,26 @@ class DropSortMainWindow(QMainWindow):
         hdr_text.setSpacing(2)
         self.page_title = QLabel("Latest")
         self.page_title.setObjectName("SectionTitle")
-        self.page_subtitle = QLabel("Newest organized files across your folders appear first.")
+        self.page_subtitle = ElidedLabel("Newest organized files across your folders appear first.")
         self.page_subtitle.setObjectName("SectionSub")
         hdr_text.addWidget(self.page_title)
         hdr_text.addWidget(self.page_subtitle)
-        hdr.addLayout(hdr_text)
-        hdr.addStretch()
+        hdr.addLayout(hdr_text, stretch=1)
 
         self.manage_folders_btn = QPushButton("Manage folders")
         self.manage_folders_btn.setObjectName("OutlinedBtn")
         self.manage_folders_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.manage_folders_btn.clicked.connect(self._reopen_folder_picker)
+        self.manage_folders_btn.setProperty("full_label", "Manage folders")
+        self.manage_folders_btn.setProperty("icon_name", "folder")
         hdr.addWidget(self.manage_folders_btn)
 
         self.open_dl_btn = QPushButton("Open folder")
         self.open_dl_btn.setObjectName("OutlinedBtn")
         self.open_dl_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.open_dl_btn.clicked.connect(self._open_active_folder)
+        self.open_dl_btn.setProperty("full_label", "Open folder")
+        self.open_dl_btn.setProperty("icon_name", "open")
         hdr.addWidget(self.open_dl_btn)
 
         self.fab_btn = PrimaryActionButton("Organize now", "organize", self.palette)
@@ -682,9 +715,13 @@ class DropSortMainWindow(QMainWindow):
         tiles_row.addWidget(self.tile_folders, stretch=1)
         layout.addLayout(tiles_row)
 
-        chips_bar = QHBoxLayout()
+        self.chips_bar_widget = QWidget()
+        self.chips_bar_widget.setObjectName("ChipsBar")
+        self.chips_bar_widget.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        chips_bar = QHBoxLayout(self.chips_bar_widget)
         chips_bar.setContentsMargins(0, 0, 0, 0)
         chips_bar.setSpacing(8)
+        self._overflow_chip_cats: List[str] = []
         self.chips_row = QHBoxLayout()
         self.chips_row.setContentsMargins(0, 0, 0, 0)
         self.chips_row.setSpacing(7)
@@ -723,7 +760,9 @@ class DropSortMainWindow(QMainWindow):
         self.latest_view_table_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.latest_view_table_btn.clicked.connect(lambda: self._set_latest_view_mode("table"))
         chips_bar.addWidget(self.latest_view_table_btn, alignment=Qt.AlignmentFlag.AlignVCenter)
-        layout.addLayout(chips_bar)
+        layout.addWidget(self.chips_bar_widget)
+        # Chips that don't fit move into "More ›" instead of being clipped
+        self._chips_watcher = ResizeWatcher(self.chips_bar_widget, lambda _w: self._reflow_chips())
 
         self.latest_sheet = QFrame()
         self.latest_sheet.setObjectName("SurfaceSheet")
@@ -796,6 +835,10 @@ class DropSortMainWindow(QMainWindow):
         ec_lay.addSpacing(4)
         ec_lay.addWidget(cta, alignment=Qt.AlignmentFlag.AlignCenter)
         self.latest_body_stack.addWidget(empty_clean)
+        # On short windows drop the illustration rather than overlapping the text
+        self._empty_watcher = ResizeWatcher(
+            empty_clean, lambda w: self._fit_empty_state(w, self.latest_empty_logo)
+        )
 
         # No-search-match empty state
         empty_nomatch = QWidget()
@@ -1263,6 +1306,11 @@ class DropSortMainWindow(QMainWindow):
                 int(self.winId()),
                 dark_mode=(self.palette.name == "dark"),
             )
+        if not self._screen_hooked and self.windowHandle() is not None:
+            self._screen_hooked = True
+            self.windowHandle().screenChanged.connect(self._on_screen_changed)
+            self._on_screen_changed()
+        self._apply_breakpoint(force=True)
         if self._first_show:
             self._first_show = False
             self.setWindowOpacity(0.0)
@@ -1674,9 +1722,15 @@ class DropSortMainWindow(QMainWindow):
         self._mark_views_dirty_and_refresh_active()
 
     def _toggle_sidebar(self) -> None:
-        self._sidebar_collapsed = not self._sidebar_collapsed
-        self.config.sidebar_collapsed = self._sidebar_collapsed
-        self.config.save()
+        # An explicit choice wins over the automatic compact-width collapse
+        self._sidebar_auto_collapsed = False
+        self._set_sidebar_collapsed(not self._sidebar_collapsed, persist=True)
+
+    def _set_sidebar_collapsed(self, collapsed: bool, persist: bool) -> None:
+        self._sidebar_collapsed = collapsed
+        if persist:
+            self.config.sidebar_collapsed = collapsed
+            self.config.save()
 
         target_w = 68 if self._sidebar_collapsed else 236
         self.setUpdatesEnabled(False)
@@ -2868,6 +2922,116 @@ class DropSortMainWindow(QMainWindow):
             btn.style().polish(btn)
         self._update_preview_badge()
 
+    # ------------------------------------------------------------------ Responsive layout
+    def _reflow_chips(self) -> None:
+        """Show as many primary chips as fit; the rest are listed under "More ›"."""
+        bar = getattr(self, "chips_bar_widget", None)
+        if bar is None or not getattr(self, "chip_buttons", None):
+            return
+        spacing = bar.layout().spacing()
+        fixed = sum(
+            w.sizeHint().width() + spacing
+            for w in (self.more_chips_btn, self.latest_view_feed_btn, self.latest_view_table_btn)
+        ) + 16  # breathing room before the view toggle
+        budget = bar.width() - fixed
+        chip_spacing = self.chips_row.spacing()
+        used = 0
+        overflow: List[str] = []
+        for i, (cat, btn) in enumerate(self.chip_buttons.items()):
+            need = btn.sizeHint().width() + (chip_spacing if i else 0)
+            fits = i == 0 or (not overflow and used + need <= budget)  # "All" always stays
+            if fits:
+                used += need
+            else:
+                overflow.append(cat)
+            if btn.isHidden() == fits:
+                btn.setVisible(fits)
+        if overflow != self._overflow_chip_cats:
+            self._overflow_chip_cats = overflow
+            self._refresh_chip_styles()
+
+    @staticmethod
+    def _fit_empty_state(container: QWidget, illustration: QWidget) -> None:
+        lay = container.layout()
+        if lay is None:
+            return
+        m = lay.contentsMargins()
+        needed = m.top() + m.bottom()
+        for i in range(lay.count()):
+            item = lay.itemAt(i)
+            w = item.widget()
+            if w is not None and w is not illustration:
+                needed += w.sizeHint().height() + lay.spacing()
+            elif w is None:
+                needed += item.sizeHint().height()
+        # Normal margins come from the build; remember them before tightening
+        base = container.property("base_margins")
+        if base is None:
+            base = (m.left(), m.top(), m.right(), m.bottom())
+            container.setProperty("base_margins", base)
+        text_only = needed - (m.top() + m.bottom()) + base[1] + base[3]
+        with_art = text_only + illustration.sizeHint().height() + lay.spacing()
+        show = container.height() >= with_art
+        if illustration.isVisible() != show and container.isVisible():
+            illustration.setVisible(show)
+        # Very short: tighten vertical padding so the hint and button never clip
+        tight = container.height() < text_only
+        lay.setContentsMargins(base[0], 12 if tight else base[1], base[2], 12 if tight else base[3])
+
+    def _apply_breakpoint(self, force: bool = False) -> None:
+        """Adapt chrome to the window width (compact rail, icon-only header actions)."""
+        if not hasattr(self, "sidebar"):
+            return  # resize during construction, before the UI exists
+        bp = Breakpoint.for_width(self.width())
+        if bp == self._breakpoint and not force:
+            return
+        previous, self._breakpoint = self._breakpoint, bp
+        compact = bp == Breakpoint.COMPACT
+        if compact and previous != Breakpoint.COMPACT and not self._sidebar_collapsed:
+            self._set_sidebar_collapsed(True, persist=False)
+            self._sidebar_auto_collapsed = True
+        elif not compact and self._sidebar_auto_collapsed:
+            self._sidebar_auto_collapsed = False
+            if self._sidebar_collapsed:
+                self._set_sidebar_collapsed(False, persist=False)
+        self._apply_header_density(compact)
+
+    def _apply_header_density(self, compact: bool) -> None:
+        for btn in (getattr(self, "manage_folders_btn", None), getattr(self, "open_dl_btn", None)):
+            if btn is None:
+                continue
+            label = str(btn.property("full_label") or "")
+            if compact:
+                btn.setText("")
+                btn.setIcon(render_svg_icon(str(btn.property("icon_name")), color=self.palette.text_primary, size=16))
+                btn.setIconSize(QSize(16, 16))
+                btn.setToolTip(label)
+                btn.setAccessibleName(label)
+                btn.setFixedWidth(38)
+            else:
+                btn.setText(label)
+                btn.setIcon(QIcon())
+                btn.setToolTip("")
+                btn.setMinimumWidth(0)
+                btn.setMaximumWidth(16777215)
+        if hasattr(self, "settings_nav_panel"):
+            self.settings_nav_panel.setFixedWidth(196 if compact else 214)
+
+    def _on_screen_changed(self, screen=None) -> None:
+        """Re-fit type and the minimum size when moved to another display."""
+        scr = screen or (self.windowHandle().screen() if self.windowHandle() else None)
+        if scr is None:
+            return
+        self.setMinimumSize(responsive.minimum_window_size(scr.availableGeometry().size()))
+        if responsive.update(scr):
+            self._after_text_scale_change()
+
+    def _after_text_scale_change(self) -> None:
+        if hasattr(self, "fab_btn"):
+            self.fab_btn.updateGeometry()
+        self._reflow_chips()
+        self.update()
+
     def _primary_chip_categories(self) -> List[str]:
         """Return the 6 primary filter chips displayed directly on the Latest bar."""
         return [
@@ -2982,6 +3146,8 @@ class DropSortMainWindow(QMainWindow):
         self.more_chips_popup.clear_items()
         self.more_chips_popup.apply_palette(self.palette)
         custom_list, category_list, counts = self._discover_overflow_categories()
+        hidden_primary = [c for c in getattr(self, "_overflow_chip_cats", []) if c not in category_list]
+        category_list = hidden_primary + list(category_list)
 
         def _add_folder_item(cat_name: str) -> None:
             cnt = counts.get(cat_name, 0)
@@ -3088,7 +3254,8 @@ class DropSortMainWindow(QMainWindow):
             btn.style().unpolish(btn)
             btn.style().polish(btn)
         if hasattr(self, "more_chips_btn"):
-            overflow_active = self._favorites_only or (self._active_category not in self.chip_buttons)
+            visible_chips = [c for c in self.chip_buttons if c not in getattr(self, "_overflow_chip_cats", [])]
+            overflow_active = self._favorites_only or (self._active_category not in visible_chips)
             if self._favorites_only:
                 self.more_chips_btn.setText("Pinned ›")
                 self.more_chips_btn.setToolTip("Showing pinned/favorite files")
@@ -5190,6 +5357,8 @@ class DropSortMainWindow(QMainWindow):
             self.config.default_opening_page = int(self.default_page_combo.currentData() or 0)
         if hasattr(self, "text_scale_combo"):
             self.config.text_scale_pct = int(self.text_scale_combo.currentData() or 100)
+            if responsive.update(user_pct=self.config.text_scale_pct):
+                self._after_text_scale_change()
         if hasattr(self, "density_combo"):
             self.config.display_density = str(self.density_combo.currentData() or "comfortable")
         if hasattr(self, "sw_reduce_animations"):
@@ -5466,6 +5635,7 @@ class DropSortMainWindow(QMainWindow):
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
+        self._apply_breakpoint()
         if hasattr(self, "drop_overlay") and self.drop_overlay.isVisible():
             self.drop_overlay.setGeometry(self.rect())
 

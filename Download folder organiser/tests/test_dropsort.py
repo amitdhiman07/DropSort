@@ -635,6 +635,7 @@ def test_phase1_to_3_ui_controls(tmp_path: Path) -> None:
 
     # Collapsible sidebar + tooltips + refined geometry in both states
     with patch.object(DropSortConfig, "config_path", return_value=tmp_path / "cfg.json"):
+        win.resize(1200, 800)  # regular breakpoint: sidebar stays expanded
         win.show()
         app.processEvents()
         assert win.sidebar.width() == 236
@@ -987,7 +988,7 @@ def test_macos_native_seamless_integration(tmp_path: Path) -> None:
         win = DropSortMainWindow(cfg, store, skip_splash=True)
         menu_titles = [a.text() for a in win.menuBar().actions()]
         assert menu_titles == ["DropSort", "File", "Edit", "View", "Window"]
-        assert win.sidebar.layout().contentsMargins().top() == 42
+        assert win.sidebar_body.layout().contentsMargins().top() == 42
 
         win._quitting = True
         win.close()
@@ -3270,6 +3271,7 @@ def test_rich_tooltip_bubble_and_hint_badge_light_dark(tmp_path: Path) -> None:
     store = HistoryStore(tmp_path / "tooltip.db")
     with patch.object(DropSortConfig, "config_path", return_value=tmp_path / "tip_cfg.json"):
         win = DropSortMainWindow(cfg, store, skip_splash=True)
+        win.resize(1200, 800)  # regular breakpoint: expanded sidebar with tooltips
         win.show()
         app.processEvents()
 
@@ -4546,3 +4548,123 @@ def test_module05_rules_engine_logic_conflicts_templates_learning_tester_and_ui(
     win.close()
     app.processEvents()
 
+
+
+def test_responsive_text_scale_and_layout_helpers() -> None:
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtCore import QSize
+    from PySide6.QtGui import QFont
+    from PySide6.QtWidgets import QApplication, QLabel
+
+    from dropsort.ui import responsive as r
+
+    app = QApplication.instance() or QApplication([])
+
+    # Screen factor is gentle and clamped: small laptop < reference < large monitor
+    small = r.screen_factor(QSize(1280, 720))
+    ref = r.screen_factor(QSize(1440, 900))
+    big = r.screen_factor(QSize(2560, 1440))
+    assert small == r.SCREEN_FACTOR_MIN and ref == 1.0 and big == r.SCREEN_FACTOR_MAX
+    assert r.total_factor(1.0, 120) == 1.2
+    assert r.total_factor(r.SCREEN_FACTOR_MAX, 200) == r.TOTAL_FACTOR_MAX
+
+    # QSS rewriting keeps other declarations and honours the floor
+    css = "QLabel { color: red; font-size: 13px; } QPushButton { font-size:12.5px; }"
+    out = r.scale_qss(css, 1.2)
+    assert "font-size: 15.6px" in out and "font-size:15px" in out and "color: red" in out
+    assert "font-size: 9px" in r.scale_qss("QLabel{font-size: 8px}", 0.9)
+
+    # Not installed: no hooks, factor stays 1 and update() is a no-op
+    assert r.update(user_pct=150) is False and r.current_factor() == 1.0
+
+    try:
+        r.install(user_pct=100)
+        r._state["factor"] = 1.2
+        lbl = QLabel("x")
+        lbl.setStyleSheet("font-size: 10px;")
+        assert lbl.styleSheet() == "font-size: 12px;"
+        f = QFont()
+        f.setPixelSize(10)
+        assert f.pixelSize() == 12
+        # Live change re-applies the original (unscaled) source, not the scaled one
+        r._state["factor"] = 1.5
+        r.restyle_all()
+        assert lbl.styleSheet() == "font-size: 15px;"
+    finally:
+        r.uninstall()
+    lbl2 = QLabel()
+    lbl2.setStyleSheet("font-size: 10px;")
+    assert lbl2.styleSheet() == "font-size: 10px;"
+
+    # Breakpoints and window sizing never exceed the screen
+    assert r.Breakpoint.for_width(900) is r.Breakpoint.COMPACT
+    assert r.Breakpoint.for_width(1200) is r.Breakpoint.REGULAR
+    assert r.Breakpoint.for_width(1800) is r.Breakpoint.WIDE
+    tiny = QSize(700, 500)
+    assert r.minimum_window_size(tiny) == QSize(700, 500)
+    assert r.initial_window_size(tiny).width() <= 700
+    assert r.initial_window_size(QSize(1440, 900), "1200x800") == QSize(1200, 800)
+    assert r.initial_window_size(QSize(1440, 900), "3000x2000") == QSize(1440, 900)
+    assert r.initial_window_size(QSize(1440, 900), "junk").width() == 1152
+
+    # ElidedLabel shows "…" with a tooltip rather than clipping
+    el = r.ElidedLabel("A fairly long subtitle that will not fit in a narrow header")
+    el.show()
+    el.resize(80, 20)
+    app.processEvents()
+    assert el.text().endswith("…") and el.fullText().startswith("A fairly long")
+    assert el.toolTip() == el.fullText()
+    el.resize(2000, 20)
+    app.processEvents()
+    assert el.text() == el.fullText() and el.toolTip() == ""
+    app.processEvents()
+
+
+def test_main_window_responsive_breakpoints(tmp_path: Path) -> None:
+    os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    from PySide6.QtWidgets import QApplication
+
+    from dropsort.ui.main_window import DropSortMainWindow
+
+    app = QApplication.instance() or QApplication([])
+    dl = tmp_path / "Downloads"
+    dl.mkdir()
+    cfg = DropSortConfig(
+        watch_dirs=[str(dl)], onboarding_completed=True, auto_watch=False,
+        start_at_login=False, stability_wait_seconds=0, auto_check_updates=False,
+        sidebar_collapsed=False,
+    )
+    with patch.object(DropSortConfig, "config_path", return_value=tmp_path / "cfg.json"):
+        win = DropSortMainWindow(cfg, HistoryStore(db_path=tmp_path / "resp.db"))
+        win.resize(1200, 800)
+        win.show()
+        app.processEvents()
+        assert win._sidebar_collapsed is False
+        assert win.manage_folders_btn.text() == "Manage folders"
+
+        # Compact: rail sidebar (not persisted), icon-only header actions, chips overflow
+        win.resize(800, 600)
+        app.processEvents()
+        assert win._sidebar_collapsed is True and win._sidebar_auto_collapsed is True
+        assert cfg.sidebar_collapsed is False  # automatic collapse is not saved
+        assert win.manage_folders_btn.text() == "" and win.manage_folders_btn.toolTip() == "Manage folders"
+        win.chips_bar_widget.resize(360, win.chips_bar_widget.height())
+        win._reflow_chips()
+        assert win._overflow_chip_cats, "narrow chip bar should push chips into More"
+        assert not win.chip_buttons["All"].isHidden()
+        win._populate_more_chips_menu()
+
+        # Back to regular width: sidebar re-expands and labels return
+        win.resize(1200, 800)
+        app.processEvents()
+        assert win._sidebar_collapsed is False
+        assert win.manage_folders_btn.text() == "Manage folders"
+
+        # A user's explicit collapse is respected and kept
+        win._toggle_sidebar()
+        win.resize(800, 600)
+        app.processEvents()
+        win.resize(1200, 800)
+        app.processEvents()
+        assert win._sidebar_collapsed is True and cfg.sidebar_collapsed is True
+        win.close()

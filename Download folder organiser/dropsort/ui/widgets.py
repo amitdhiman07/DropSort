@@ -628,10 +628,11 @@ class StatTile(QFrame):
         self._icon_badge = QLabel()
         self._icon_badge.setFixedSize(26, 26)
         self._icon_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._title = QLabel(title)
+        from dropsort.ui.responsive import ElidedLabel
+
+        self._title = ElidedLabel(title)
         top.addWidget(self._icon_badge)
-        top.addWidget(self._title)
-        top.addStretch()
+        top.addWidget(self._title, stretch=1)  # takes the free width, elides when tight
         if clickable:
             self._arrow_hint = QLabel("↗")
             self._arrow_hint.setStyleSheet(
@@ -654,9 +655,9 @@ class StatTile(QFrame):
         self.trend_pill.setVisible(False)
         bottom.addWidget(self.trend_pill)
 
-        self.sub_lbl = QLabel("")
-        self.sub_lbl.setMinimumWidth(0)
-        self.sub_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        from dropsort.ui.responsive import ElidedLabel
+
+        self.sub_lbl = ElidedLabel("")
         bottom.addWidget(self.sub_lbl, stretch=1)
         lay.addLayout(bottom)
 
@@ -1823,8 +1824,11 @@ class SettingRow(QFrame):
         super().__init__()
         self.setObjectName("LastListRow" if is_last else "ListRow")
         self._title = QLabel(title)
+        self._title.setWordWrap(True)  # wrap rather than push the control off-screen
+        self._title.setMinimumWidth(0)
         self._sub = QLabel(subtitle)
         self._sub.setWordWrap(True)
+        self._sub.setMinimumWidth(0)
 
         row = QHBoxLayout(self)
         row.setContentsMargins(22, 16, 22, 16)
