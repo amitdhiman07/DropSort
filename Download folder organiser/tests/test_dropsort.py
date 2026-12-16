@@ -1307,12 +1307,20 @@ def test_bottom_right_avatar_popup_happy_sad_and_autoclose(tmp_path: Path) -> No
     assert win.popup_widget.x() + win.popup_widget.width() <= avail.right() + 5
     assert win.popup_widget.y() >= avail.height() // 2
 
-    # Render card + particles cleanly and verify hover pause + resume
+    # Render card + particles cleanly and verify hover pause + resume + editorial pill UI
+    assert win.popup_widget.close_btn.width() == 32
+    assert "→" in win.popup_widget.open_btn.text()
     assert win.popup_widget.grab().width() > 0
     win.popup_widget.enterEvent(None)
     assert win.popup_widget.timer_state_lbl.text() == "Paused"
     win.popup_widget.leaveEvent(None)
     assert win.popup_widget.timer_state_lbl.text() == ""
+
+    # Dark theme card styling renders cleanly
+    with patch.object(DropSortConfig, "config_path", return_value=tmp_path / "pop_dark.json"):
+        win._toggle_theme_quick()
+    assert "#F9FAFB" in win.popup_widget.title_lbl.styleSheet()
+    assert win.popup_widget.grab().width() > 0
 
     # Sad popup when organizer records failure
     win.organizer.last_errors = ["locked.pdf: Permission denied"]
@@ -3163,3 +3171,119 @@ def _key_event(key):
     from PySide6.QtGui import QKeyEvent
 
     return QKeyEvent(QEvent.Type.KeyPress, key, Qt.KeyboardModifier.NoModifier)
+
+
+def test_rich_tooltip_bubble_and_hint_badge_light_dark(tmp_path: Path) -> None:
+    os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    from PySide6.QtCore import QEvent, QPoint
+    from PySide6.QtGui import QHelpEvent
+    from PySide6.QtWidgets import QApplication
+
+    from dropsort.ui.main_window import DropSortMainWindow
+    from dropsort.ui.widgets import RichTooltipBubble
+
+    assert RichTooltipBubble.split_tooltip_text("Latest — Newest files first") == (
+        "Latest",
+        "Newest files first",
+    )
+    assert RichTooltipBubble.split_tooltip_text("Tooltip\nDetails line") == (
+        "Tooltip",
+        "Details line",
+    )
+
+    app = QApplication.instance() or QApplication([])
+    dl = tmp_path / "Downloads"
+    dl.mkdir()
+    cfg = DropSortConfig(
+        watch_dirs=[str(dl)],
+        onboarding_completed=True,
+        auto_watch=False,
+        start_at_login=False,
+        stability_wait_seconds=0,
+    )
+    store = HistoryStore(tmp_path / "tooltip.db")
+    with patch.object(DropSortConfig, "config_path", return_value=tmp_path / "tip_cfg.json"):
+        win = DropSortMainWindow(cfg, store, skip_splash=True)
+        win.show()
+        app.processEvents()
+
+        assert len(win._hint_badges) >= 2
+        assert "#FFFFFF" in win.workspace_hint_btn.styleSheet()
+
+        ev = QHelpEvent(
+            QEvent.Type.ToolTip,
+            QPoint(10, 10),
+            win.workspace_hint_btn.mapToGlobal(QPoint(10, 10)),
+        )
+        handled = win.tooltip_manager.eventFilter(win.workspace_hint_btn, ev)
+        assert handled is True
+        bubble = win.tooltip_manager.bubble
+        assert bubble.isVisible()
+        assert bubble.title_lbl.text() == "Smart DropSort Tips"
+        assert "drag & drop" in bubble.body_lbl.text().lower() or "drop files" in bubble.body_lbl.text().lower()
+        assert "#111827" in bubble.title_lbl.styleSheet()
+        assert not bubble.grab().isNull()
+
+        # Switch to Dark mode and verify tooltip bubble + hint squircle colors adapt
+        win._toggle_theme_quick()
+        assert "#141518" in win.workspace_hint_btn.styleSheet()
+        assert "#FFFFFF" in bubble.title_lbl.styleSheet()
+        assert "#A1A1AA" in bubble.body_lbl.styleSheet()
+        assert not bubble.grab().isNull()
+
+        # Standard widget tooltip ("Title — Description") also renders via RichTooltipBubble
+        nav_ev = QHelpEvent(
+            QEvent.Type.ToolTip,
+            QPoint(10, 10),
+            win.nav_buttons[0].mapToGlobal(QPoint(10, 10)),
+        )
+        assert win.tooltip_manager.eventFilter(win.nav_buttons[0], nav_ev) is True
+        assert bubble.title_lbl.text() == "Latest"
+        assert "Newest organized files" in bubble.body_lbl.text()
+
+        # Leave hides cleanly
+        assert win.tooltip_manager.eventFilter(win.nav_buttons[0], QEvent(QEvent.Type.Leave)) is False
+        assert not bubble.isVisible()
+
+        win._quitting = True
+        win.close()
+        app.processEvents()
+
+
+def test_git_checkout_update_when_already_on_release_with_local_edits(tmp_path: Path) -> None:
+    import shutil
+    import subprocess
+
+    if not shutil.which("git"):
+        pytest.skip("git not installed")
+    from dropsort import updater
+
+    def git(cwd: Path, *args: str) -> None:
+        subprocess.run(
+            ["git", "-c", "user.email=t@t", "-c", "user.name=t", "-c", "init.defaultBranch=main", *args],
+            cwd=cwd, check=True, capture_output=True,
+        )
+
+    origin = tmp_path / "origin"
+    origin.mkdir()
+    git(origin, "init")
+    (origin / "app.py").write_text("v1\n")
+    git(origin, "add", ".")
+    git(origin, "commit", "-m", "v1")
+    git(origin, "tag", "v1.0.0")
+
+    clone = tmp_path / "clone"
+    git(tmp_path, "clone", str(origin), str(clone))
+    (clone / "app.py").write_text("work in progress\n")  # uncommitted developer edit
+
+    ok, msg = updater._update_git_checkout(clone, clone, "v1.0.0", "", None, 30.0)
+    assert ok is True and "Already on v1.0.0" in msg
+    assert (clone / "app.py").read_text() == "work in progress\n"  # edits untouched
+
+    # A newer release with local edits is still refused, never overwriting work
+    (origin / "app.py").write_text("v2\n")
+    git(origin, "commit", "-am", "v2")
+    git(origin, "tag", "v2.0.0")
+    ok, msg = updater._update_git_checkout(clone, clone, "v2.0.0", "", None, 30.0)
+    assert ok is False and "local changes" in msg
+    assert (clone / "app.py").read_text() == "work in progress\n"

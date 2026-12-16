@@ -18,7 +18,7 @@ from PySide6.QtWidgets import (
 
 from dropsort.ui.avatars import AVATAR_SPECS, render_cartoon_avatar_icon
 from dropsort.ui.shortcuts import shortcuts_summary
-from dropsort.ui.widgets import MaterialSwitch, SettingRow
+from dropsort.ui.widgets import HintBadgeButton, MaterialSwitch, SettingRow
 
 if TYPE_CHECKING:
     from dropsort.ui.main_window import DropSortMainWindow
@@ -316,7 +316,19 @@ def build_settings_page(win: DropSortMainWindow) -> QWidget:
     ])
     b_lay.addWidget(general_sheet)
 
-    b_lay.addWidget(_section_hdr("LOCAL AI, NESTING & OCR"))
+    ai_hdr_row = QHBoxLayout()
+    ai_hdr_row.setContentsMargins(0, 0, 0, 0)
+    ai_hdr_row.setSpacing(8)
+    ai_hdr_row.addWidget(_section_hdr("LOCAL AI, NESTING & OCR"))
+    ai_hint_btn = HintBadgeButton(
+        "Local AI & Privacy",
+        "All PDFs, OCR, and Ollama AI models run offline on your machine. Nothing leaves this device.",
+        win.palette,
+    )
+    win._hint_badges.append(ai_hint_btn)
+    ai_hdr_row.addWidget(ai_hint_btn)
+    ai_hdr_row.addStretch()
+    b_lay.addLayout(ai_hdr_row)
     ai_sheet = QFrame()
     ai_sheet.setObjectName("SurfaceSheet")
     a_lay = QVBoxLayout(ai_sheet)

@@ -4,10 +4,13 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable, Optional
+import sys
+from typing import Callable, Optional, Tuple
 
 from PySide6.QtCore import (
     QEasingCurve,
+    QEvent,
+    QObject,
     QPoint,
     QPropertyAnimation,
     QRect,
@@ -18,8 +21,9 @@ from PySide6.QtCore import (
     QVariantAnimation,
     Signal,
 )
-from PySide6.QtGui import QColor, QMouseEvent, QPainter, QPainterPath, QPalette, QPen
+from PySide6.QtGui import QColor, QCursor, QMouseEvent, QPainter, QPainterPath, QPalette, QPen
 from PySide6.QtWidgets import (
+    QApplication,
     QFrame,
     QGraphicsDropShadowEffect,
     QHBoxLayout,
@@ -502,6 +506,315 @@ class SidebarHoverPill(QLabel):
         self.move(top_left)
         self.show()
         self.raise_()
+
+
+class RichTooltipBubble(QWidget):
+    """Editorial Light/Dark speech-bubble tooltip with rounded corners and directional pointer."""
+
+    _SHADOW_PAD = 10
+    _TAIL_H = 9
+    _TAIL_HALF_W = 7
+    _RADIUS = 20
+
+    def __init__(self, palette: Palette, host: Optional[QWidget] = None) -> None:
+        super().__init__(host)
+        self._palette = palette
+        self._tail_side = "bottom"  # "bottom" (bubble above target) or "top" (bubble below target)
+        self._tail_x = 46
+        self._mac_configured = False
+
+        self.setWindowFlags(
+            Qt.WindowType.ToolTip
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.NoDropShadowWindowHint
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+
+        self._lay = QVBoxLayout(self)
+        self._lay.setSpacing(5)
+        self.setMaximumWidth(316)
+
+        self.title_lbl = QLabel("Tooltip")
+        self.title_lbl.setWordWrap(True)
+        self.title_lbl.setMaximumWidth(264)
+        self._lay.addWidget(self.title_lbl)
+
+        self.body_lbl = QLabel("")
+        self.body_lbl.setWordWrap(True)
+        self.body_lbl.setMaximumWidth(264)
+        self._lay.addWidget(self.body_lbl)
+
+        self._sync_margins()
+        self.apply_palette(palette)
+        self.hide()
+
+    def _sync_margins(self) -> None:
+        top_tail = self._TAIL_H if self._tail_side == "top" else 0
+        bot_tail = self._TAIL_H if self._tail_side == "bottom" else 0
+        self._lay.setContentsMargins(
+            self._SHADOW_PAD + 18,
+            self._SHADOW_PAD + 14 + top_tail,
+            self._SHADOW_PAD + 18,
+            self._SHADOW_PAD + 14 + bot_tail,
+        )
+
+    def apply_palette(self, palette: Palette) -> None:
+        self._palette = palette
+        if palette.name == "light":
+            title_col = "#111827"
+            body_col = "#6B7280"
+        else:
+            title_col = "#FFFFFF"
+            body_col = "#A1A1AA"
+        self.title_lbl.setStyleSheet(
+            f"color: {title_col}; font-size: 13.5px; font-weight: 700; "
+            "background: transparent; border: none;"
+        )
+        self.body_lbl.setStyleSheet(
+            f"color: {body_col}; font-size: 12px; font-weight: 400; "
+            "background: transparent; border: none;"
+        )
+        self.update()
+
+    @staticmethod
+    def split_tooltip_text(raw: str) -> Tuple[str, str]:
+        text = (raw or "").strip()
+        if not text:
+            return "", ""
+        if "\n" in text:
+            first, rest = text.split("\n", 1)
+            return first.strip(), rest.strip()
+        if " — " in text:
+            first, rest = text.split(" — ", 1)
+            return first.strip(), rest.strip()
+        return text, ""
+
+    def set_content(self, title: str, body: str = "") -> None:
+        self.title_lbl.setText(title.strip())
+        clean_body = body.strip()
+        self.body_lbl.setText(clean_body)
+        self.body_lbl.setVisible(bool(clean_body))
+        self.adjustSize()
+
+    def _bubble_path(self) -> QPainterPath:
+        pad = float(self._SHADOW_PAD)
+        top_tail = float(self._TAIL_H if self._tail_side == "top" else 0)
+        bot_tail = float(self._TAIL_H if self._tail_side == "bottom" else 0)
+        left = pad
+        top = pad + top_tail
+        right = float(self.width()) - pad
+        bottom = float(self.height()) - pad - bot_tail
+        w = max(48.0, right - left)
+        h = max(32.0, bottom - top)
+        r = min(float(self._RADIUS), w * 0.35, h * 0.45)
+        tx = max(left + r + self._TAIL_HALF_W + 2.0, min(float(self._tail_x), right - r - self._TAIL_HALF_W - 2.0))
+        hw = float(self._TAIL_HALF_W)
+        th = float(self._TAIL_H)
+
+        path = QPainterPath()
+        if self._tail_side == "top":
+            path.moveTo(left + r, top)
+            path.lineTo(tx - hw, top)
+            path.lineTo(tx, top - th)
+            path.lineTo(tx + hw, top)
+            path.lineTo(right - r, top)
+        else:
+            path.moveTo(left + r, top)
+            path.lineTo(right - r, top)
+
+        path.arcTo(QRectF(right - 2 * r, top, 2 * r, 2 * r), 90.0, -90.0)
+        path.lineTo(right, bottom - r)
+        path.arcTo(QRectF(right - 2 * r, bottom - 2 * r, 2 * r, 2 * r), 0.0, -90.0)
+
+        if self._tail_side == "bottom":
+            path.lineTo(tx + hw, bottom)
+            path.lineTo(tx, bottom + th)
+            path.lineTo(tx - hw, bottom)
+            path.lineTo(left + r, bottom)
+        else:
+            path.lineTo(left + r, bottom)
+
+        path.arcTo(QRectF(left, bottom - 2 * r, 2 * r, 2 * r), 270.0, -90.0)
+        path.lineTo(left, top + r)
+        path.arcTo(QRectF(left, top, 2 * r, 2 * r), 180.0, -90.0)
+        path.closeSubpath()
+        return path
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        bubble_path = self._bubble_path()
+        dark = self._palette.name == "dark"
+
+        # Soft layered ambient drop shadow
+        for dy, alpha in ((4.0, 14), (2.0, 20), (1.0, 24)):
+            p.save()
+            p.translate(0.0, dy)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(0, 0, 0, alpha if not dark else alpha + 12))
+            p.drawPath(bubble_path)
+            p.restore()
+
+        bg = QColor("#141518") if dark else QColor("#FFFFFF")
+        border = QColor(255, 255, 255, 28) if dark else QColor(15, 23, 42, 22)
+        p.setBrush(bg)
+        p.setPen(QPen(border, 1.0))
+        p.drawPath(bubble_path)
+        p.end()
+
+    def show_for_widget(
+        self,
+        target: QWidget,
+        raw_text: str = "",
+        title: str = "",
+        body: str = "",
+    ) -> None:
+        if title:
+            t_txt, b_txt = title, body
+        else:
+            t_txt, b_txt = self.split_tooltip_text(raw_text)
+        if not t_txt:
+            self.hide()
+            return
+
+        self._tail_side = "bottom"
+        self._sync_margins()
+        self.set_content(t_txt, b_txt)
+
+        screen = target.screen() or QApplication.screenAt(QCursor.pos()) or QApplication.primaryScreen()
+        avail = screen.availableGeometry() if screen is not None else QRect(0, 0, 1280, 800)
+
+        target_tl = target.mapToGlobal(QPoint(0, 0))
+        anchor_cx = target_tl.x() + target.width() // 2
+        w = self.width()
+        h = self.height()
+
+        # Slightly left-weighted speech-bubble balance (tail sits cleanly above target icon)
+        preferred_x = anchor_cx - min(52, w // 3)
+        x = max(avail.left() + 6, min(preferred_x, avail.right() - w - 6))
+        y = target_tl.y() - h + self._SHADOW_PAD - 4
+
+        if y < avail.top() + 4:
+            self._tail_side = "top"
+            self._sync_margins()
+            self.set_content(t_txt, b_txt)
+            w = self.width()
+            h = self.height()
+            x = max(avail.left() + 6, min(preferred_x, avail.right() - w - 6))
+            y = target_tl.y() + target.height() - self._SHADOW_PAD + 4
+
+        self._tail_x = anchor_cx - x
+        self.move(x, y)
+        self.show()
+        if not self._mac_configured and sys.platform == "darwin":
+            try:
+                from dropsort.ui.macos_native import configure_macos_frameless_dialog
+
+                self._mac_configured = configure_macos_frameless_dialog(int(self.winId()))
+            except Exception:
+                pass
+        self.raise_()
+        self.update()
+
+
+class HintBadgeButton(QPushButton):
+    """Light/Dark rounded squircle lightbulb hint button paired with RichTooltipBubble."""
+
+    def __init__(
+        self,
+        title: str,
+        body: str,
+        palette: Palette,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self._palette = palette
+        self._tip_title = title
+        self._tip_body = body
+        self.setObjectName("HintBadgeBtn")
+        self.setFixedSize(30, 30)
+        self.setIconSize(QSize(17, 17))
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip(f"{title} — {body}" if body else title)
+        self.setProperty("rich_tip_title", title)
+        self.setProperty("rich_tip_body", body)
+        self.apply_palette(palette)
+
+    def apply_palette(self, palette: Palette) -> None:
+        self._palette = palette
+        if palette.name == "light":
+            bg = "#FFFFFF"
+            bg_hover = "#F8FAFC"
+            border = "#E2E8F0"
+            icon_col = "#111827"
+        else:
+            bg = "#141518"
+            bg_hover = "#1F2228"
+            border = "#2D3139"
+            icon_col = "#FFFFFF"
+        self.setIcon(render_svg_icon("lightbulb", color=icon_col, size=17))
+        self.setStyleSheet(
+            f"QPushButton#HintBadgeBtn {{ background-color: {bg}; border: 1px solid {border}; "
+            f"border-radius: 10px; padding: 0px; }} "
+            f"QPushButton#HintBadgeBtn:hover {{ background-color: {bg_hover}; border-color: {palette.accent}; }}"
+        )
+
+
+class RichTooltipManager(QObject):
+    """Replaces plain OS Qt tooltips app-wide with RichTooltipBubble."""
+
+    def __init__(self, palette: Palette, host: QWidget) -> None:
+        super().__init__(host)
+        self._host = host
+        self.bubble = RichTooltipBubble(palette, host)
+
+    def apply_palette(self, palette: Palette) -> None:
+        self.bubble.apply_palette(palette)
+
+    def hide(self) -> None:
+        self.bubble.hide()
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:  # noqa: N802
+        ev_t = event.type()
+        if isinstance(watched, QWidget):
+            if ev_t == QEvent.Type.ToolTip:
+                if getattr(self._host, "_sidebar_collapsed", False) and watched.property("hover_label"):
+                    return True  # Collapsed sidebar uses SidebarHoverPill instead
+                tip_title = str(watched.property("rich_tip_title") or "")
+                tip_body = str(watched.property("rich_tip_body") or "")
+                raw_tip = watched.toolTip()
+                if tip_title or raw_tip:
+                    self.bubble.show_for_widget(
+                        watched,
+                        raw_text=raw_tip,
+                        title=tip_title,
+                        body=tip_body,
+                    )
+                    return True
+            elif isinstance(watched, HintBadgeButton) and ev_t in (
+                QEvent.Type.Enter,
+                QEvent.Type.MouseButtonRelease,
+            ):
+                self.bubble.show_for_widget(
+                    watched,
+                    title=watched._tip_title,
+                    body=watched._tip_body,
+                )
+            elif ev_t in (
+                QEvent.Type.Leave,
+                QEvent.Type.Hide,
+                QEvent.Type.MouseButtonPress,
+                QEvent.Type.Wheel,
+                QEvent.Type.WindowDeactivate,
+            ):
+                if self.bubble.isVisible():
+                    self.bubble.hide()
+        elif ev_t == QEvent.Type.WindowDeactivate and self.bubble.isVisible():
+            self.bubble.hide()
+        return super().eventFilter(watched, event)
 
 
 class UpdatePinnedBanner(QFrame):

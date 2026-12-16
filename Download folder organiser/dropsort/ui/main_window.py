@@ -89,9 +89,11 @@ from dropsort.ui.theme import build_stylesheet, get_palette
 from dropsort.ui.widgets import (
     FlowLayout,
     GoogleSearchBar,
+    HintBadgeButton,
     MaterialSwitch,
     PrimaryActionButton,
     ProgressStrip,
+    RichTooltipManager,
     SettingRow,
     SidebarHoverPill,
     StatTile,
@@ -198,6 +200,11 @@ class DropSortMainWindow(QMainWindow):
         self.setWindowTitle(__app_name__)
         self._mac_chrome_applied = False
         self.sidebar_hover_pill = SidebarHoverPill(self.palette, self)
+        self.tooltip_manager = RichTooltipManager(self.palette, self)
+        self._hint_badges: List[HintBadgeButton] = []
+        app_inst = QApplication.instance()
+        if app_inst is not None:
+            app_inst.installEventFilter(self.tooltip_manager)
         self.popup_widget = AvatarNotificationWidget(self.palette, host_window=self)
         self.popup_widget.open_app_requested.connect(self._show_window)
         icon_name = "dropsort_icon.ico" if get_os_name() == "windows" else "dropsort_icon.png"
@@ -506,6 +513,14 @@ class DropSortMainWindow(QMainWindow):
         self.theme_toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.theme_toggle_btn.clicked.connect(self._toggle_theme_quick)
         top_bar.addWidget(self.theme_toggle_btn)
+
+        self.workspace_hint_btn = HintBadgeButton(
+            "Smart DropSort Tips",
+            "Drop files anywhere to preview and organize locally, or hover controls for instant tips.",
+            self.palette,
+        )
+        self._hint_badges.append(self.workspace_hint_btn)
+        top_bar.addWidget(self.workspace_hint_btn)
         main_layout.addLayout(top_bar)
 
         # Animated Progress Strip
@@ -1125,6 +1140,8 @@ class DropSortMainWindow(QMainWindow):
 
     def _stop_workers(self) -> None:
         self._snooze_timer.stop()
+        if hasattr(self, "tooltip_manager"):
+            self.tooltip_manager.hide()
         if hasattr(self, "_update_check_timer"):
             self._update_check_timer.stop()
         if hasattr(self, "_coffee_day_timer"):
@@ -1179,6 +1196,10 @@ class DropSortMainWindow(QMainWindow):
                 )
             return
         self._stop_workers()
+        if hasattr(self, "tooltip_manager"):
+            app_inst = QApplication.instance()
+            if app_inst is not None:
+                app_inst.removeEventFilter(self.tooltip_manager)
         self.watcher.stop()
         self.store.close()
         event.accept()
@@ -1186,6 +1207,10 @@ class DropSortMainWindow(QMainWindow):
     def _quit_app(self) -> None:
         self._quitting = True
         self._stop_workers()
+        if hasattr(self, "tooltip_manager"):
+            app_inst = QApplication.instance()
+            if app_inst is not None:
+                app_inst.removeEventFilter(self.tooltip_manager)
         self.watcher.stop()
         self.tray.hide()
         QApplication.quit()
@@ -2177,6 +2202,10 @@ class DropSortMainWindow(QMainWindow):
             self.fab_btn.set_palette(self.palette)
             if hasattr(self, "sidebar_hover_pill"):
                 self.sidebar_hover_pill.apply_palette(self.palette)
+            if hasattr(self, "tooltip_manager"):
+                self.tooltip_manager.apply_palette(self.palette)
+            for hb in getattr(self, "_hint_badges", []):
+                hb.apply_palette(self.palette)
             self._apply_sidebar_collapsed_content(self._sidebar_collapsed)
             theme_icon = "sun" if self.palette.name == "dark" else "moon"
             self.theme_toggle_btn.setIcon(render_svg_icon(theme_icon, color=self.palette.text_secondary, size=18))

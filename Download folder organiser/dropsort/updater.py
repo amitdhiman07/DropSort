@@ -351,10 +351,15 @@ def _update_git_checkout(
         )
 
     try:
-        if git("status", "--porcelain").stdout.strip():
-            return False, "Your DropSort folder has local changes, so it wasn't updated. " + manual
+        # Fetching a tag never touches the working tree, so it is safe even with local edits.
         if git("fetch", "--no-tags", "origin", f"refs/tags/{tag}:refs/tags/{tag}").returncode != 0:
             return False, manual
+        # Already contains this release (e.g. the developer's own checkout that just
+        # published it): nothing to merge, so local edits are irrelevant. Just relaunch.
+        if git("merge-base", "--is-ancestor", f"refs/tags/{tag}", "HEAD").returncode == 0:
+            return True, f"Already on {tag}. Restarting to load it."
+        if git("status", "--porcelain").stdout.strip():
+            return False, "Your DropSort folder has local changes, so it wasn't updated. " + manual
         if git("merge", "--ff-only", f"refs/tags/{tag}").returncode != 0:
             return False, manual
     except Exception:
