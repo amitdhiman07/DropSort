@@ -92,6 +92,7 @@ from dropsort.ui.widgets import (
     GoogleSearchBar,
     HintBadgeButton,
     MaterialSwitch,
+    ModernDropdown,
     PrimaryActionButton,
     ProgressStrip,
     RichTooltipManager,
@@ -147,7 +148,7 @@ class DropSortMainWindow(QMainWindow):
         self._history_status = "all"
         self._switches: List[MaterialSwitch] = []
         self._setting_rows: List[SettingRow] = []
-        self._combos: List[QComboBox] = []
+        self._combos: List[ModernDropdown] = []
         self._all_plans: List[MovePlan] = []
         self._latest_records: List[MoveRecord] = []
         self._rule_mode = "pdf"
@@ -922,9 +923,8 @@ class DropSortMainWindow(QMainWindow):
         layout.addWidget(sheet, stretch=1)
         return page
 
-    def _make_combo(self) -> QComboBox:
-        combo = QComboBox()
-        combo.setView(QListView())
+    def _make_combo(self, placeholder: str = "Select option") -> ModernDropdown:
+        combo = ModernDropdown(self.palette, placeholder=placeholder)
         self._combos.append(combo)
         return combo
 
@@ -2324,14 +2324,7 @@ class DropSortMainWindow(QMainWindow):
             for row in self._setting_rows:
                 row.apply_palette(self.palette)
             for combo in self._combos:
-                view = combo.view()
-                if view is not None:
-                    view.setStyleSheet(
-                        f"background-color: {self.palette.bg_surface}; color: {self.palette.text_primary}; "
-                        f"border: 1px solid {self.palette.border}; border-radius: {self.palette.radius_btn}px; "
-                        f"selection-background-color: {self.palette.bg_pill_active}; "
-                        f"selection-color: {self.palette.text_pill_active}; outline: none; padding: 4px;"
-                    )
+                combo.apply_palette(self.palette)
             self.root_stack.set_transition_bg(self.palette.bg_canvas)
             self.pages.set_transition_bg(self.palette.bg_canvas)
             if self._mac_chrome_applied and get_os_name() == "macos":
@@ -3707,7 +3700,7 @@ class DropSortMainWindow(QMainWindow):
             and self.pages.currentIndex() == 0
         ):
             focus = QApplication.focusWidget()
-            if not isinstance(focus, (QLineEdit, QPlainTextEdit, QPushButton, QComboBox)):
+            if not isinstance(focus, (QLineEdit, QPlainTextEdit, QPushButton, QComboBox, ModernDropdown)):
                 self._preview_selected_latest()
                 event.accept()
                 return

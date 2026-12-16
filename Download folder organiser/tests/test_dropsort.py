@@ -1317,6 +1317,8 @@ def test_bottom_right_avatar_popup_happy_sad_and_autoclose(tmp_path: Path) -> No
     assert win.popup_widget.mood_avatar._mood == "happy"
     assert "Happy" in win.popup_widget.mood_badge.text()
     assert "Amit" in win.popup_widget.title_lbl.text()
+    _bk_ok, flap_ok, _ = win.popup_widget.card.folder_palette_for()
+    assert flap_ok.green() > flap_ok.red()
 
     # Verify popup is positioned in bottom-right of screen available geometry
     avail = app.primaryScreen().availableGeometry()
@@ -1345,6 +1347,8 @@ def test_bottom_right_avatar_popup_happy_sad_and_autoclose(tmp_path: Path) -> No
     assert win.popup_widget.mood_avatar._mood == "sad"
     assert "Sad" in win.popup_widget.mood_badge.text()
     assert "locked.pdf" in win.popup_widget.body_lbl.text()
+    _bk_err, flap_err, _ = win.popup_widget.card.folder_palette_for()
+    assert flap_err.red() > flap_err.green()
     assert win.popup_widget.grab().width() > 0
 
     # Auto-close timer completes and hides popup cleanly
@@ -3501,3 +3505,69 @@ def test_manage_folders_back_button_and_open_folder_controls(tmp_path: Path) -> 
         win._quitting = True
         win.close()
         app.processEvents()
+
+
+def test_modern_dropdown_component_states_and_theme(tmp_path: Path) -> None:
+    os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    from PySide6.QtWidgets import QApplication
+
+    from dropsort.ui.main_window import DropSortMainWindow
+    from dropsort.ui.theme import MACOS_DARK, MACOS_LIGHT
+    from dropsort.ui.widgets import ModernDropdown
+
+    app = QApplication.instance() or QApplication([])
+    dd = ModernDropdown(MACOS_LIGHT, placeholder="Add tools")
+    assert dd.currentIndex() == -1
+    dd.addItem("Principle", "principle")
+    dd.addItem("Sketch", "sketch")
+    dd.addItem("Photoshop", "photoshop")
+    dd.addItem("Framer", "framer")
+    assert dd.count() == 4
+    assert dd.currentIndex() == 0 and dd.currentData() == "principle"
+
+    changed_indices: List[int] = []
+    dd.currentIndexChanged.connect(changed_indices.append)
+
+    dd.resize(220, 36)
+    dd.show()
+    dd.showPopup()
+    app.processEvents()
+    assert dd.isOpen()
+    assert dd.view().count() == 4
+    assert "#FFFFFF" in dd.view().styleSheet()
+
+    # Selecting an option via the popup list emits signal and closes cleanly
+    item = dd.view().item(3)
+    dd._popup._on_item_clicked(item)
+    app.processEvents()
+    assert not dd.isOpen()
+    assert dd.currentIndex() == 3
+    assert dd.currentText() == "Framer"
+    assert dd.currentData() == "framer"
+    assert changed_indices == [3]
+
+    # Dark theme updates trigger + popup card + view palette without error
+    dd.apply_palette(MACOS_DARK)
+    assert MACOS_DARK.bg_surface in dd.view().styleSheet()
+    assert not dd.grab().isNull()
+    dd.close()
+
+    # Product integration: Settings dropdowns and DataTable page-size dropdown use ModernDropdown
+    dl = tmp_path / "Drops"
+    dl.mkdir()
+    cfg = DropSortConfig(watch_dirs=[str(dl)], onboarding_completed=True, auto_watch=False, start_at_login=False)
+    store = HistoryStore(db_path=tmp_path / "dd.db")
+    win = DropSortMainWindow(cfg, store, skip_splash=True)
+    for widget in (
+        win.dup_combo,
+        win.theme_combo,
+        win.ai_depth_combo,
+        win.custom_ext_cat_combo,
+        win.installer_clean_combo,
+        win.confirm_thresh_combo,
+        win.latest_table.page_size_combo,
+    ):
+        assert isinstance(widget, ModernDropdown)
+    win._quitting = True
+    win.close()
+    app.processEvents()

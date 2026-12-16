@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from pathlib import Path
 import sys
-from typing import Callable, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from PySide6.QtCore import (
     QEasingCurve,
@@ -40,6 +40,8 @@ from PySide6.QtWidgets import (
     QLayoutItem,
     QLabel,
     QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QMenu,
     QProgressBar,
     QPushButton,
@@ -2082,4 +2084,426 @@ class PrimaryActionButton(QPushButton):
             p.setPen(fg)
             text_rect = QRectF(x0 + glyph + gap, body.top(), text_w + 2, body.height())
             p.drawText(text_rect, int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft), text)
+        p.end()
+
+
+class FloatingDropdownPopup(QFrame):
+    """Floating rounded dropdown card with soft ambient shadow, smooth fade, and clean list items."""
+
+    item_selected = Signal(int, object)
+    closed = Signal()
+
+    def __init__(self, palette: Palette, compact: bool = False, parent: Optional[QWidget] = None) -> None:
+        super().__init__(
+            parent,
+            Qt.WindowType.Popup
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.NoDropShadowWindowHint,
+        )
+        self._palette = palette
+        self._compact = compact
+        self._items: List[Tuple[str, Any]] = []
+        self._row_to_item_idx: Dict[int, int] = {}
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(10, 4, 10, 14)
+        outer.setSpacing(0)
+
+        self.card = QFrame()
+        self.card.setObjectName("FloatingDropdownCard")
+        shadow = QGraphicsDropShadowEffect(self.card)
+        shadow.setBlurRadius(26)
+        shadow.setOffset(0, 7)
+        self._shadow = shadow
+        self.card.setGraphicsEffect(shadow)
+
+        card_lay = QVBoxLayout(self.card)
+        card_lay.setContentsMargins(6, 6, 6, 6)
+        card_lay.setSpacing(0)
+
+        self.list_view = QListWidget(self.card)
+        self.list_view.setObjectName("FloatingDropdownList")
+        self.list_view.setFrameShape(QFrame.Shape.NoFrame)
+        self.list_view.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.list_view.setMouseTracking(True)
+        self.list_view.setSpacing(2)
+        self.list_view.itemClicked.connect(self._on_item_clicked)
+        self.list_view.itemActivated.connect(self._on_item_clicked)
+        card_lay.addWidget(self.list_view)
+        outer.addWidget(self.card)
+
+        self.setWindowOpacity(0.0)
+        self._fade = QPropertyAnimation(self, b"windowOpacity", self)
+        self._fade.setDuration(140)
+        self._fade.setStartValue(0.0)
+        self._fade.setEndValue(1.0)
+        self._fade.setEasingCurve(QEasingCurve.Type.OutCubic)
+
+        self.apply_palette(palette)
+
+    def apply_palette(self, palette: Palette) -> None:
+        self._palette = palette
+        dark = palette.name == "dark"
+        shadow_col = QColor(0, 0, 0, 115) if dark else QColor(99, 102, 241, 42)
+        self._shadow.setColor(shadow_col)
+        hover_bg = "#252A38" if dark else "#F4F2FF"
+        sel_bg = palette.bg_pill_active
+        sel_fg = palette.text_pill_active
+        border = palette.border if dark else "#ECEAF6"
+        row_h = 30 if self._compact else 38
+        font_px = 12 if self._compact else 13
+        self.card.setStyleSheet(
+            f"#FloatingDropdownCard {{ background-color: {palette.bg_surface}; "
+            f"border: 1px solid {border}; border-radius: 14px; }}"
+        )
+        self.list_view.setStyleSheet(
+            f"QListWidget {{ background-color: {palette.bg_surface}; color: {palette.text_primary}; "
+            f"border: none; outline: none; font-size: {font_px}px; font-weight: 500; }} "
+            f"QListWidget::item {{ color: {palette.text_primary}; padding: 0px 12px; "
+            f"height: {row_h}px; border-radius: 9px; margin: 0px; }} "
+            f"QListWidget::item:hover {{ background-color: {hover_bg}; color: {palette.text_primary}; }} "
+            f"QListWidget::item:selected {{ background-color: {sel_bg}; color: {sel_fg}; font-weight: 600; }}"
+        )
+
+    def set_items(self, items: List[Tuple[str, Any]], selected_index: int = -1) -> None:
+        self._items = list(items)
+        self._row_to_item_idx.clear()
+        self.list_view.clear()
+        for idx, (text, _data) in enumerate(self._items):
+            lvi = QListWidgetItem(text)
+            row_h = 30 if self._compact else 38
+            lvi.setSizeHint(QSize(0, row_h))
+            self._row_to_item_idx[self.list_view.count()] = idx
+            self.list_view.addItem(lvi)
+        if 0 <= selected_index < self.list_view.count():
+            self.list_view.setCurrentRow(selected_index)
+
+    def _on_item_clicked(self, item: QListWidgetItem) -> None:
+        row = self.list_view.row(item)
+        idx = self._row_to_item_idx.get(row, -1)
+        if 0 <= idx < len(self._items):
+            self.hide()
+            self.item_selected.emit(idx, self._items[idx][1])
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802
+        if event.key() == Qt.Key.Key_Escape:
+            self.hide()
+            event.accept()
+            return
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            cur = self.list_view.currentItem()
+            if cur is not None:
+                self._on_item_clicked(cur)
+                event.accept()
+                return
+        super().keyPressEvent(event)
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        super().hideEvent(event)
+        self.closed.emit()
+
+    def popup_below(self, anchor: QWidget, min_width: int = 0) -> None:
+        row_h = 30 if self._compact else 38
+        row_count = max(1, self.list_view.count())
+        list_h = min(row_count * (row_h + 2), 256)
+        self.list_view.setFixedHeight(list_h)
+
+        # Card width covers trigger or longest label comfortably
+        fm = self.list_view.fontMetrics()
+        max_txt = max((fm.horizontalAdvance(t) for t, _d in self._items), default=80)
+        card_w = max(anchor.width(), min_width, max_txt + 48)
+        outer_w = card_w + 20
+        outer_h = list_h + 12 + 20
+        self.setFixedSize(outer_w, outer_h)
+
+        below = anchor.mapToGlobal(QPoint(0, anchor.height() + 6))
+        screen = anchor.screen() or QApplication.primaryScreen()
+        x = below.x() - 10
+        y = below.y() - 4
+        if screen is not None:
+            avail = screen.availableGeometry()
+            if y + outer_h > avail.bottom():
+                above = anchor.mapToGlobal(QPoint(0, -outer_h + 8))
+                if above.y() >= avail.top():
+                    y = above.y()
+            x = max(avail.left(), min(x, avail.right() - outer_w))
+
+        self.move(x, y)
+        self.setWindowOpacity(0.0)
+        self.show()
+        self.list_view.setFocus()
+        self._fade.stop()
+        self._fade.start()
+
+
+class ModernDropdown(QWidget):
+    """Floating rounded dropdown selector with animated chevron and QComboBox-compatible API."""
+
+    currentIndexChanged = Signal(int)
+    activated = Signal(int)
+
+    def __init__(
+        self,
+        palette: Palette,
+        placeholder: str = "Select option",
+        compact: bool = False,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self._palette = palette
+        self._placeholder = placeholder
+        self._compact = compact
+        self._items: List[Tuple[str, Any]] = []
+        self._current_index: int = -1
+        self._is_open = False
+        self._hovered = False
+        self._focus_visible = False
+        self._chevron_angle = 0.0  # 0 = down, 180 = up (open)
+
+        h = 28 if compact else 36
+        self.setFixedHeight(h)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+
+        self._popup = FloatingDropdownPopup(palette, compact=compact, parent=self)
+        self._popup.item_selected.connect(self._on_popup_selected)
+        self._popup.closed.connect(self._on_popup_closed)
+
+        self._chevron_anim = QVariantAnimation(self, duration=160, easingCurve=QEasingCurve.Type.OutCubic)
+        self._chevron_anim.valueChanged.connect(self._set_chevron_angle)
+
+        shadow = QGraphicsDropShadowEffect(self)
+        shadow.setBlurRadius(14)
+        shadow.setOffset(0, 2)
+        self._trigger_shadow = shadow
+        self.setGraphicsEffect(shadow)
+        self.apply_palette(palette)
+
+    # ---- QComboBox-compatible API -----------------------------------
+    def addItem(self, text: str, userData: Any = None) -> None:  # noqa: N802, N803
+        self._items.append((text, userData))
+        if self._current_index == -1 and len(self._items) == 1:
+            self._current_index = 0
+            self.setAccessibleName(text)
+        self.update()
+        self.updateGeometry()
+
+    def addItems(self, texts: List[str]) -> None:  # noqa: N802
+        for t in texts:
+            self.addItem(t)
+
+    def clear(self) -> None:
+        self._items.clear()
+        self._current_index = -1
+        self._popup.set_items([], -1)
+        self.update()
+
+    def count(self) -> int:
+        return len(self._items)
+
+    def currentIndex(self) -> int:  # noqa: N802
+        return self._current_index
+
+    def setCurrentIndex(self, index: int) -> None:  # noqa: N802
+        if index < -1 or index >= len(self._items):
+            return
+        if index == self._current_index:
+            return
+        self._current_index = index
+        self.setAccessibleName(self.currentText() or self._placeholder)
+        self.update()
+        self.currentIndexChanged.emit(index)
+
+    def currentData(self) -> Any:  # noqa: N802
+        if 0 <= self._current_index < len(self._items):
+            return self._items[self._current_index][1]
+        return None
+
+    def currentText(self) -> str:  # noqa: N802
+        if 0 <= self._current_index < len(self._items):
+            return self._items[self._current_index][0]
+        return ""
+
+    def findData(self, data: Any) -> int:  # noqa: N802
+        for i, (_t, d) in enumerate(self._items):
+            if d == data:
+                return i
+        return -1
+
+    def itemData(self, index: int) -> Any:  # noqa: N802
+        if 0 <= index < len(self._items):
+            return self._items[index][1]
+        return None
+
+    def itemText(self, index: int) -> str:  # noqa: N802
+        if 0 <= index < len(self._items):
+            return self._items[index][0]
+        return ""
+
+    def setPlaceholderText(self, text: str) -> None:  # noqa: N802
+        self._placeholder = text
+        self.update()
+
+    def view(self) -> QListWidget:
+        """Expose underlying popup list view for palette/style inspection."""
+        return self._popup.list_view
+
+    def isOpen(self) -> bool:  # noqa: N802
+        return self._is_open
+
+    def apply_palette(self, palette: Palette) -> None:
+        self._palette = palette
+        dark = palette.name == "dark"
+        self._trigger_shadow.setColor(QColor(0, 0, 0, 75) if dark else QColor(99, 102, 241, 24))
+        self._popup.apply_palette(palette)
+        self.update()
+
+    def sizeHint(self) -> QSize:  # noqa: N802
+        h = 28 if self._compact else 36
+        fm = self.fontMetrics()
+        max_w = max((fm.horizontalAdvance(t) for t, _d in self._items), default=80)
+        return QSize(max(max_w + 48, 72 if self._compact else 160), h)
+
+    # ---- Popup & Animation ------------------------------------------
+    def _set_chevron_angle(self, val) -> None:
+        self._chevron_angle = float(val)
+        self.update()
+
+    def _animate_chevron(self, target: float) -> None:
+        self._chevron_anim.stop()
+        self._chevron_anim.setStartValue(self._chevron_angle)
+        self._chevron_anim.setEndValue(target)
+        self._chevron_anim.start()
+
+    def showPopup(self) -> None:  # noqa: N802
+        if not self._items:
+            return
+        self._popup.set_items(self._items, self._current_index)
+        self._is_open = True
+        self._animate_chevron(180.0)
+        self._popup.popup_below(self, min_width=140 if self._compact else 180)
+        self.update()
+
+    def hidePopup(self) -> None:  # noqa: N802
+        self._popup.hide()
+
+    def _on_popup_selected(self, idx: int, _data: Any) -> None:
+        changed = idx != self._current_index
+        self._current_index = idx
+        self.setAccessibleName(self.currentText() or self._placeholder)
+        self.update()
+        if changed:
+            self.currentIndexChanged.emit(idx)
+        self.activated.emit(idx)
+
+    def _on_popup_closed(self) -> None:
+        self._is_open = False
+        self._animate_chevron(0.0)
+        self.update()
+
+    # ---- Events & Painting ------------------------------------------
+    def enterEvent(self, event) -> None:  # noqa: N802
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._focus_visible = False
+            if self._is_open:
+                self.hidePopup()
+            else:
+                self.showPopup()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802
+        if event.key() in (Qt.Key.Key_Space, Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Down):
+            self.showPopup()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def focusInEvent(self, event) -> None:  # noqa: N802
+        self._focus_visible = event.reason() in (
+            Qt.FocusReason.TabFocusReason,
+            Qt.FocusReason.BacktabFocusReason,
+            Qt.FocusReason.ShortcutFocusReason,
+        )
+        self.update()
+        super().focusInEvent(event)
+
+    def focusOutEvent(self, event) -> None:  # noqa: N802
+        self._focus_visible = False
+        self.update()
+        super().focusOutEvent(event)
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        dark = self._palette.name == "dark"
+        radius = 9.0 if self._compact else 12.0
+        rect = QRectF(self.rect()).adjusted(0.75, 0.75, -0.75, -0.75)
+
+        bg = QColor(self._palette.bg_surface)
+        if self._hovered and not self._is_open:
+            bg = QColor("#1E222D" if dark else "#FCFCFF")
+
+        chevron_col = QColor("#A78BFA" if dark else "#7C5CFC")
+        if self._is_open or self._focus_visible:
+            border_col = chevron_col
+        elif self._hovered:
+            border_col = QColor("#3A4154" if dark else "#D6D2F0")
+        else:
+            border_col = QColor(self._palette.border if dark else "#EAE8F4")
+
+        path = QPainterPath()
+        path.addRoundedRect(rect, radius, radius)
+        p.fillPath(path, bg)
+        p.setPen(QPen(border_col, 1.3 if self._is_open else 1.0))
+        p.drawPath(path)
+
+        # Label text or placeholder
+        has_val = 0 <= self._current_index < len(self._items)
+        label = self._items[self._current_index][0] if has_val else self._placeholder
+        text_col = QColor(self._palette.text_primary if has_val else self._palette.text_muted)
+        font = self.font()
+        font.setPixelSize(12 if self._compact else 13)
+        font.setWeight(font.Weight.Medium)
+        p.setFont(font)
+        p.setPen(text_col)
+        left_pad = 10.0 if self._compact else 14.0
+        right_pad = 24.0 if self._compact else 30.0
+        text_rect = QRectF(
+            rect.left() + left_pad,
+            rect.top(),
+            max(10.0, rect.width() - left_pad - right_pad),
+            rect.height(),
+        )
+        elided = p.fontMetrics().elidedText(label, Qt.TextElideMode.ElideRight, int(text_rect.width()))
+        p.drawText(text_rect, int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft), elided)
+
+        # Animated chevron centered on the right (rotates 0 -> 180 on open)
+        cx = rect.right() - (13.0 if self._compact else 16.0)
+        cy = rect.center().y()
+        arm = 3.5 if self._compact else 4.2
+        p.save()
+        p.translate(cx, cy)
+        p.rotate(self._chevron_angle)
+        p.setPen(QPen(chevron_col, 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        chev = QPainterPath()
+        chev.moveTo(-arm, -arm * 0.45)
+        chev.lineTo(0.0, arm * 0.55)
+        chev.lineTo(arm, -arm * 0.45)
+        p.drawPath(chev)
+        p.restore()
         p.end()

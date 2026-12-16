@@ -442,8 +442,8 @@ def build_settings_page(win: DropSortMainWindow) -> QWidget:
     win.custom_ext_input = QLineEdit()
     win.custom_ext_input.setFixedSize(112, 32)
     win.custom_ext_input.setPlaceholderText(".example")
-    win.custom_ext_cat_combo = win._make_combo()
-    win.custom_ext_cat_combo.setFixedWidth(186)
+    win.custom_ext_cat_combo = win._make_combo("Choose category")
+    win.custom_ext_cat_combo.setFixedWidth(200)
     for cat in reg.categories:
         win.custom_ext_cat_combo.addItem(cat.name, cat.id)
     add_ext_btn = QPushButton("Add")

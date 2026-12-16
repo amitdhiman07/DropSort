@@ -8,7 +8,6 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QMouseEvent, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (
-    QComboBox,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -23,6 +22,7 @@ from PySide6.QtWidgets import (
 
 from dropsort.ui.icons import render_svg_icon, render_svg_pixmap
 from dropsort.ui.theme import Palette, category_color
+from dropsort.ui.widgets import ModernDropdown
 
 
 @dataclass
@@ -387,12 +387,11 @@ class FilterableDataTable(QFrame):
         self.show_lbl = QLabel("Show")
         f_lay.addWidget(self.show_lbl)
 
-        self.page_size_combo = QComboBox()
-        self.page_size_combo.setObjectName("TablePageSizeCombo")
+        self.page_size_combo = ModernDropdown(palette, compact=True)
         self.page_size_combo.addItem("10", 10)
         self.page_size_combo.addItem("25", 25)
         self.page_size_combo.addItem("50", 50)
-        self.page_size_combo.setFixedSize(64, 28)
+        self.page_size_combo.setFixedSize(70, 28)
         self.page_size_combo.currentIndexChanged.connect(self._on_page_size_changed)
         f_lay.addWidget(self.page_size_combo)
 
@@ -699,5 +698,6 @@ class FilterableDataTable(QFrame):
         self.selection_lbl.setStyleSheet(f"color: {text_muted}; font-size: 12px; font-weight: 500;")
         self.show_lbl.setStyleSheet(f"color: {text_muted}; font-size: 11.5px;")
         self.per_page_lbl.setStyleSheet(f"color: {text_muted}; font-size: 11.5px;")
+        self.page_size_combo.apply_palette(palette)
         self.select_all_chk.apply_palette(palette)
         self._render_current_page()

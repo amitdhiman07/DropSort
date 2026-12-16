@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from typing import Callable, Optional
+from typing import Callable, Optional, Tuple
 
 from PySide6.QtCore import (
     QEasingCurve,
@@ -40,6 +40,7 @@ from dropsort.platform_utils import get_os_name
 from dropsort.ui.avatars import render_cartoon_avatar
 from dropsort.ui.macos_native import configure_macos_floating_popup
 from dropsort.ui.theme import Palette
+from dropsort.ui.widgets import draw_glossy_folder_shell
 
 
 class AnimatedMoodAvatar(QWidget):
@@ -247,7 +248,7 @@ class AnimatedMoodAvatar(QWidget):
 
 
 class _GlassNotificationCard(QFrame):
-    """Floating notification card with custom shadow, mood ambient glow, and live timer bar."""
+    """Floating 3D glossy folder notification card (green for success, red for error/failed)."""
 
     def __init__(self, palette: Palette) -> None:
         super().__init__()
@@ -256,10 +257,12 @@ class _GlassNotificationCard(QFrame):
         self._is_live_stage = False
         self._progress = 1.0
         self._paused = False
+        self._doc_count = 3
 
-    def set_visual_state(self, mood: str, is_live_stage: bool) -> None:
+    def set_visual_state(self, mood: str, is_live_stage: bool, doc_count: int = 3) -> None:
         self._mood = mood
         self._is_live_stage = is_live_stage
+        self._doc_count = max(0, min(5, int(doc_count)))
         self.update()
 
     def set_countdown(self, value: float, paused: bool = False) -> None:
@@ -267,94 +270,56 @@ class _GlassNotificationCard(QFrame):
         self._paused = paused
         self.update()
 
+    def folder_palette_for(self) -> Tuple[QColor, QColor, QColor]:
+        """Return (back_col, flap_top_col, flap_bot_col) for current notification state."""
+        dark = self.palette.name == "dark"
+        if self._is_live_stage:
+            cols = ("#1A42B5", "#356FE0", "#1E4EC2") if dark else ("#1D4ED8", "#4F8CF8", "#2563EB")
+        elif self._mood == "coffee":
+            cols = ("#92400E", "#D97706", "#B45309") if dark else ("#B45309", "#FBBF24", "#D97706")
+        elif self._mood == "sad":
+            cols = ("#991B1B", "#EF4444", "#B91C1C") if dark else ("#B91C1C", "#F87171", "#DC2626")
+        else:
+            # Green 3D glossy folder for success / organized
+            cols = ("#0A5434", "#168757", "#09613B") if dark else ("#0A6C42", "#1FA96E", "#0B7D4D")
+        return QColor(cols[0]), QColor(cols[1]), QColor(cols[2])
+
     def paintEvent(self, event) -> None:  # noqa: N802
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
 
-        rect = QRectF(self.rect()).adjusted(8.0, 6.0, -8.0, -10.0)
-        radius = 28.0
-
-        # Soft layered ambient shadow
-        for i, alpha in enumerate((18, 12, 7), start=1):
-            sh = rect.adjusted(-i * 1.1, i * 1.6, i * 1.1, i * 2.4)
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QColor(0, 0, 0, alpha if self.palette.name == "light" else alpha + 18))
-            p.drawRoundedRect(sh, radius + i, radius + i)
-
-        # Card body fill clipped cleanly for pastel iridescence + countdown ribbon
-        card_path = QPainterPath()
-        card_path.addRoundedRect(rect, radius, radius)
-
-        dark = self.palette.name == "dark"
-        bg_col = QColor("#16181D") if dark else QColor("#FCFCFA")
-        bg_col.setAlpha(252)
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(bg_col)
-        p.drawPath(card_path)
-
-        p.save()
-        p.setClipPath(card_path)
-
-        if self._is_live_stage:
-            accent_c1, accent_c2 = QColor("#1680FB"), QColor("#60A5FA")
-        elif self._mood == "coffee":
-            accent_c1, accent_c2 = QColor("#D97706"), QColor("#F59E0B")
-        elif self._mood == "happy":
-            accent_c1, accent_c2 = QColor("#65A30D"), QColor("#10B981")
-        else:
-            accent_c1, accent_c2 = QColor("#F59E0B"), QColor("#EF4444")
-
-        # Soft pastel multi-corner radial wash matching editorial card
-        washes = (
-            (rect.left() + 42.0, rect.bottom() - 28.0, 210.0, QColor("#E9F2B0") if not dark else QColor("#365314"), 115 if not dark else 48),
-            (rect.right() - 40.0, rect.top() + 36.0, 190.0, QColor("#D5F3E6") if not dark else QColor("#064E3B"), 95 if not dark else 40),
-            (rect.right() - 50.0, rect.bottom() - 20.0, 175.0, QColor("#F5DFDA") if not dark else QColor("#4338CA"), 80 if not dark else 34),
+        box = QRectF(self.rect()).adjusted(8.0, 6.0, -8.0, -10.0)
+        back_col, flap_top_col, flap_bot_col = self.folder_palette_for()
+        pocket_top = draw_glossy_folder_shell(
+            p,
+            box,
+            back_col=back_col,
+            flap_top_col=flap_top_col,
+            flap_bot_col=flap_bot_col,
+            doc_count=self._doc_count,
+            color_t=1.0,
+            hover_t=0.15,
+            dark=(self.palette.name == "dark"),
+            tab_h=14.0,
+            pocket_gap=20.0,
+            radius=20.0,
         )
-        for wx, wy, wr, wcol, walpha in washes:
-            wg = QRadialGradient(wx, wy, wr)
-            c1 = QColor(wcol)
-            c1.setAlpha(walpha)
-            c2 = QColor(wcol)
-            c2.setAlpha(0)
-            wg.setColorAt(0.0, c1)
-            wg.setColorAt(1.0, c2)
-            p.setBrush(wg)
-            p.drawRect(rect)
 
-        # Bottom countdown progress ribbon inset cleanly inside rounded base
+        # Bottom countdown progress ribbon inset cleanly inside the glossy front flap
         if self._progress > 0.005:
-            bar_h = 2.6
-            bar_y = rect.bottom() - bar_h - 1.0
-            bar_x = rect.left() + 26.0
-            bar_w = max(20.0, rect.width() - 52.0)
-            track_col = QColor(255, 255, 255, 22) if dark else QColor(15, 23, 42, 16)
-            p.setBrush(track_col)
-            p.drawRoundedRect(QRectF(bar_x, bar_y, bar_w, bar_h), 1.3, 1.3)
+            bar_h = 3.0
+            bar_y = box.bottom() - bar_h - 6.0
+            bar_x = box.left() + 20.0
+            bar_w = max(20.0, box.width() - 40.0)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(255, 255, 255, 64))
+            p.drawRoundedRect(QRectF(bar_x, bar_y, bar_w, bar_h), 1.5, 1.5)
 
-            fill_w = bar_w * self._progress
-            grad = QLinearGradient(bar_x, bar_y, bar_x + max(20.0, fill_w), bar_y)
-            c_left = QColor("#94A3B8") if self._paused else accent_c1
-            c_right = QColor("#CBD5E1") if self._paused else accent_c2
-            grad.setColorAt(0.0, c_left)
-            grad.setColorAt(1.0, c_right)
-            p.setBrush(grad)
-            p.drawRoundedRect(QRectF(bar_x, bar_y, fill_w, bar_h), 1.3, 1.3)
+            fill_w = max(4.0, bar_w * self._progress)
+            fill_col = QColor(255, 255, 255, 150) if self._paused else QColor(255, 255, 255, 232)
+            p.setBrush(fill_col)
+            p.drawRoundedRect(QRectF(bar_x, bar_y, fill_w, bar_h), 1.5, 1.5)
 
-        p.restore()
-
-        # Crisp border rim + soft glass highlight
-        border_col = QColor(255, 255, 255, 26) if dark else QColor(15, 23, 42, 18)
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        p.setPen(QPen(border_col, 1.0))
-        p.drawPath(card_path)
-
-        rim_col = QColor("#FFFFFF")
-        rim_col.setAlpha(185 if not dark else 30)
-        p.setPen(QPen(rim_col, 1.0))
-        p.drawLine(
-            QPointF(rect.left() + radius, rect.top() + 1.0),
-            QPointF(rect.right() - radius, rect.top() + 1.0),
-        )
         p.end()
 
 
@@ -396,7 +361,8 @@ class AvatarNotificationWidget(QWidget):
         self.card.setFrameShape(QFrame.Shape.NoFrame)
         self.card.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         c_lay = QVBoxLayout(self.card)
-        c_lay.setContentsMargins(24, 20, 24, 24)
+        # Top margin clears the 3D folder tab + fanned document sheets so content sits inside the glossy flap
+        c_lay.setContentsMargins(24, 46, 24, 24)
         c_lay.setSpacing(10)
 
         top_line = QHBoxLayout()
@@ -469,16 +435,16 @@ class AvatarNotificationWidget(QWidget):
 
             sync_macos_appearance(int(self.winId()), dark_mode=(palette.name == "dark"))
         dark = palette.name == "dark"
-        title_col = "#F9FAFB" if dark else "#111827"
-        body_col = "#A1A1AA" if dark else "#6B7280"
-        close_bg = "#252932" if dark else "#FFFFFF"
-        close_hover = "#2E333F" if dark else "#F1F5F9"
-        close_fg = "#E5E7EB" if dark else "#374151"
-        close_border = "rgba(255, 255, 255, 0.12)" if dark else "rgba(15, 23, 42, 0.08)"
-        pill_bg = "#252932" if dark else "#FFFFFF"
-        pill_hover = "#2E333F" if dark else "#F8FAFC"
-        pill_fg = "#FFFFFF" if dark else "#111827"
-        pill_border = "rgba(255, 255, 255, 0.12)" if dark else "rgba(15, 23, 42, 0.08)"
+        title_col = "#F9FAFB"
+        body_col = "rgba(255, 255, 255, 0.88)"
+        close_bg = "rgba(255, 255, 255, 0.22)"
+        close_hover = "rgba(255, 255, 255, 0.34)"
+        close_fg = "#FFFFFF"
+        close_border = "rgba(255, 255, 255, 0.34)"
+        pill_bg = "rgba(255, 255, 255, 0.94)" if not dark else "rgba(255, 255, 255, 0.90)"
+        pill_hover = "#FFFFFF"
+        pill_fg = "#0F172A"
+        pill_border = "rgba(255, 255, 255, 0.55)"
 
         self.title_lbl.setStyleSheet(
             f"color: {title_col}; font-size: 16px; font-weight: 700; letter-spacing: -0.3px; background: transparent;"
@@ -487,26 +453,27 @@ class AvatarNotificationWidget(QWidget):
             f"color: {body_col}; font-size: 12.5px; background: transparent;"
         )
         self.timer_state_lbl.setStyleSheet(
-            f"color: {palette.text_muted}; font-size: 10.5px; font-weight: 500; background: transparent;"
+            "color: rgba(255, 255, 255, 0.85); font-size: 10.5px; font-weight: 600; background: transparent;"
         )
         self.close_btn.setStyleSheet(
             f"QPushButton {{ background-color: {close_bg}; color: {close_fg}; border: 1px solid {close_border}; "
-            "border-radius: 16px; font-size: 16px; font-weight: 500; padding-bottom: 1px; } "
+            "border-radius: 16px; font-size: 16px; font-weight: 600; padding-bottom: 1px; } "
             f"QPushButton:hover {{ background-color: {close_hover}; }}"
         )
         self.action_btn.setStyleSheet(
             f"QPushButton {{ background-color: {pill_bg}; color: {pill_fg}; border: 1px solid {pill_border}; "
-            "border-radius: 20px; min-height: 40px; max-height: 40px; font-size: 13px; font-weight: 600; padding: 0px 16px; } "
-            f"QPushButton:hover {{ background-color: {pill_hover}; border-color: {palette.accent}; }}"
+            "border-radius: 20px; min-height: 38px; max-height: 38px; font-size: 13px; font-weight: 700; padding: 0px 16px; } "
+            f"QPushButton:hover {{ background-color: {pill_hover}; }}"
         )
         self.secondary_btn.setStyleSheet(
-            f"QPushButton {{ background-color: transparent; color: {body_col}; border: 1px solid {pill_border}; "
-            "border-radius: 20px; min-height: 40px; max-height: 40px; font-size: 12.5px; font-weight: 600; padding: 0px 16px; } "
-            f"QPushButton:hover {{ background-color: {pill_hover}; color: {pill_fg}; }}"
+            "QPushButton { background-color: rgba(255, 255, 255, 0.16); color: #FFFFFF; "
+            "border: 1px solid rgba(255, 255, 255, 0.36); "
+            "border-radius: 20px; min-height: 38px; max-height: 38px; font-size: 12.5px; font-weight: 600; padding: 0px 16px; } "
+            "QPushButton:hover { background-color: rgba(255, 255, 255, 0.28); color: #FFFFFF; }"
         )
         self.open_btn.setStyleSheet(
             f"QPushButton {{ background-color: {pill_bg}; color: {pill_fg}; border: 1px solid {pill_border}; "
-            "border-radius: 20px; min-height: 40px; max-height: 40px; font-size: 13px; font-weight: 600; padding: 0px 18px; } "
+            "border-radius: 20px; min-height: 38px; max-height: 38px; font-size: 13px; font-weight: 700; padding: 0px 18px; } "
             f"QPushButton:hover {{ background-color: {pill_hover}; }}"
         )
 
@@ -554,15 +521,13 @@ class AvatarNotificationWidget(QWidget):
         is_live = bool(stage_badge) and mood != "coffee"
         norm_mood = mood if mood in ("happy", "sad", "coffee") else "happy"
         self.mood_avatar.set_state(avatar_id, norm_mood, is_live_stage=is_live)
-        self.card.set_visual_state(norm_mood, is_live_stage=is_live)
+        doc_n = 2 if norm_mood == "sad" else (4 if is_live else 3)
+        self.card.set_visual_state(norm_mood, is_live_stage=is_live, doc_count=doc_n)
 
         if norm_mood == "coffee":
             self.mood_badge.setText(stage_badge or "Developer Coffee • Brewed!")
             self.mood_badge.setStyleSheet(
-                "background-color: #FEF3C7; color: #92400E; "
-                "border-radius: 11px; padding: 4px 11px; font-size: 11px; font-weight: 700;"
-                if self.palette.name == "light"
-                else "background-color: #3D2B14; color: #FBBF24; "
+                "background-color: rgba(255, 255, 255, 0.92); color: #92400E; "
                 "border-radius: 11px; padding: 4px 11px; font-size: 11px; font-weight: 700;"
             )
             self.timer_state_lbl.setText("")
@@ -571,25 +536,22 @@ class AvatarNotificationWidget(QWidget):
             self.mood_badge.setStyleSheet(
                 "background-color: #E2FFB3; color: #1A3A00; "
                 "border-radius: 11px; padding: 4px 11px; font-size: 11px; font-weight: 700;"
-                if self.palette.name == "light" and stage_badge == "UPDATE"
-                else f"background-color: {self.palette.bg_pill_active}; color: {self.palette.text_pill_active}; "
+                if stage_badge == "UPDATE"
+                else "background-color: rgba(255, 255, 255, 0.92); color: #1E40AF; "
                 "border-radius: 11px; padding: 4px 11px; font-size: 11px; font-weight: 700;"
             )
             self.timer_state_lbl.setText("Live")
         elif norm_mood == "happy":
             self.mood_badge.setText("Happy • Organized")
             self.mood_badge.setStyleSheet(
-                "background-color: #E2FFB3; color: #1A3A00; "
-                "border-radius: 11px; padding: 4px 11px; font-size: 11px; font-weight: 700;"
-                if self.palette.name == "light"
-                else f"background-color: {self.palette.success_bg}; color: {self.palette.success}; "
+                "background-color: rgba(255, 255, 255, 0.92); color: #065F46; "
                 "border-radius: 11px; padding: 4px 11px; font-size: 11px; font-weight: 700;"
             )
             self.timer_state_lbl.setText("")
         else:
             self.mood_badge.setText("Sad • Needs attention")
             self.mood_badge.setStyleSheet(
-                f"background-color: {self.palette.warning_bg}; color: {self.palette.warning}; "
+                "background-color: rgba(255, 255, 255, 0.92); color: #991B1B; "
                 "border-radius: 11px; padding: 4px 11px; font-size: 11px; font-weight: 700;"
             )
             self.timer_state_lbl.setText("")
