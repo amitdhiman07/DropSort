@@ -3338,9 +3338,24 @@ def test_filterable_data_table_search_filter_sort_pagination_and_actions(tmp_pat
         win.show()
         win._set_latest_view_mode("table")
         app.processEvents()
+        app.processEvents()
         tbl = win.latest_table
         assert win.latest_mode_stack.currentIndex() == 1
         assert len(tbl._filtered_rows) == 12
+
+        # Geometry regression: columns match header X/width without overlap even with scrollbar
+        first_row = tbl._rows_lay.itemAt(0).widget()
+        assert first_row is not None
+        for col_idx, col in enumerate(tbl._columns):
+            hdr_rect = tbl._header_btns[col.key].geometry()
+            cell_w = first_row.layout().itemAt(col_idx + 1).widget()
+            cell_rect = cell_w.geometry()
+            assert abs(hdr_rect.x() - cell_rect.x()) <= 1
+            assert abs(hdr_rect.width() - cell_rect.width()) <= 1
+        date_cell = first_row.layout().itemAt(5).widget()
+        actions_cell = first_row.layout().itemAt(6).widget()
+        assert date_cell.geometry().right() < actions_cell.geometry().left()
+        assert "…" not in date_cell.text() and date_cell.text() == tbl._filtered_rows[0].cells["date"]
 
         # Pagination: 10 per page -> page 1 has 10 rows, page 2 has 2 rows
         assert tbl.pager_layout.count() == 2

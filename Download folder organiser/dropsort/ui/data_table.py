@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
-from PySide6.QtCore import QPointF, QRectF, QSize, Qt, Signal
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QMouseEvent, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (
     QComboBox,
@@ -107,6 +107,39 @@ class _SquareCheckBox(QWidget):
         p.end()
 
 
+class _ElidedLabel(QLabel):
+    """Single-line label that elides overflow cleanly without pushing column widths."""
+
+    def __init__(self, text: str, parent: Optional[QWidget] = None) -> None:
+        super().__init__(text, parent)
+        self._full_text = text
+        self.setTextFormat(Qt.TextFormat.PlainText)
+
+    def fullText(self) -> str:
+        return self._full_text
+
+    def eventFilter(self, watched, event) -> bool:  # noqa: N802
+        if watched is self.scroll.viewport() and event.type() == QEvent.Type.Resize:
+            self._sync_header_margin()
+        return super().eventFilter(watched, event)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._sync_elide()
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        self._sync_elide()
+
+    def _sync_elide(self) -> None:
+        avail = self.contentsRect().width()
+        if avail <= 4:
+            return
+        elided = self.fontMetrics().elidedText(self._full_text, Qt.TextElideMode.ElideRight, avail)
+        if elided != self.text():
+            super().setText(elided)
+
+
 class _TableRowWidget(QFrame):
     """Rendered table row with selection, avatar/icon cell, status pill, and inline actions."""
 
@@ -155,11 +188,11 @@ class _TableRowWidget(QFrame):
                 badge.setPixmap(render_svg_pixmap(row.icon_name or "default", color=icon_col, size=14))
                 c_lay.addWidget(badge)
 
-                lbl = QLabel(val)
+                lbl = _ElidedLabel(val)
                 lbl.setStyleSheet(
                     f"color: {text_main}; font-size: 12.5px; font-weight: 600; background: transparent;"
                 )
-                lbl.setMinimumWidth(60)
+                lbl.setMinimumWidth(0)
                 lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
                 c_lay.addWidget(lbl, stretch=1)
                 self._apply_col_sizing(cell, col)
@@ -194,12 +227,10 @@ class _TableRowWidget(QFrame):
                 self._apply_col_sizing(wrap, col)
                 lay.addWidget(wrap, stretch=col.stretch)
             else:
-                lbl = QLabel(val)
+                lbl = _ElidedLabel(val)
                 lbl.setStyleSheet(
                     f"color: {text_sub}; font-size: 12px; font-weight: 500; background: transparent;"
                 )
-                lbl.setMinimumWidth(40)
-                lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
                 self._apply_col_sizing(lbl, col)
                 lay.addWidget(lbl, stretch=col.stretch)
 
@@ -207,8 +238,10 @@ class _TableRowWidget(QFrame):
     def _apply_col_sizing(w: QWidget, col: TableColumn) -> None:
         if col.width > 0 and col.stretch == 0:
             w.setFixedWidth(col.width)
-        elif col.width > 0:
-            w.setMinimumWidth(col.width)
+            w.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
+        else:
+            w.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+            w.setMinimumWidth(col.width if col.width > 0 else 0)
 
     @staticmethod
     def _status_colors(tone: str, dark: bool) -> Tuple[str, str]:
@@ -307,13 +340,13 @@ class FilterableDataTable(QFrame):
         # Column Header Strip
         self.header_bar = QFrame()
         self.header_bar.setObjectName("DataTableHeader")
-        hdr_lay = QHBoxLayout(self.header_bar)
-        hdr_lay.setContentsMargins(16, 9, 16, 9)
-        hdr_lay.setSpacing(12)
+        self._hdr_lay = QHBoxLayout(self.header_bar)
+        self._hdr_lay.setContentsMargins(16, 9, 16, 9)
+        self._hdr_lay.setSpacing(12)
 
         self.select_all_chk = _SquareCheckBox(False, palette, self)
         self.select_all_chk.toggled.connect(self._on_toggle_all)
-        hdr_lay.addWidget(self.select_all_chk, alignment=Qt.AlignmentFlag.AlignVCenter)
+        self._hdr_lay.addWidget(self.select_all_chk, alignment=Qt.AlignmentFlag.AlignVCenter)
 
         for col in self._columns:
             btn = QPushButton(f"{col.title}  ↕" if col.sortable else col.title)
@@ -323,13 +356,11 @@ class FilterableDataTable(QFrame):
             if col.sortable:
                 btn.setCursor(Qt.CursorShape.PointingHandCursor)
                 btn.clicked.connect(lambda _c=False, k=col.key: self.sort_by(k))
-            if col.width > 0 and col.stretch == 0:
-                btn.setFixedWidth(col.width)
-            elif col.width > 0:
-                btn.setMinimumWidth(col.width)
-            hdr_lay.addWidget(btn, stretch=col.stretch)
+            _TableRowWidget._apply_col_sizing(btn, col)
+            self._hdr_lay.addWidget(btn, stretch=col.stretch)
             self._header_btns[col.key] = btn
         root.addWidget(self.header_bar)
+        self.header_bar.installEventFilter(self)
 
         # Scrollable Page Rows
         self.scroll = QScrollArea()
@@ -342,6 +373,8 @@ class FilterableDataTable(QFrame):
         self._rows_lay.setContentsMargins(0, 0, 0, 0)
         self._rows_lay.setSpacing(0)
         self.scroll.setWidget(self._rows_holder)
+        self.scroll.viewport().installEventFilter(self)
+        self.scroll.verticalScrollBar().rangeChanged.connect(lambda _a, _b: self._sync_header_margin())
         root.addWidget(self.scroll, stretch=1)
 
         # Pagination Footer
@@ -554,6 +587,38 @@ class FilterableDataTable(QFrame):
                 self._rows_lay.addWidget(row_w)
         self._rows_lay.addStretch()
         self._render_pager(total_pages)
+        self._sync_header_margin()
+        QTimer.singleShot(0, self._sync_header_margin)
+
+    def _sync_header_margin(self) -> None:
+        vp = self.scroll.viewport()
+        hdr_w = self.header_bar.width()
+        vp_w = vp.width()
+        if hdr_w <= 0 or vp_w <= 0:
+            return
+        hdr_x = self.header_bar.mapTo(self, QPoint(0, 0)).x()
+        vp_x = vp.mapTo(self, QPoint(0, 0)).x()
+        left_off = max(0, vp_x - hdr_x)
+        right_off = max(0, (hdr_x + hdr_w) - (vp_x + vp_w))
+        cur = self._hdr_lay.contentsMargins()
+        target = (16 + left_off, 9, 16 + right_off, 9)
+        if (cur.left(), cur.top(), cur.right(), cur.bottom()) != target:
+            self._hdr_lay.setContentsMargins(*target)
+            self._hdr_lay.activate()
+
+    def eventFilter(self, watched, event) -> bool:  # noqa: N802
+        if watched in (self.scroll.viewport(), self.header_bar) and event.type() == QEvent.Type.Resize:
+            self._sync_header_margin()
+        return super().eventFilter(watched, event)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._sync_header_margin()
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        self._sync_header_margin()
+        QTimer.singleShot(0, self._sync_header_margin)
 
     def _render_pager(self, total_pages: int) -> None:
         while self.pager_layout.count():
@@ -613,7 +678,7 @@ class FilterableDataTable(QFrame):
             f"#DataTableRow:hover {{ background-color: {row_hover}; }} "
             f"#DataTableFooter {{ background: transparent; border-top: 1px solid {border}; }} "
             f"QPushButton#DataTableColBtn {{ background: transparent; border: none; color: {text_muted}; "
-            "font-size: 11.5px; font-weight: 600; text-align: left; padding: 2px 4px; } "
+            "font-size: 11.5px; font-weight: 600; text-align: left; padding: 2px 0px; } "
             f"QPushButton#DataTableColBtn:hover {{ color: {text_main}; }} "
             f"QLineEdit#TableSearchInput {{ background-color: {input_bg}; color: {text_main}; "
             f"border: 1px solid {border}; border-radius: 9px; padding: 0px 10px; font-size: 12px; }} "
