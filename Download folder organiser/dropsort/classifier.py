@@ -440,6 +440,14 @@ def preview_filename_route(filename: str, config: DropSortConfig) -> Optional[Cl
     pseudo_path = Path(clean)
     if _is_ignorable_name(pseudo_path, config, allow_disk_metadata=False):
         return None
+    if getattr(config, "custom_rules", None):
+        from dropsort.rules_engine import evaluate_custom_rules
+
+        c_res, c_hold, _c_why = evaluate_custom_rules(pseudo_path, config, allow_disk_read=False)
+        if c_hold is not None:
+            return None
+        if c_res is not None:
+            return c_res
     if pseudo_path.suffix.lower() == ".pdf":
         best_cat, _, confidence, signals = score_pdf_rules(pseudo_path.name, "", config.pdf_rules)
         subcat = best_cat or config.pdf_fallback_folder
@@ -525,6 +533,15 @@ def inspect_file_route(
     name_low = path.name.lower()
     if name_low in SYSTEM_NOISE_NAMES or name_low.endswith((".savedsearch", ".search-ms")):
         return None, "skip", "OS metadata file"
+
+    if getattr(config, "custom_rules", None):
+        from dropsort.rules_engine import evaluate_custom_rules
+
+        c_res, c_hold, c_why = evaluate_custom_rules(path, config, allow_disk_read=True)
+        if c_hold is not None:
+            return None, c_hold, c_why
+        if c_res is not None:
+            return c_res, None, None
 
     domains = get_download_origin_domains(path)
 

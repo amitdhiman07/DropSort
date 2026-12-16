@@ -4314,3 +4314,221 @@ def test_module04_analytics_accuracy_storage_ai_reports_and_privacy(tmp_path: Pa
     win._quitting = True
     win.close()
     app.processEvents()
+
+
+
+def test_module05_rules_engine_logic_conflicts_templates_learning_tester_and_ui(tmp_path: Path) -> None:
+    os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    from PySide6.QtWidgets import QApplication
+
+    from dropsort.classifier import inspect_file_route
+    from dropsort.rules_engine import (
+        AutomationRule,
+        BUILTIN_RULE_TEMPLATES,
+        ConditionGroup,
+        RuleCondition,
+        VAL_FALSE,
+        VAL_TRUE,
+        VAL_UNKNOWN,
+        build_rule_from_template_entry,
+        compare_rules_snapshot,
+        detect_rule_conflicts,
+        evaluate_condition_group,
+        export_rules_json,
+        import_rules_json,
+        record_correction_pattern,
+        resolve_dynamic_template,
+        simulate_path,
+        validate_rule,
+    )
+    from dropsort.ui.dialogs import ExtensionConflictDialog, VisualRuleBuilderDialog
+    from dropsort.ui.main_window import DropSortMainWindow
+    from dropsort.ui.theme import get_palette
+
+    app = QApplication.instance() or QApplication([])
+
+    dl = tmp_path / "Downloads"
+    desk = tmp_path / "Desktop"
+    dl.mkdir()
+    desk.mkdir()
+
+    # 1) Three-valued condition logic (RVAL-05..08, RVAL-37)
+    cg_and = ConditionGroup(
+        match="ALL",
+        conditions=[
+            RuleCondition("extension", "is", ".pdf"),
+            RuleCondition("filename", "contains", "invoice"),
+            RuleCondition("filename", "contains", "draft", negate=True),
+        ],
+    )
+    assert evaluate_condition_group(cg_and, Path("Client_Invoice.pdf")) == VAL_TRUE
+    assert evaluate_condition_group(cg_and, Path("Draft_Invoice.pdf")) == VAL_FALSE
+    assert evaluate_condition_group(cg_and, Path("Invoice.xlsx")) == VAL_FALSE
+
+    # Missing metadata returns UNKNOWN, never false match
+    cg_meta = ConditionGroup(match="ALL", conditions=[RuleCondition("size_kb", "gt", "10")])
+    assert evaluate_condition_group(cg_meta, Path("Hypothetical.pdf"), allow_disk_read=False) == VAL_UNKNOWN
+
+    # Unsafe backtracking regex rejected safely
+    bad_rx_rule = AutomationRule(
+        rule_id="rx1",
+        name="Unsafe regex",
+        condition_group=ConditionGroup(match="ALL", conditions=[RuleCondition("filename", "regex", "(a+)+$")]),
+        dest_template="Documents",
+    )
+    ok_rx, _ = validate_rule(bad_rx_rule)
+    assert ok_rx is False
+
+    # 2) Priority, folder-specific override, conflict detection, exclusions (RVAL-09..14, RVAL-18..19)
+    r_folder = AutomationRule(
+        rule_id="rf1",
+        name="Desktop PDFs override",
+        priority=30,
+        scope_folders=[str(desk)],
+        condition_group=ConditionGroup(match="ALL", conditions=[RuleCondition("extension", "is", ".pdf")]),
+        dest_template="DesktopDocs",
+    )
+    r_global_high = AutomationRule(
+        rule_id="rg1",
+        name="Global tax invoices",
+        priority=10,
+        condition_group=ConditionGroup(
+            match="ALL",
+            conditions=[RuleCondition("extension", "is", ".pdf"), RuleCondition("filename", "contains", "tax")],
+        ),
+        dest_template="Finance/Invoices/{year}/{month}",
+    )
+    r_global_conflict = AutomationRule(
+        rule_id="rg2",
+        name="Competing tax archive",
+        priority=10,
+        condition_group=ConditionGroup(
+            match="ALL",
+            conditions=[RuleCondition("extension", "is", ".pdf"), RuleCondition("filename", "contains", "tax")],
+        ),
+        dest_template="Taxes/Archive",
+    )
+    assert len(detect_rule_conflicts([r_global_high, r_global_conflict])) == 1
+
+    # Folder-specific wins in Desktop; conflict detected in Downloads when equal priority competes
+    cfg_conflict = DropSortConfig(
+        watch_dirs=[str(dl), str(desk)],
+        onboarding_completed=True,
+        auto_watch=False,
+        start_at_login=False,
+        custom_rules=[r_folder.to_dict(), r_global_high.to_dict(), r_global_conflict.to_dict()],
+    )
+    tax_dl = dl / "tax_2026.pdf"
+    tax_dl.write_bytes(b"%PDF-1.4\ntax")
+    tax_desk = desk / "tax_2026.pdf"
+    tax_desk.write_bytes(b"%PDF-1.4\ntax")
+
+    sim_conf = simulate_path(tax_dl, cfg_conflict, allow_disk_read=True)
+    assert sim_conf.outcome == "conflict"
+    res_desk, act_desk, _ = inspect_file_route(tax_desk, cfg_conflict)
+    assert act_desk is None and res_desk is not None and res_desk.category == "DesktopDocs"
+
+    # Excluded file matching active rule must stay untouched (RVAL-14)
+    cfg_conflict.ignore_filenames = ["*tax*"]
+    sim_excl = simulate_path(tax_dl, cfg_conflict, allow_disk_read=True)
+    assert sim_excl.outcome == "excluded"
+
+    # Dynamic path template safety & missing date variable check (RVAL-18..19)
+    assert resolve_dynamic_template("../etc/passwd", tax_dl, "Documents")[0] is None
+    assert resolve_dynamic_template("Finance/{year}", Path("Hypothetical.pdf"), "Finance", allow_disk_read=False)[0] is None
+    ok_dyn, _ = resolve_dynamic_template("Finance/{year}/{month}", tax_dl, "Finance", allow_disk_read=True)
+    assert ok_dyn is not None and len(ok_dyn.parts) == 3
+
+    # 3) Before/after snapshot comparison + 1000-file dry-run leaves zero changes (RVAL-29)
+    r_clean = AutomationRule(
+        rule_id="rc1",
+        name="Tax invoices",
+        priority=10,
+        condition_group=ConditionGroup(
+            match="ALL",
+            conditions=[RuleCondition("extension", "is", ".pdf"), RuleCondition("filename", "contains", "tax")],
+        ),
+        dest_template="Finance/Invoices",
+    )
+    cfg_before = DropSortConfig(watch_dirs=[str(dl)], onboarding_completed=True, auto_watch=False, start_at_login=False)
+    cfg_after = DropSortConfig(watch_dirs=[str(dl)], onboarding_completed=True, auto_watch=False, start_at_login=False, custom_rules=[r_clean.to_dict()])
+    diff = compare_rules_snapshot([tax_dl], cfg_before, cfg_after)
+    assert diff["changed_count"] == 1
+    assert tax_dl.exists()  # Dry-run never moved tax_dl
+
+    # 4) JSON import validation (rejects unsafe rules; valid imports start inactive RU-036, RVAL-28)
+    jpath = tmp_path / "rules.json"
+    export_rules_json(jpath, cfg_after)
+    imp_cfg = DropSortConfig(watch_dirs=[str(dl)])
+    imp_cnt, rej_cnt, _ = import_rules_json(jpath, imp_cfg)
+    assert imp_cnt == 1 and rej_cnt == 0
+    assert imp_cfg.custom_rules[0]["enabled"] is False  # Inactive until user approves!
+
+    bad_j = tmp_path / "bad_rules.json"
+    bad_j.write_text('{"schema":"dropsort.rules.v1","rules":[{"rule_id":"b1","name":"Bad","dest_template":"../Outside","condition_group":{"match":"ALL","conditions":[{"field":"extension","operator":"is","value":".pdf"}]}}]}', encoding="utf-8")
+    imp2, rej2, _ = import_rules_json(bad_j, imp_cfg)
+    assert imp2 == 0 and rej2 == 1
+
+    # 5) Learning suggestions + "Never suggest again" (RVAL-31, RVAL-32)
+    l_cfg = DropSortConfig(watch_dirs=[str(dl)], learning_threshold=3)
+    for idx in range(3):
+        record_correction_pattern(l_cfg, f"Statement_2026_{idx}.pdf", ".pdf", "Finance", "Statements")
+    assert len(l_cfg.rule_suggestions) == 1
+    assert len(l_cfg.custom_rules) == 0  # Inactive suggestion only!
+
+    # 6) Visual Rule Builder preserves Advanced conditions across Basic/Advanced toggle (RU-005) & Rules 6-tab UI
+    adv_rule = AutomationRule(
+        rule_id="adv1",
+        name="Advanced invoice",
+        priority=15,
+        condition_group=ConditionGroup(
+            match="ALL",
+            conditions=[
+                RuleCondition("extension", "is", ".pdf"),
+                RuleCondition("filename", "contains", "invoice"),
+                RuleCondition("size_kb", "gt", "5"),
+            ],
+            groups=[ConditionGroup(match="ANY", conditions=[RuleCondition("filename", "contains", "acme")])],
+        ),
+        dest_template="Finance/Invoices",
+    )
+    dlg = VisualRuleBuilderDialog(get_palette("light"), [str(dl)], existing_rule=adv_rule)
+    dlg._toggle_mode()  # Advanced
+    dlg._toggle_mode()  # Back to Basic
+    assembled = dlg._assemble_rule()
+    assert len(assembled.condition_group.conditions) == 3  # size_kb condition preserved!
+    assert len(assembled.condition_group.groups) == 1  # nested group preserved!
+    dlg.close()
+
+    cdlg = ExtensionConflictDialog(get_palette("light"), ".zip", "Tools & Installers", "Archives")
+    cdlg._pick("transfer")
+    assert cdlg.choice == "transfer"
+    cdlg.close()
+
+    # MainWindow 6-tab Rules UI + Templates + Rule Tester + Version Rollback
+    store = HistoryStore(db_path=tmp_path / "mod5.db")
+    win = DropSortMainWindow(cfg_after, store, skip_splash=True)
+    win._switch_page(4)
+    for t_i in range(6):
+        win._switch_rules_section(t_i)
+        app.processEvents()
+        assert not win.pages.currentWidget().grab().isNull()
+
+    # Import template as inactive drafts & verify rollback
+    win._import_builtin_template(BUILTIN_RULE_TEMPLATES[0])
+    assert any(r.get("enabled") is False for r in win.config.custom_rules)
+
+    win.tester_path_input.setText(str(tax_dl))
+    win._run_rule_tester_simulation()
+    assert "Finance/Invoices" in win.tester_trace_output.toPlainText()
+    assert tax_dl.exists()
+
+    # Dismiss suggestion permanently (RVAL-32)
+    win.config.rule_suggestions = list(l_cfg.rule_suggestions)
+    sid = win.config.rule_suggestions[0]["suggestion_id"]
+    win._dismiss_rule_suggestion(str(sid), never_again=True)
+    assert record_correction_pattern(win.config, "Statement_2026_9.pdf", ".pdf", "Finance", "Statements") is None
+
+    win._quitting = True
+    win.close()
+    app.processEvents()

@@ -69,14 +69,25 @@ from dropsort.ui.animations import AnimatedStackedWidget
 from dropsort.ui.avatars import AVATAR_SPECS, render_cartoon_avatar, render_cartoon_avatar_icon
 from dropsort.ui.coffee_studio import CoffeeSupportDialog
 from dropsort.ui.data_table import FilterableDataTable, TableColumn, TableRow
+from dropsort.rules_engine import (
+    AutomationRule,
+    build_rule_from_template_entry,
+    detect_rule_conflicts,
+    export_rules_json,
+    import_rules_json,
+    record_correction_pattern,
+    simulate_path,
+)
 from dropsort.ui.dialogs import (
     ConfirmDialog,
     ConflictResolutionDialog,
+    ExtensionConflictDialog,
     FileDetailsDialog,
     NeedsAttentionDialog,
     PlanReviewDialog,
     RestorationProtectionsDialog,
     UndoConflictDialog,
+    VisualRuleBuilderDialog,
 )
 from dropsort.ui.drop_overlay import DropOverlay
 from dropsort.ui.duplicate_radar import DuplicateRadarDialog
@@ -2442,6 +2453,19 @@ class DropSortMainWindow(QMainWindow):
             dest_spec = f"{new_cat}/{new_sub}" if new_sub else new_cat
             learned_automatically = False
 
+            if rec is not None:
+                sugg = record_correction_pattern(
+                    self.config,
+                    rec.filename,
+                    Path(rec.filename).suffix,
+                    new_cat,
+                    new_sub,
+                )
+                if sugg is not None:
+                    self.config.save()
+                    if hasattr(self, "rule_kpi_suggestions"):
+                        self._refresh_custom_rules_ui()
+
             # Check if download origin domain is unlearned and repeat-corrected
             new_domain = next(
                 (d for d in domains if d not in self.config.domain_rules),
@@ -2587,6 +2611,9 @@ class DropSortMainWindow(QMainWindow):
 
             for tile in (self.tile_organized, self.tile_pending, self.tile_folders):
                 tile.apply_palette(self.palette)
+            if hasattr(self, "rule_kpi_total"):
+                for tile in (self.rule_kpi_total, self.rule_kpi_active, self.rule_kpi_conflicts, self.rule_kpi_suggestions):
+                    tile.apply_palette(self.palette)
             for sw in self._switches:
                 sw.set_palette(self.palette)
             for row in self._setting_rows:
@@ -4278,6 +4305,318 @@ class DropSortMainWindow(QMainWindow):
             f"Destination: PDFs / {res.subcategory}  •  Confidence: {int(res.confidence * 100)}%  •  "
             f"Method: {res.method}  •  Signals: {signals}"
         )
+
+    # ------------------------------------------------------------------ Module 05 Rules & Smart Automation
+    def _switch_rules_section(self, idx: int) -> None:
+        if not hasattr(self, "rules_stack"):
+            return
+        safe_idx = max(0, min(5, int(idx)))
+        self.rules_stack.setCurrentIndex(safe_idx)
+        for i, btn in enumerate(getattr(self, "rules_tab_buttons", [])):
+            btn.setProperty("active", "true" if i == safe_idx else "false")
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+        if getattr(self.config, "rules_active_tab", 0) != safe_idx:
+            self.config.rules_active_tab = safe_idx
+            self.config.save()
+        self._refresh_custom_rules_ui()
+
+    def _refresh_custom_rules_ui(self) -> None:
+        if not hasattr(self, "rule_kpi_total"):
+            return
+        rules = [AutomationRule.from_dict(r) for r in getattr(self.config, "custom_rules", []) if isinstance(r, dict)]
+        active_cnt = sum(1 for r in rules if r.enabled)
+        conflicts = detect_rule_conflicts(rules)
+        suggs = list(getattr(self.config, "rule_suggestions", []))
+
+        self.rule_kpi_total.set_data(len(rules), "configured custom rules", delta_text=str(len(rules)), delta_tone="neutral")
+        self.rule_kpi_active.set_data(active_cnt, "enabled for evaluation", delta_text=str(active_cnt), delta_tone="up" if active_cnt else "neutral")
+        self.rule_kpi_conflicts.set_data(len(conflicts), "equal-priority overlaps", delta_text="Clean" if not conflicts else f"! {len(conflicts)}", delta_tone="up" if not conflicts else "down")
+        self.rule_kpi_suggestions.set_data(len(suggs), "awaiting user approval", delta_text=str(len(suggs)), delta_tone="neutral")
+
+        if hasattr(self, "custom_rules_list_layout"):
+            while self.custom_rules_list_layout.count():
+                it = self.custom_rules_list_layout.takeAt(0)
+                w = it.widget()
+                if w is not None:
+                    w.hide()
+                    w.setParent(None)
+                    w.deleteLater()
+            q = (self.rules_search_input.text().strip().lower() if hasattr(self, "rules_search_input") else "")
+            filtered = [r for r in rules if not q or q in r.name.lower() or q in r.dest_template.lower()]
+            if not filtered:
+                empty_lbl = QLabel("No custom rules yet — click '+ Create rule' or import a template pack.")
+                empty_lbl.setStyleSheet(f"color: {self.palette.text_muted}; font-size: 12.5px;")
+                self.custom_rules_list_layout.addWidget(empty_lbl)
+            else:
+                for rule in sorted(filtered, key=lambda x: (x.priority, x.name.lower())):
+                    row = QFrame()
+                    row.setObjectName("SubPanel")
+                    rl = QHBoxLayout(row)
+                    rl.setContentsMargins(12, 8, 12, 8)
+                    rl.setSpacing(8)
+                    scope_txt = Path(rule.scope_folders[0]).name if rule.scope_folders else "All folders"
+                    state_txt = "Active" if rule.enabled else "Draft"
+                    lbl = QLabel(f"[P{rule.priority}] {rule.name}  •  → {rule.dest_template}  ({scope_txt}, v{rule.version}, {state_txt})")
+                    lbl.setWordWrap(True)
+                    rl.addWidget(lbl, stretch=1)
+
+                    tog_btn = QPushButton("Disable" if rule.enabled else "Enable")
+                    tog_btn.setObjectName("OutlinedBtn")
+                    tog_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+                    tog_btn.clicked.connect(lambda _c=False, rid=rule.rule_id: self._toggle_custom_rule(rid))
+                    rl.addWidget(tog_btn)
+
+                    ed_btn = QPushButton("Edit")
+                    ed_btn.setObjectName("OutlinedBtn")
+                    ed_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+                    ed_btn.clicked.connect(lambda _c=False, rl_obj=rule: self._open_visual_rule_builder(rl_obj))
+                    rl.addWidget(ed_btn)
+
+                    if rule.versions:
+                        rb_btn = QPushButton("Rollback")
+                        rb_btn.setObjectName("OutlinedBtn")
+                        rb_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+                        rb_btn.clicked.connect(lambda _c=False, rid=rule.rule_id: self._rollback_custom_rule(rid))
+                        rl.addWidget(rb_btn)
+
+                    del_btn = QPushButton("Delete")
+                    del_btn.setObjectName("OutlinedBtn")
+                    del_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+                    del_btn.clicked.connect(lambda _c=False, rid=rule.rule_id: self._delete_custom_rule(rid))
+                    rl.addWidget(del_btn)
+                    self.custom_rules_list_layout.addWidget(row)
+                self.custom_rules_list_layout.addStretch()
+
+        if hasattr(self, "smart_status_lbl"):
+            import shutil as _sh
+            ol = "Connected/Enabled" if self.config.use_ollama_fallback else "Disabled"
+            ocr = "Available" if _sh.which("tesseract") else "Setup Required"
+            self.smart_status_lbl.setText(f"Local AI: {ol} ({self.config.ollama_model})  •  OCR Engine: {ocr}  •  Learning threshold: {getattr(self.config, 'learning_threshold', 3)} corrections")
+            while self.suggestions_layout.count():
+                it = self.suggestions_layout.takeAt(0)
+                w = it.widget()
+                if w is not None:
+                    w.hide()
+                    w.setParent(None)
+                    w.deleteLater()
+            if not suggs:
+                sl = QLabel("No pending learning suggestions.")
+                sl.setStyleSheet(f"color: {self.palette.text_muted}; font-size: 12px;")
+                self.suggestions_layout.addWidget(sl)
+            else:
+                for sg in suggs:
+                    sr = QFrame()
+                    sr.setObjectName("SubPanel")
+                    srl = QHBoxLayout(sr)
+                    srl.setContentsMargins(10, 8, 10, 8)
+                    ev_txt = ", ".join(sg.get("evidence", [])[:3])
+                    s_lbl = QLabel(f"{sg.get('name', 'Suggested rule')}  (Evidence: {ev_txt})")
+                    s_lbl.setWordWrap(True)
+                    srl.addWidget(s_lbl, stretch=1)
+                    sid = str(sg.get("suggestion_id", ""))
+                    app_b = QPushButton("Approve")
+                    app_b.setObjectName("PrimaryBtn")
+                    app_b.clicked.connect(lambda _c=False, i=sid: self._approve_rule_suggestion(i))
+                    dis_b = QPushButton("Dismiss")
+                    dis_b.setObjectName("OutlinedBtn")
+                    dis_b.clicked.connect(lambda _c=False, i=sid: self._dismiss_rule_suggestion(i, never_again=False))
+                    nev_b = QPushButton("Never suggest")
+                    nev_b.setObjectName("OutlinedBtn")
+                    nev_b.clicked.connect(lambda _c=False, i=sid: self._dismiss_rule_suggestion(i, never_again=True))
+                    srl.addWidget(app_b)
+                    srl.addWidget(dis_b)
+                    srl.addWidget(nev_b)
+                    self.suggestions_layout.addWidget(sr)
+
+        if hasattr(self, "exclusions_summary_lbl"):
+            prots = self.store.list_restoration_protections()
+            self.exclusions_summary_lbl.setText(
+                f"System protections: Active (OS/app internals, partial downloads, symlinks, .git repos)\n"
+                f"Custom filename exclusions: {len(self.config.ignore_filenames)}  •  "
+                f"Temporary 24h ignores: {len(self.config.temporary_ignores)}  •  "
+                f"Undo-protected files: {len(prots)}"
+            )
+
+    def _open_visual_rule_builder(self, existing_rule: Optional[AutomationRule] = None) -> None:
+        dlg = VisualRuleBuilderDialog(
+            palette=self.palette,
+            watch_dirs=self.config.watch_dirs,
+            existing_rule=existing_rule,
+            max_depth=max(4, int(self.config.ai_max_depth) + 1),
+            parent=self,
+        )
+        if dlg.exec() != QDialog.DialogCode.Accepted or dlg.built_rule is None:
+            return
+        new_dict = dlg.built_rule.to_dict()
+        updated = [r for r in self.config.custom_rules if str(r.get("rule_id")) != dlg.built_rule.rule_id]
+        updated.append(new_dict)
+        self.config.custom_rules = updated
+        self.config.save()
+        self._refresh_custom_rules_ui()
+        # Do NOT silently move existing files when saving rule (RVAL-30); rescan Preview only
+        self._show_toast(f"Saved rule '{dlg.built_rule.name}' v{dlg.built_rule.version} (existing files untouched)")
+        self._start_background_scan()
+
+    def _toggle_custom_rule(self, rule_id: str) -> None:
+        for r in self.config.custom_rules:
+            if str(r.get("rule_id")) == rule_id:
+                r["enabled"] = not bool(r.get("enabled", True))
+                break
+        self.config.save()
+        self._refresh_custom_rules_ui()
+        self._start_background_scan()
+
+    def _rollback_custom_rule(self, rule_id: str) -> None:
+        """Restore previous rule configuration version without touching organized files (RVAL-38)."""
+        for r in self.config.custom_rules:
+            if str(r.get("rule_id")) == rule_id:
+                versions = list(r.get("versions", []))
+                if not versions:
+                    return
+                prev = versions.pop()
+                r["name"] = prev.get("name", r.get("name"))
+                r["priority"] = prev.get("priority", r.get("priority"))
+                r["dest_template"] = prev.get("dest_template", r.get("dest_template"))
+                r["rename_template"] = prev.get("rename_template", r.get("rename_template"))
+                r["condition_group"] = prev.get("condition_group", r.get("condition_group"))
+                r["scope_folders"] = prev.get("scope_folders", r.get("scope_folders"))
+                r["action_type"] = prev.get("action_type", r.get("action_type"))
+                r["policy"] = prev.get("policy", r.get("policy"))
+                r["version"] = int(prev.get("version", 1))
+                r["versions"] = versions
+                self.config.save()
+                self._refresh_custom_rules_ui()
+                self._show_toast(f"Restored configuration for '{r['name']}' to v{r['version']} (files untouched)")
+                self._start_background_scan()
+                return
+
+    def _delete_custom_rule(self, rule_id: str) -> None:
+        confirmed = ConfirmDialog.ask(
+            parent=self,
+            palette=self.palette,
+            title="Delete custom rule?",
+            message="This deletes the custom rule configuration. Existing organized files are left untouched.",
+            confirm_text="Delete rule",
+            cancel_text="Keep rule",
+            tone="warning",
+        )
+        if not confirmed:
+            return
+        self.config.custom_rules = [r for r in self.config.custom_rules if str(r.get("rule_id")) != rule_id]
+        self.config.save()
+        self._refresh_custom_rules_ui()
+        self._start_background_scan()
+
+    def _import_rules_json_dialog(self) -> None:
+        in_path, _ = QFileDialog.getOpenFileName(
+            self, "Import DropSort Rules JSON", str(Path.home()), "JSON Files (*.json)"
+        )
+        if not in_path:
+            return
+        try:
+            imp, rej, notes = import_rules_json(Path(in_path), self.config)
+            self.config.save()
+            self._refresh_custom_rules_ui()
+            msg = f"Imported {imp} rule(s) as inactive drafts."
+            if rej:
+                msg += f" Rejected {rej}: {notes[0]}"
+            self._show_toast(msg)
+        except Exception as exc:
+            ConfirmDialog.notify(self, self.palette, "Import Failed", str(exc), tone="warning")
+
+    def _export_rules_json_dialog(self) -> None:
+        out_path, _ = QFileDialog.getSaveFileName(
+            self, "Export DropSort Rules JSON", str(Path.home() / "dropsort_rules.json"), "JSON Files (*.json)"
+        )
+        if not out_path:
+            return
+        export_rules_json(Path(out_path), self.config)
+        self._show_toast(f"Exported {len(self.config.custom_rules)} custom rule(s)")
+
+    def _import_builtin_template(self, tpl: Dict[str, object]) -> None:
+        tid = str(tpl.get("id", "tpl"))
+        added = 0
+        for item in tpl.get("rules", []):  # type: ignore[attr-defined]
+            if isinstance(item, dict):
+                rule = build_rule_from_template_entry(item, tid)
+                self.config.custom_rules.append(rule.to_dict())
+                added += 1
+        self.config.save()
+        self._refresh_custom_rules_ui()
+        self._switch_rules_section(0)
+        self._show_toast(f"Imported {added} rule(s) from '{tpl.get('title')}' as inactive drafts")
+
+    def _approve_rule_suggestion(self, suggestion_id: str) -> None:
+        target = next((s for s in self.config.rule_suggestions if str(s.get("suggestion_id")) == suggestion_id), None)
+        if not target:
+            return
+        rule = build_rule_from_template_entry(
+            {
+                "name": str(target.get("name", "Learned rule")),
+                "extension": str(target.get("extension", "")),
+                "keyword": str(target.get("keyword", "")),
+                "dest": str(target.get("dest", "Documents")),
+                "priority": 18,
+            },
+            "learned",
+        )
+        rule.enabled = True  # Explicitly approved by user!
+        self.config.custom_rules.append(rule.to_dict())
+        self.config.rule_suggestions = [s for s in self.config.rule_suggestions if str(s.get("suggestion_id")) != suggestion_id]
+        self.config.save()
+        self._refresh_custom_rules_ui()
+        self._show_toast(f"Activated learned rule '{rule.name}'")
+        self._start_background_scan()
+
+    def _dismiss_rule_suggestion(self, suggestion_id: str, never_again: bool = False) -> None:
+        target = next((s for s in self.config.rule_suggestions if str(s.get("suggestion_id")) == suggestion_id), None)
+        if target and never_again:
+            sig = str(target.get("signature", "")).lower()
+            if sig and sig not in self.config.dismissed_learning_patterns:
+                self.config.dismissed_learning_patterns.append(sig)
+        self.config.rule_suggestions = [s for s in self.config.rule_suggestions if str(s.get("suggestion_id")) != suggestion_id]
+        self.config.save()
+        self._refresh_custom_rules_ui()
+
+    def _run_rule_tester_simulation(self) -> None:
+        raw = self.tester_path_input.text().strip() if hasattr(self, "tester_path_input") else ""
+        if not raw:
+            return
+        p = Path(raw).expanduser()
+        res = simulate_path(p, self.config, allow_disk_read=p.exists())
+        lines = [
+            f"Simulation Result: {res.outcome.upper()}  (Dry-run only — zero files modified)",
+            f"File: {res.filename}",
+            f"Proposed Destination: {res.proposed_dest}",
+            f"Proposed Name: {res.proposed_name}",
+            f"Winning Rule: {res.winning_rule}",
+            "",
+            "DECISION TRACE:",
+        ]
+        for step in res.trace:
+            lines.append(f"• {step.stage} [{step.status.upper()}]: {step.detail}")
+        self.tester_trace_output.setPlainText("\n".join(lines))
+
+    def _run_watched_folder_simulation(self) -> None:
+        root = Path(self._active_folder).expanduser() if self._active_folder != "All" else Path(self.config.watch_dirs[0]).expanduser()
+        if not root.exists():
+            return
+        counts = {"ready": 0, "review": 0, "excluded": 0, "conflict": 0, "unmatched": 0}
+        sample_lines: List[str] = []
+        managed = {m.lower() for m in self.config.managed_root_folders()}
+        for item in sorted(root.iterdir()):
+            if item.is_dir() or item.name.lower() in managed:
+                continue
+            sim = simulate_path(item, self.config, allow_disk_read=True)
+            counts[sim.outcome] = counts.get(sim.outcome, 0) + 1
+            if len(sample_lines) < 30:
+                sample_lines.append(f"[{sim.outcome.upper()}] {sim.filename} → {sim.proposed_dest} ({sim.winning_rule})")
+        hdr = (
+            f"Folder Simulation: {root.name} (Dry-run only — zero files moved)\n"
+            f"Ready: {counts['ready']} · Review: {counts['review']} · Excluded: {counts['excluded']} · Conflicts: {counts['conflict']} · Unmatched: {counts['unmatched']}\n\n"
+        )
+        self.tester_trace_output.setPlainText(hdr + ("\n".join(sample_lines) if sample_lines else "No pending files in folder."))
 
     def _test_ollama(self) -> None:
         ok, msg = test_ollama_connection(

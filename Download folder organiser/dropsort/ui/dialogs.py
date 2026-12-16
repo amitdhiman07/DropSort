@@ -1087,3 +1087,396 @@ class RestorationProtectionsDialog(QDialog):
         super().showEvent(event)
         if not self._mac_dialog_configured and sys.platform == "darwin":
             self._mac_dialog_configured = configure_macos_frameless_dialog(int(self.winId()))
+
+
+
+class VisualRuleBuilderDialog(QDialog):
+    """Module 05 Visual Rule Builder supporting Basic & Advanced modes without data loss."""
+
+    def __init__(
+        self,
+        palette: Palette,
+        watch_dirs: Sequence[str],
+        existing_rule: Optional[object] = None,
+        max_depth: int = 4,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        from dropsort.rules_engine import AutomationRule, ConditionGroup, RuleCondition
+
+        self.setModal(True)
+        self.setWindowFlags(Qt.WindowType.Dialog | Qt.WindowType.FramelessWindowHint)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self._palette = palette
+        self._max_depth = max_depth
+        self._mac_dialog_configured = False
+        self._advanced_mode = False
+        self.built_rule: Optional[AutomationRule] = None
+
+        if isinstance(existing_rule, AutomationRule):
+            self._rule = AutomationRule.from_dict(existing_rule.to_dict())
+            self._is_edit = True
+        else:
+            self._rule = AutomationRule(
+                rule_id="",
+                name="New organization rule",
+                priority=20,
+                enabled=True,
+                condition_group=ConditionGroup(
+                    match="ALL",
+                    conditions=[
+                        RuleCondition(field="extension", operator="is", value=".pdf"),
+                        RuleCondition(field="filename", operator="contains", value=""),
+                    ],
+                ),
+                dest_template="Documents",
+            )
+            self._is_edit = False
+
+        # Preserve all advanced conditions/subgroups even when user works in Basic mode (RU-005)
+        conds = list(self._rule.condition_group.conditions)
+        self._primary_ext = next((c for c in conds if c.field == "extension" and not c.negate), RuleCondition("extension", "is", ""))
+        self._primary_fn = next((c for c in conds if c.field == "filename" and not c.negate), RuleCondition("filename", "contains", ""))
+        self._extra_conditions: List[RuleCondition] = [
+            c for c in conds if c is not self._primary_ext and c is not self._primary_fn
+        ]
+        self._preserved_groups = list(self._rule.condition_group.groups)
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(16, 16, 16, 16)
+
+        self.card = _FolderDialogCard(palette, "info")
+        self.card.setMinimumWidth(560)
+        self.card.setMaximumWidth(640)
+        shadow = QGraphicsDropShadowEffect(self.card)
+        shadow.setBlurRadius(34)
+        shadow.setOffset(0, 12)
+        shadow.setColor(QColor(0, 0, 0, 80 if palette.name == "light" else 155))
+        self.card.setGraphicsEffect(shadow)
+
+        lay = QVBoxLayout(self.card)
+        lay.setContentsMargins(24, 34, 24, 22)
+        lay.setSpacing(10)
+
+        hdr = QHBoxLayout()
+        t_lbl = QLabel("Edit Organization Rule" if self._is_edit else "Create Organization Rule")
+        t_lbl.setStyleSheet("color: #FFFFFF; font-size: 16px; font-weight: 700; background: transparent; border: none;")
+        hdr.addWidget(t_lbl)
+        hdr.addStretch()
+        self.mode_toggle_btn = QPushButton("Basic mode")
+        self.mode_toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.mode_toggle_btn.setStyleSheet(
+            "QPushButton { background: rgba(255, 255, 255, 0.22); color: #FFFFFF; "
+            "border: 1px solid rgba(255, 255, 255, 0.4); border-radius: 12px; padding: 4px 12px; font-size: 11.5px; font-weight: 700; }"
+        )
+        self.mode_toggle_btn.clicked.connect(self._toggle_mode)
+        hdr.addWidget(self.mode_toggle_btn)
+        lay.addLayout(hdr)
+
+        form_frame = QFrame()
+        form_frame.setStyleSheet(
+            "background: rgba(255, 255, 255, 0.14); border: 1px solid rgba(255, 255, 255, 0.24); border-radius: 12px;"
+        )
+        form = QVBoxLayout(form_frame)
+        form.setContentsMargins(14, 12, 14, 12)
+        form.setSpacing(8)
+
+        input_qss = (
+            f"QLineEdit {{ background: {palette.bg_surface}; color: {palette.text_primary}; "
+            f"border: 1px solid {palette.border}; border-radius: 9px; padding: 6px 10px; font-size: 12.5px; }}"
+        )
+        lbl_qss = "color: rgba(255, 255, 255, 0.92); font-size: 11px; font-weight: 700; border: none; background: transparent;"
+
+        nl = QLabel("Rule name")
+        nl.setStyleSheet(lbl_qss)
+        form.addWidget(nl)
+        self.name_input = QLineEdit(self._rule.name)
+        self.name_input.setStyleSheet(input_qss)
+        form.addWidget(self.name_input)
+
+        sl = QLabel("01 WHERE (Watched folder scope)")
+        sl.setStyleSheet(lbl_qss)
+        form.addWidget(sl)
+        self.scope_combo = ModernDropdown(palette, placeholder="All watched folders", compact=True, parent=self)
+        self.scope_combo.addItem("All watched folders", "")
+        for d in watch_dirs:
+            self.scope_combo.addItem(Path(d).name or str(d), str(d))
+        if self._rule.scope_folders:
+            idx = self.scope_combo.findData(self._rule.scope_folders[0])
+            if idx >= 0:
+                self.scope_combo.setCurrentIndex(idx)
+        form.addWidget(self.scope_combo)
+
+        il = QLabel("02 IF (Conditions)")
+        il.setStyleSheet(lbl_qss)
+        form.addWidget(il)
+        cond_row = QHBoxLayout()
+        cond_row.setSpacing(8)
+        self.ext_input = QLineEdit(self._primary_ext.value)
+        self.ext_input.setPlaceholderText("Extensions (e.g. .pdf, .xlsx)")
+        self.ext_input.setStyleSheet(input_qss)
+        self.fn_op_combo = ModernDropdown(palette, placeholder="Operator", compact=True, parent=self)
+        for olbl, ok in (("Filename contains", "contains"), ("Starts with", "starts_with"), ("Wildcard", "wildcard"), ("Regex", "regex")):
+            self.fn_op_combo.addItem(olbl, ok)
+        op_i = self.fn_op_combo.findData(self._primary_fn.operator)
+        if op_i >= 0:
+            self.fn_op_combo.setCurrentIndex(op_i)
+        self.fn_input = QLineEdit(self._primary_fn.value)
+        self.fn_input.setPlaceholderText("Keyword / pattern (optional)")
+        self.fn_input.setStyleSheet(input_qss)
+        cond_row.addWidget(self.ext_input, stretch=1)
+        cond_row.addWidget(self.fn_op_combo)
+        cond_row.addWidget(self.fn_input, stretch=1)
+        form.addLayout(cond_row)
+
+        # Advanced container (hidden in Basic mode without discarding advanced state!)
+        self.adv_panel = QWidget()
+        self.adv_panel.setStyleSheet("background: transparent; border: none;")
+        adv_lay = QVBoxLayout(self.adv_panel)
+        adv_lay.setContentsMargins(0, 4, 0, 0)
+        adv_lay.setSpacing(6)
+
+        adv_top = QHBoxLayout()
+        self.match_combo = ModernDropdown(palette, placeholder="Logic", compact=True, parent=self)
+        self.match_combo.addItem("Match ALL (AND)", "ALL")
+        self.match_combo.addItem("Match ANY (OR)", "ANY")
+        mi = self.match_combo.findData(self._rule.condition_group.match.upper())
+        if mi >= 0:
+            self.match_combo.setCurrentIndex(mi)
+        self.prio_input = QLineEdit(str(self._rule.priority))
+        self.prio_input.setFixedWidth(90)
+        self.prio_input.setStyleSheet(input_qss)
+        self.policy_combo = ModernDropdown(palette, placeholder="Policy", compact=True, parent=self)
+        self.policy_combo.addItem("Follow folder mode", "folder_mode")
+        self.policy_combo.addItem("Always require approval", "review")
+        self.policy_combo.addItem("Auto-execute when allowed", "auto")
+        pi = self.policy_combo.findData(self._rule.policy)
+        if pi >= 0:
+            self.policy_combo.setCurrentIndex(pi)
+        adv_top.addWidget(self.match_combo)
+        adv_top.addWidget(self.policy_combo)
+        adv_top.addWidget(self.prio_input)
+        adv_lay.addLayout(adv_top)
+
+        self.not_input = QLineEdit(
+            ", ".join(c.value for c in self._extra_conditions if c.field == "filename" and c.negate)
+        )
+        self.not_input.setPlaceholderText("Exclude filenames containing (NOT condition, e.g. draft, temp)")
+        self.not_input.setStyleSheet(input_qss)
+        adv_lay.addWidget(self.not_input)
+
+        self.rename_input = QLineEdit(self._rule.rename_template)
+        self.rename_input.setPlaceholderText("Optional rename template (e.g. {year}-{month}_{original_name})")
+        self.rename_input.setStyleSheet(input_qss)
+        adv_lay.addWidget(self.rename_input)
+
+        self.extra_note_lbl = QLabel(
+            f"Preserving {len(self._extra_conditions)} extra condition(s) & {len(self._preserved_groups)} nested group(s)."
+            if (self._extra_conditions or self._preserved_groups)
+            else "Tip: Dynamic variables allowed: {category}, {year}, {month}, {month_name}"
+        )
+        self.extra_note_lbl.setStyleSheet("color: rgba(255, 255, 255, 0.85); font-size: 11px; border: none; background: transparent;")
+        adv_lay.addWidget(self.extra_note_lbl)
+
+        self.adv_panel.setVisible(False)
+        form.addWidget(self.adv_panel)
+
+        dl = QLabel("03 THEN (Destination relative to watched folder)")
+        dl.setStyleSheet(lbl_qss)
+        form.addWidget(dl)
+        self.dest_input = QLineEdit(self._rule.dest_template)
+        self.dest_input.setPlaceholderText("e.g. Finance/Invoices/{year} or Documents")
+        self.dest_input.setStyleSheet(input_qss)
+        form.addWidget(self.dest_input)
+
+        self.test_sample_input = QLineEdit("Client_Invoice_2026.pdf")
+        self.test_sample_input.setStyleSheet(input_qss)
+        form.addWidget(self.test_sample_input)
+
+        self.live_preview_lbl = QLabel("")
+        self.live_preview_lbl.setWordWrap(True)
+        self.live_preview_lbl.setStyleSheet("color: #FFFFFF; font-size: 11.5px; font-weight: 600; border: none; background: transparent;")
+        form.addWidget(self.live_preview_lbl)
+
+        for w in (self.name_input, self.ext_input, self.fn_input, self.dest_input, self.test_sample_input, self.not_input, self.rename_input):
+            w.textChanged.connect(lambda _t: self._update_live_preview())
+        self._update_live_preview()
+        lay.addWidget(form_frame)
+
+        foot = QHBoxLayout()
+        foot.setSpacing(10)
+        foot.addStretch()
+        cancel_btn = QPushButton("Cancel")
+        cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        cancel_btn.setStyleSheet(
+            "QPushButton { background: rgba(255, 255, 255, 0.18); color: #FFFFFF; "
+            "border: 1px solid rgba(255, 255, 255, 0.32); border-radius: 14px; padding: 7px 16px; font-size: 12px; font-weight: 600; }"
+        )
+        cancel_btn.clicked.connect(self.reject)
+        self.save_btn = QPushButton("Validate & save rule")
+        self.save_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.save_btn.setStyleSheet(
+            "QPushButton { background: rgba(255, 255, 255, 0.95); color: #0F172A; "
+            "border-radius: 14px; padding: 7px 18px; font-size: 12px; font-weight: 700; border: none; }"
+        )
+        self.save_btn.clicked.connect(self._on_save)
+        foot.addWidget(cancel_btn)
+        foot.addWidget(self.save_btn)
+        lay.addLayout(foot)
+
+        outer.addWidget(self.card)
+
+    def _toggle_mode(self) -> None:
+        self._advanced_mode = not self._advanced_mode
+        self.adv_panel.setVisible(self._advanced_mode)
+        self.mode_toggle_btn.setText("Advanced mode" if self._advanced_mode else "Basic mode")
+
+    def _assemble_rule(self):
+        from dropsort.rules_engine import AutomationRule, ConditionGroup, RuleCondition
+
+        conds: List[RuleCondition] = []
+        if self.ext_input.text().strip():
+            conds.append(RuleCondition(field="extension", operator="is", value=self.ext_input.text().strip()))
+        if self.fn_input.text().strip():
+            conds.append(
+                RuleCondition(
+                    field="filename",
+                    operator=str(self.fn_op_combo.currentData() or "contains"),
+                    value=self.fn_input.text().strip(),
+                )
+            )
+        # Preserve non-filename-negate extra conditions
+        kept_extra = [c for c in self._extra_conditions if not (c.field == "filename" and c.negate)]
+        conds.extend(kept_extra)
+        if self.not_input.text().strip():
+            conds.append(
+                RuleCondition(field="filename", operator="contains", value=self.not_input.text().strip(), negate=True)
+            )
+
+        try:
+            prio = int(self.prio_input.text().strip() or "20")
+        except ValueError:
+            prio = 20
+        dest = self.dest_input.text().strip() or "Documents"
+        parts = dest.split("/", 1)
+        scope_val = str(self.scope_combo.currentData() or "").strip()
+
+        r = AutomationRule(
+            rule_id=self._rule.rule_id or __import__("uuid").uuid4().hex[:10],
+            name=self.name_input.text().strip() or "Custom rule",
+            priority=prio,
+            enabled=self._rule.enabled if self._is_edit else False,  # Safe default or preserve edit state
+            version=(self._rule.version + 1) if self._is_edit else 1,
+            scope_folders=[scope_val] if scope_val else [],
+            condition_group=ConditionGroup(
+                match=str(self.match_combo.currentData() or "ALL"),
+                conditions=conds,
+                groups=list(self._preserved_groups),
+            ),
+            action_type="move_and_rename" if self.rename_input.text().strip() else "move",
+            dest_template=dest,
+            rename_template=self.rename_input.text().strip(),
+            category=parts[0],
+            subcategory=parts[1] if len(parts) > 1 else "",
+            policy=str(self.policy_combo.currentData() or "folder_mode"),
+            versions=list(self._rule.versions),
+            created_at=self._rule.created_at or __import__("datetime").datetime.now().isoformat(),
+            updated_at=__import__("datetime").datetime.now().isoformat(),
+        )
+        if self._is_edit:
+            r.versions.append(self._rule.snapshot_version())
+        return r
+
+    def _update_live_preview(self) -> None:
+        from dropsort.rules_engine import VAL_TRUE, evaluate_condition_group, resolve_dynamic_template, validate_rule
+
+        r = self._assemble_rule()
+        ok, msg = validate_rule(r, max_depth=self._max_depth)
+        if not ok:
+            self.live_preview_lbl.setText(f"Validation error: {msg}")
+            return
+        sample = Path(self.test_sample_input.text().strip() or "Sample.pdf")
+        ev = evaluate_condition_group(r.condition_group, sample, allow_disk_read=False)
+        rel, err = resolve_dynamic_template(r.dest_template, sample, r.category, r.subcategory, allow_disk_read=False, max_depth=self._max_depth)
+        dest_txt = str(rel) if rel is not None else (err or "Pending metadata")
+        self.live_preview_lbl.setText(f"Match check: {ev}  •  Proposed: {dest_txt}")
+
+    def _on_save(self) -> None:
+        from dropsort.rules_engine import validate_rule
+
+        r = self._assemble_rule()
+        ok, msg = validate_rule(r, max_depth=self._max_depth)
+        if not ok:
+            self.live_preview_lbl.setText(f"Validation error: {msg}")
+            return
+        self.built_rule = r
+        self.accept()
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        if not self._mac_dialog_configured and sys.platform == "darwin":
+            self._mac_dialog_configured = configure_macos_frameless_dialog(int(self.winId()))
+
+
+class ExtensionConflictDialog(QDialog):
+    """Conflict prompt when mapping an extension already assigned to another active category (RU-018)."""
+
+    def __init__(
+        self,
+        palette: Palette,
+        extension: str,
+        current_category: str,
+        new_category: str,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setModal(True)
+        self.setWindowFlags(Qt.WindowType.Dialog | Qt.WindowType.FramelessWindowHint)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self._palette = palette
+        self._mac_dialog_configured = False
+        self.choice: str = "keep"  # "transfer" | "keep" | "conditional"
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(16, 16, 16, 16)
+        self.card = _FolderDialogCard(palette, "warning")
+        self.card.setMinimumWidth(440)
+        lay = QVBoxLayout(self.card)
+        lay.setContentsMargins(24, 34, 24, 22)
+        lay.setSpacing(10)
+
+        t_lbl = QLabel(f"Extension '{extension}' Already Assigned")
+        t_lbl.setStyleSheet("color: #FFFFFF; font-size: 16px; font-weight: 700; background: transparent;")
+        s_lbl = QLabel(
+            f"'{extension}' currently defaults to '{current_category}'.\n"
+            f"Choose how to handle mapping it to '{new_category}' (existing files are never moved silently):"
+        )
+        s_lbl.setWordWrap(True)
+        s_lbl.setStyleSheet("color: rgba(255,255,255,0.9); font-size: 12px; background: transparent;")
+        lay.addWidget(t_lbl)
+        lay.addWidget(s_lbl)
+
+        self.transfer_btn = QPushButton(f"Transfer {extension} to {new_category}")
+        self.keep_btn = QPushButton(f"Keep existing mapping ({current_category})")
+        self.cond_btn = QPushButton("Create conditional rule instead")
+        for b, primary in ((self.transfer_btn, True), (self.keep_btn, False), (self.cond_btn, False)):
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.setStyleSheet(
+                "QPushButton { background: rgba(255,255,255,0.94); color: #0F172A; border-radius: 11px; padding: 8px 14px; font-weight: 700; border: none; }"
+                if primary
+                else "QPushButton { background: rgba(255,255,255,0.16); color: #FFFFFF; border: 1px solid rgba(255,255,255,0.32); border-radius: 11px; padding: 8px 14px; font-weight: 600; }"
+            )
+            lay.addWidget(b)
+        self.transfer_btn.clicked.connect(lambda: self._pick("transfer"))
+        self.keep_btn.clicked.connect(lambda: self._pick("keep"))
+        self.cond_btn.clicked.connect(lambda: self._pick("conditional"))
+        outer.addWidget(self.card)
+
+    def _pick(self, c: str) -> None:
+        self.choice = c
+        self.accept()
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        if not self._mac_dialog_configured and sys.platform == "darwin":
+            self._mac_dialog_configured = configure_macos_frameless_dialog(int(self.winId()))

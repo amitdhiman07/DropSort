@@ -294,6 +294,12 @@ class DropSortConfig:
     organization_mode: str = "smart_review"  # "automatic", "smart_review", "manual"
     analytics_active_tab: int = 0
     analytics_period_days: int = 14
+    rules_active_tab: int = 0
+    custom_rules: List[Dict[str, object]] = field(default_factory=list)
+    rule_suggestions: List[Dict[str, object]] = field(default_factory=list)
+    correction_counts: Dict[str, List[Dict[str, str]]] = field(default_factory=dict)
+    dismissed_learning_patterns: List[str] = field(default_factory=list)
+    learning_threshold: int = 3
     report_presets: Dict[str, Dict[str, object]] = field(default_factory=dict)
     folder_organization_modes: Dict[str, str] = field(default_factory=dict)
     ignore_filenames: List[str] = field(default_factory=list)
