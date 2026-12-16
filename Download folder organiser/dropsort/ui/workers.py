@@ -64,10 +64,16 @@ class OrganizeWorker(QThread):
     stage = Signal(str, str)
     finished_records = Signal(list)
 
-    def __init__(self, organizer: Organizer, plans: Optional[List[MovePlan]] = None) -> None:
+    def __init__(
+        self,
+        organizer: Organizer,
+        plans: Optional[List[MovePlan]] = None,
+        respect_restoration_protection: bool = False,
+    ) -> None:
         super().__init__()
         self.organizer = organizer
         self.plans = plans
+        self.respect_restoration_protection = respect_restoration_protection
 
     def run(self) -> None:
         try:
@@ -89,12 +95,15 @@ class OrganizeWorker(QThread):
             plans = self.organizer.scan_plans(
                 progress_cb=_interruptible_progress(self, self.progress)
             )
+            if self.respect_restoration_protection:
+                plans = [p for p in plans if not self.organizer.store.is_restoration_protected(p.source_path)]
             if plans:
                 self.stage.emit("organizing", f"{len(plans)} pending file(s)")
             records = self.organizer.organize_plans(
                 plans,
                 progress_cb=_interruptible_progress(self, self.progress),
                 should_continue=lambda: not self.isInterruptionRequested(),
+                trigger_type="auto" if self.respect_restoration_protection else "manual",
             )
         self.stage.emit("cleaning", "Updating Latest index")
         self.finished_records.emit(records)
@@ -142,10 +151,11 @@ class UndoBatchWorker(QThread):
     progress = Signal(int, int, str)
     finished_batch = Signal(int, int, str)
 
-    def __init__(self, organizer: Organizer, batch_id: str) -> None:
+    def __init__(self, organizer: Organizer, batch_id: str, conflict_policy: str = "block") -> None:
         super().__init__()
         self.organizer = organizer
         self.batch_id = batch_id
+        self.conflict_policy = conflict_policy
 
     def run(self) -> None:
         try:
@@ -157,6 +167,8 @@ class UndoBatchWorker(QThread):
         restored, failed, msg = self.organizer.undo_batch(
             self.batch_id,
             progress_cb=_interruptible_progress(self, self.progress),
+            conflict_policy=self.conflict_policy,
+            should_continue=lambda: not self.isInterruptionRequested(),
         )
         self.finished_batch.emit(restored, failed, msg)
 

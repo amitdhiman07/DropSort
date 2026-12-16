@@ -297,6 +297,59 @@ def build_settings_page(win: DropSortMainWindow) -> QWidget:
     ign_h.addWidget(clear_ign_btn)
     r_ign = SettingRow("Ignored files", "Files ignored from Preview are skipped during sorting.", ign_ctrl, win.palette)
 
+    prot_ctrl = QWidget()
+    prot_h = QHBoxLayout(prot_ctrl)
+    prot_h.setContentsMargins(0, 0, 0, 0)
+    prot_h.setSpacing(8)
+    win.restore_prot_combo = win._make_combo()
+    win.restore_prot_combo.setFixedWidth(210)
+    win.restore_prot_combo.addItem("Until manually organized", "until_manual")
+    win.restore_prot_combo.addItem("1 hour", "1h")
+    win.restore_prot_combo.addItem("24 hours", "24h")
+    win.restore_prot_combo.addItem("Permanent", "permanent")
+    win.restore_prot_combo.addItem("No protection (allow re-sort)", "none")
+    rp_idx = win.restore_prot_combo.findData(getattr(win.config, "restoration_protection_mode", "until_manual"))
+    if rp_idx >= 0:
+        win.restore_prot_combo.setCurrentIndex(rp_idx)
+    win.manage_prot_btn = QPushButton("Manage…")
+    win.manage_prot_btn.setObjectName("OutlinedBtn")
+    win.manage_prot_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+    win.manage_prot_btn.clicked.connect(win._open_restoration_protections_dialog)
+    prot_h.addWidget(win.restore_prot_combo)
+    prot_h.addWidget(win.manage_prot_btn)
+    r_prot = SettingRow(
+        "Restored-file protection",
+        "Prevent background auto-sorting from immediately re-moving files you undid.",
+        prot_ctrl,
+        win.palette,
+    )
+
+    ret_ctrl = QWidget()
+    ret_h = QHBoxLayout(ret_ctrl)
+    ret_h.setContentsMargins(0, 0, 0, 0)
+    ret_h.setSpacing(8)
+    win.history_retention_combo = win._make_combo()
+    win.history_retention_combo.setFixedWidth(185)
+    win.history_retention_combo.addItem("Unlimited (Recommended)", 0)
+    win.history_retention_combo.addItem("Keep last 500 events", 500)
+    win.history_retention_combo.addItem("Keep last 2,000 events", 2000)
+    win.history_retention_combo.addItem("Keep last 5,000 events", 5000)
+    hr_idx = win.history_retention_combo.findData(int(getattr(win.config, "history_retention_limit", 0)))
+    if hr_idx >= 0:
+        win.history_retention_combo.setCurrentIndex(hr_idx)
+    win.clear_history_btn = QPushButton("Clear history…")
+    win.clear_history_btn.setObjectName("OutlinedBtn")
+    win.clear_history_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+    win.clear_history_btn.clicked.connect(win._clear_all_history_dialog)
+    ret_h.addWidget(win.history_retention_combo)
+    ret_h.addWidget(win.clear_history_btn)
+    r_hist_ret = SettingRow(
+        "History retention",
+        "Keep full local Undo records or configure an explicit retention cap.",
+        ret_ctrl,
+        win.palette,
+    )
+
     upd_ctrl = QWidget()
     upd_h = QHBoxLayout(upd_ctrl)
     upd_h.setContentsMargins(0, 0, 0, 0)
@@ -326,7 +379,7 @@ def build_settings_page(win: DropSortMainWindow) -> QWidget:
         is_last=True,
     )
 
-    for row in (r1, r2, r_org_mode, r_safe, r_nest_cat, r_ren, r3, r4, r5, r6, r_ign, r_upd):
+    for row in (r1, r2, r_org_mode, r_safe, r_nest_cat, r_ren, r3, r4, r5, r6, r_ign, r_prot, r_hist_ret, r_upd):
         g_lay.addWidget(row)
         win._setting_rows.append(row)
     win._switches.extend([
@@ -643,6 +696,8 @@ def build_settings_page(win: DropSortMainWindow) -> QWidget:
     win.sw_ai_rename.toggled.connect(lambda _v: win._save_settings(toast_text="AI smart rename updated"))
     win.ai_depth_combo.activated.connect(lambda _i: win._save_settings(toast_text="Nested folder depth updated"))
     win.dup_combo.activated.connect(lambda _i: win._save_settings(toast_text="Duplicate policy updated"))
+    win.restore_prot_combo.activated.connect(lambda _i: win._save_settings(toast_text="Restoration protection updated"))
+    win.history_retention_combo.activated.connect(lambda _i: win._save_settings(toast_text="History retention updated"))
     win.theme_combo.activated.connect(lambda _i: win._save_settings(toast_text="Theme updated"))
     win.installer_clean_combo.activated.connect(
         lambda _i: win._save_settings(toast_text="Installer cleanup updated")

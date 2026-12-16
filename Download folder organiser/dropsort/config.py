@@ -288,6 +288,9 @@ class DropSortConfig:
     smart_pdf_rename: bool = False
     auto_clean_installers_days: int = 0
     confirm_large_batch_threshold: int = 15
+    confirm_undo_batch_threshold: int = 10
+    restoration_protection_mode: str = "until_manual"  # "until_manual" | "1h" | "24h" | "permanent" | "none"
+    history_retention_limit: int = 0  # 0 = Unlimited local history
     organization_mode: str = "smart_review"  # "automatic", "smart_review", "manual"
     folder_organization_modes: Dict[str, str] = field(default_factory=dict)
     ignore_filenames: List[str] = field(default_factory=list)

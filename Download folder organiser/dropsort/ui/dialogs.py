@@ -364,6 +364,12 @@ class FileDetailsDialog(QDialog):
             ("Method", f"{record.method} ({int(record.confidence * 100)}%)"),
             ("Sorted", time_text),
         ]
+        if getattr(record, "batch_id", ""):
+            rows.append(("Batch ID", f"#{record.batch_id}"))
+        if getattr(record, "restored_path", ""):
+            rows.append(("Restored to", record.restored_path))
+        if getattr(record, "restore_error", "") and not record.undone:
+            rows.append(("Restore status", record.restore_error))
         grid_card = QFrame()
         grid_card.setStyleSheet(
             "background-color: rgba(255, 255, 255, 0.14); border: 1px solid rgba(255, 255, 255, 0.25); "
@@ -864,6 +870,218 @@ class ConflictResolutionDialog(QDialog):
     def _pick(self, choice: str) -> None:
         self.choice = choice
         self.accept()
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        if not self._mac_dialog_configured and sys.platform == "darwin":
+            self._mac_dialog_configured = configure_macos_frameless_dialog(int(self.winId()))
+
+
+class UndoConflictDialog(QDialog):
+    """Module 03 Restoration conflict dialog (never overwrites existing files at original path)."""
+
+    def __init__(
+        self,
+        palette: Palette,
+        conflicts: List[Tuple[object, Dict[str, object]]],
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setModal(True)
+        self.setWindowFlags(Qt.WindowType.Dialog | Qt.WindowType.FramelessWindowHint)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self._palette = palette
+        self._mac_dialog_configured = False
+        self.choice: str = "cancel"  # "keep_both" | "skip" | "cancel"
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(16, 16, 16, 16)
+
+        self.card = _FolderDialogCard(palette, "warning")
+        self.card.setMinimumWidth(470)
+        self.card.setMaximumWidth(560)
+        shadow = QGraphicsDropShadowEffect(self.card)
+        shadow.setBlurRadius(34)
+        shadow.setOffset(0, 12)
+        shadow.setColor(QColor(0, 0, 0, 80 if palette.name == "light" else 155))
+        self.card.setGraphicsEffect(shadow)
+
+        lay = QVBoxLayout(self.card)
+        lay.setContentsMargins(24, 34, 24, 22)
+        lay.setSpacing(12)
+
+        t_lbl = QLabel(f"Restoration Conflict ({len(conflicts)} file{'s' if len(conflicts) != 1 else ''})")
+        t_lbl.setStyleSheet("color: #FFFFFF; font-size: 16px; font-weight: 700; background: transparent; border: none;")
+        lay.addWidget(t_lbl)
+
+        first_rec, first_meta = conflicts[0]
+        same_content = bool(first_meta.get("same_content", False))
+        diff_note = (
+            "Content matches the file currently at the original path."
+            if same_content
+            else "Different content — existing files are never overwritten."
+        )
+        names_preview = ", ".join(getattr(r, "filename", "file") for r, _m in conflicts[:4])
+        if len(conflicts) > 4:
+            names_preview += f", +{len(conflicts) - 4} more"
+        detail = QLabel(
+            f"Another file already exists at the original location for:\n{names_preview}\n\n{diff_note}"
+        )
+        detail.setWordWrap(True)
+        detail.setStyleSheet("color: rgba(255, 255, 255, 0.9); font-size: 12.5px; background: transparent; border: none;")
+        lay.addWidget(detail)
+
+        btns = QVBoxLayout()
+        btns.setSpacing(8)
+        self.keep_both_btn = QPushButton("Keep both — rename restored file(s) to '...(Restored)'")
+        self.skip_btn = QPushButton("Skip conflicting file(s) and continue restoring the rest")
+        self.stop_btn = QPushButton("Stop remaining restoration safely")
+        for btn, primary in (
+            (self.keep_both_btn, True),
+            (self.skip_btn, False),
+            (self.stop_btn, False),
+        ):
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            if primary:
+                btn.setStyleSheet(
+                    "QPushButton { background: rgba(255, 255, 255, 0.95); color: #0F172A; "
+                    "border: 1px solid rgba(255, 255, 255, 0.72); border-radius: 12px; padding: 9px 14px; font-size: 12.5px; font-weight: 700; }"
+                )
+            else:
+                btn.setStyleSheet(
+                    "QPushButton { background: rgba(255, 255, 255, 0.16); color: #FFFFFF; "
+                    "border: 1px solid rgba(255, 255, 255, 0.30); border-radius: 12px; padding: 8px 14px; font-size: 12.5px; font-weight: 600; }"
+                    "QPushButton:hover { background: rgba(255, 255, 255, 0.26); }"
+                )
+            btns.addWidget(btn)
+
+        self.keep_both_btn.clicked.connect(lambda: self._pick("keep_both"))
+        self.skip_btn.clicked.connect(lambda: self._pick("skip"))
+        self.stop_btn.clicked.connect(self.reject)
+        lay.addLayout(btns)
+
+        outer.addWidget(self.card)
+
+    def _pick(self, choice: str) -> None:
+        self.choice = choice
+        self.accept()
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        if not self._mac_dialog_configured and sys.platform == "darwin":
+            self._mac_dialog_configured = configure_macos_frameless_dialog(int(self.winId()))
+
+
+class RestorationProtectionsDialog(QDialog):
+    """View and lift automatic re-sorting protections on restored files."""
+
+    def __init__(
+        self,
+        palette: Palette,
+        protections: List[Dict[str, object]],
+        on_remove_one: Callable[[str], None],
+        on_clear_all: Callable[[], None],
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setModal(True)
+        self.setWindowFlags(Qt.WindowType.Dialog | Qt.WindowType.FramelessWindowHint)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self._palette = palette
+        self._mac_dialog_configured = False
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(16, 16, 16, 16)
+
+        self.card = _FolderDialogCard(palette, "info")
+        self.card.setMinimumWidth(480)
+        self.card.setMaximumWidth(580)
+        shadow = QGraphicsDropShadowEffect(self.card)
+        shadow.setBlurRadius(34)
+        shadow.setOffset(0, 12)
+        shadow.setColor(QColor(0, 0, 0, 80 if palette.name == "light" else 155))
+        self.card.setGraphicsEffect(shadow)
+
+        lay = QVBoxLayout(self.card)
+        lay.setContentsMargins(24, 34, 24, 22)
+        lay.setSpacing(12)
+
+        t_lbl = QLabel("Restored File Protection")
+        t_lbl.setStyleSheet("color: #FFFFFF; font-size: 16px; font-weight: 700; background: transparent; border: none;")
+        s_lbl = QLabel(
+            f"{len(protections)} restored file(s) are excluded from background auto-sorting."
+        )
+        s_lbl.setWordWrap(True)
+        s_lbl.setStyleSheet("color: rgba(255, 255, 255, 0.88); font-size: 12px; background: transparent; border: none;")
+        lay.addWidget(t_lbl)
+        lay.addWidget(s_lbl)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setMaximumHeight(240)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setStyleSheet("background: transparent;")
+        holder = QWidget()
+        holder.setStyleSheet("background: transparent;")
+        hlay = QVBoxLayout(holder)
+        hlay.setContentsMargins(0, 0, 0, 0)
+        hlay.setSpacing(6)
+
+        if not protections:
+            empty = QLabel("No restored files currently have auto-sort protection.")
+            empty.setStyleSheet("color: rgba(255, 255, 255, 0.85); font-size: 12px; background: transparent;")
+            hlay.addWidget(empty)
+        else:
+            for item in protections:
+                row = QFrame()
+                row.setStyleSheet(
+                    "background: rgba(255, 255, 255, 0.14); border: 1px solid rgba(255, 255, 255, 0.24); border-radius: 10px;"
+                )
+                rl = QHBoxLayout(row)
+                rl.setContentsMargins(10, 8, 10, 8)
+                rl.setSpacing(8)
+                fpath = str(item.get("file_path", ""))
+                fname = str(item.get("filename") or Path(fpath).name)
+                mode = str(item.get("mode", "until_manual"))
+                lbl = QLabel(f"{fname}  ({mode})")
+                lbl.setStyleSheet("color: #FFFFFF; font-size: 12px; font-weight: 600; border: none; background: transparent;")
+                rl.addWidget(lbl, stretch=1)
+                rm_btn = QPushButton("Allow sort")
+                rm_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+                rm_btn.setStyleSheet(
+                    "QPushButton { background: rgba(255, 255, 255, 0.92); color: #0F172A; "
+                    "border-radius: 10px; padding: 4px 10px; font-size: 11px; font-weight: 700; border: none; }"
+                )
+                rm_btn.clicked.connect(lambda _c=False, p=fpath, rw=row: (on_remove_one(p), rw.hide()))
+                rl.addWidget(rm_btn)
+                hlay.addWidget(row)
+        hlay.addStretch()
+        scroll.setWidget(holder)
+        lay.addWidget(scroll)
+
+        foot = QHBoxLayout()
+        foot.setSpacing(10)
+        if protections:
+            clear_btn = QPushButton("Clear all protections")
+            clear_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            clear_btn.setStyleSheet(
+                "QPushButton { background: rgba(255, 255, 255, 0.18); color: #FFFFFF; "
+                "border: 1px solid rgba(255, 255, 255, 0.32); border-radius: 14px; padding: 6px 14px; font-size: 12px; font-weight: 600; }"
+            )
+            clear_btn.clicked.connect(lambda: (on_clear_all(), self.accept()))
+            foot.addWidget(clear_btn)
+        foot.addStretch()
+        close_btn = QPushButton("Close")
+        close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        close_btn.setStyleSheet(
+            "QPushButton { background: rgba(255, 255, 255, 0.95); color: #0F172A; "
+            "border-radius: 14px; padding: 6px 18px; font-size: 12px; font-weight: 700; border: none; }"
+        )
+        close_btn.clicked.connect(self.accept)
+        foot.addWidget(close_btn)
+        lay.addLayout(foot)
+
+        outer.addWidget(self.card)
 
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)

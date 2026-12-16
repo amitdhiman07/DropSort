@@ -7,6 +7,7 @@ import hashlib
 import os
 import re
 import shutil
+import threading
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -156,8 +157,11 @@ def safe_move_into(src: Path, dest_dir: Path, filename: str) -> Path:
             except OSError as exc:
                 if exc.errno != errno.EXDEV:
                     raise
-                # Different volume: copy onto our reserved placeholder, then remove source
+                # Different volume: copy onto our reserved placeholder, verify before unlinking source
+                src_size = src.stat().st_size
                 shutil.copy2(str(src), str(candidate))
+                if not candidate.exists() or candidate.stat().st_size != src_size:
+                    raise OSError("Cross-drive copy verification failed; source preserved")
                 os.unlink(str(src))
         except BaseException:
             # Only drop the placeholder if the source was not moved
@@ -227,6 +231,29 @@ def _remove_empty_dirs(dirs, stop_at: Path) -> int:
     return removed
 
 
+def _remove_created_empty_dirs(created_dirs: List[str]) -> int:
+    """Remove only empty directories created by a specific batch, deepest to shallowest."""
+    removed = 0
+    unique_dirs = sorted({Path(d) for d in created_dirs if d}, key=lambda p: len(p.parts), reverse=True)
+    for cur in unique_dirs:
+        if not cur.exists() or not cur.is_dir():
+            continue
+        try:
+            entries = list(cur.iterdir())
+        except OSError:
+            continue
+        if any(e.name not in _JUNK_FILES for e in entries):
+            continue
+        try:
+            for e in entries:
+                e.unlink()
+            cur.rmdir()
+            removed += 1
+        except OSError:
+            continue
+    return removed
+
+
 class Organizer:
     """Coordinates classification, safe file moves, lock retries, dry runs, and single/batch undo."""
 
@@ -237,6 +264,10 @@ class Organizer:
         self.last_error_paths: List[Tuple[Path, str]] = []
         self.last_review_items: List[ReviewItem] = []
         self.last_batch_stats: Dict[str, int] = {"processed": 0, "organized": 0, "skipped": 0, "failed": 0}
+        self._undo_lock = threading.Lock()
+        self._active_undo_batches: set = set()
+        self._active_undo_records: set = set()
+        self.last_undo_summary: Dict[str, object] = {}
 
     @property
     def watch_dir(self) -> Path:
@@ -721,7 +752,9 @@ class Organizer:
         path: Path,
         classification: ClassificationResult,
     ) -> Tuple[bool, str]:
-        """Enforce Organization mode (automatic / smart_review / manual) before automatic execution."""
+        """Enforce Organization mode & restoration protection before automatic execution."""
+        if self.store.is_restoration_protected(path):
+            return False, "Restored file protected until manually organized"
         mode = self.config.get_effective_mode(path.parent)
         if mode == "manual":
             return False, "Manual Approval mode — waiting in Review"
@@ -790,6 +823,8 @@ class Organizer:
         plan: MovePlan,
         check_stability: bool = False,
         batch_id: str = "",
+        created_dirs_out: Optional[List[str]] = None,
+        clear_protection: bool = True,
     ) -> Optional[MoveRecord]:
         """Execute a single MovePlan with pre-move validation, file-lock retry, and HistoryStore logging."""
         src = plan.source_path
@@ -808,7 +843,26 @@ class Organizer:
                 return None
             raise PermissionError(why)
 
+        if clear_protection:
+            self.store.remove_restoration_protection(src)
+
         dest_dir = plan.dest_path.parent
+        # Record only folders not already present before this operation so batch Undo removes only them
+        if created_dirs_out is not None:
+            stop = (plan.source_root or src.parent).resolve()
+            cur = dest_dir
+            missing_chain: List[str] = []
+            try:
+                while cur.resolve() != stop and stop in cur.resolve().parents:
+                    if not cur.exists():
+                        missing_chain.append(str(cur))
+                    cur = cur.parent
+            except OSError:
+                pass
+            for d_str in reversed(missing_chain):
+                if d_str not in created_dirs_out:
+                    created_dirs_out.append(d_str)
+
         file_size = retry_on_file_lock(lambda: src.stat().st_size)
         file_hash = retry_on_file_lock(lambda: compute_sha256(src))
 
@@ -829,9 +883,10 @@ class Organizer:
             reason=plan.classification.reason,
             file_size=file_size,
             file_hash=file_hash,
-            source_root=src.parent,
+            source_root=plan.source_root or src.parent,
             batch_id=batch_id,
             content_text=plan.classification.content_text,
+            operation_type="ai_reorg" if plan.classification.method == "ollama-nested" else "move",
         )
 
     def organize_file(
@@ -854,6 +909,9 @@ class Organizer:
             if outcome is not None:
                 outcome["status"] = value
 
+        if respect_mode and self.store.is_restoration_protected(path):
+            _status("ignored")
+            return None
         if is_ignorable_file(path, self.config):
             _status("ignored")
             return None
@@ -906,6 +964,7 @@ class Organizer:
         plans: List[MovePlan],
         progress_cb: Optional[Callable[[int, int, str], None]] = None,
         should_continue: Optional[Callable[[], bool]] = None,
+        trigger_type: str = "manual",
     ) -> List[MoveRecord]:
         """Organize a specific list of MovePlans as a single undoable batch."""
         self.last_errors = []
@@ -918,6 +977,7 @@ class Organizer:
         batch_id = uuid.uuid4().hex[:12]
         total = len(plans)
         records: List[MoveRecord] = []
+        created_dirs: List[str] = []
         processed = 0
         skipped = held_cnt
         failed = 0
@@ -928,7 +988,12 @@ class Organizer:
             if progress_cb:
                 progress_cb(idx, total, plan.source_path.name)
             try:
-                rec = self.execute_plan(plan, check_stability=False, batch_id=batch_id)
+                rec = self.execute_plan(
+                    plan,
+                    check_stability=False,
+                    batch_id=batch_id,
+                    created_dirs_out=created_dirs,
+                )
                 if rec:
                     records.append(rec)
                 else:
@@ -938,6 +1003,29 @@ class Organizer:
                 self.last_errors.append(f"{plan.source_path.name}: {exc}")
                 self.last_error_paths.append((plan.source_path, str(exc)))
                 continue
+
+        if records or failed:
+            op_type = (
+                "ai_reorg"
+                if any(p.classification.method == "ollama-nested" for p in plans)
+                else "move"
+            )
+            src_names = ", ".join(sorted({(p.source_root or p.source_path.parent).name or "Folder" for p in plans})[:3])
+            dst_names = ", ".join(sorted({p.classification.category for p in plans})[:3])
+            self.store.record_batch_operation(
+                batch_id=batch_id,
+                operation_type=op_type,
+                trigger_type=trigger_type,
+                status="completed_with_issues" if failed else "completed",
+                source_scope=src_names,
+                dest_scope=dst_names,
+                total_count=total,
+                success_count=len(records),
+                failed_count=failed,
+                total_bytes=sum(r.file_size for r in records),
+                created_folders=created_dirs,
+            )
+
         self.last_batch_stats = {
             "processed": processed,
             "organized": len(records),
@@ -949,10 +1037,14 @@ class Organizer:
     def organize_all(
         self,
         progress_cb: Optional[Callable[[int, int, str], None]] = None,
+        respect_restoration_protection: bool = False,
+        trigger_type: str = "manual",
     ) -> List[MoveRecord]:
         """Organize all eligible files currently in watch_dirs as a single undoable batch."""
         plans = self.scan_plans(progress_cb=progress_cb)
-        return self.organize_plans(plans, progress_cb=progress_cb)
+        if respect_restoration_protection:
+            plans = [p for p in plans if not self.store.is_restoration_protected(p.source_path)]
+        return self.organize_plans(plans, progress_cb=progress_cb, trigger_type=trigger_type)
 
     def organize_dropped_paths(
         self,
@@ -1066,28 +1158,191 @@ class Organizer:
             new_category=rec.category,
             new_subcategory=rec.subcategory,
             new_reason=f"Renamed to '{target.name}'",
+            operation_type="rename",
         )
         return True, f"Renamed '{src.name}' → '{target.name}'"
 
-    def undo_move(self, record_id: int) -> Tuple[bool, str]:
-        """Restore a previously moved file back to its original folder."""
-        rec = self.store.get_record(record_id)
-        if not rec:
-            return False, "Move record not found."
+    def validate_undo_record(self, rec: MoveRecord) -> Tuple[str, str, Dict[str, object]]:
+        """Validate safety, path authorization, later dependencies, missing files, and conflicts before Undo."""
         if rec.undone:
-            return False, "This move was already undone."
+            return "already_restored", "This move was already restored.", {}
+        if rec.operation_type == "trash":
+            return "unavailable", "Trashed files must be recovered from your OS Trash.", {}
+
+        deps = self.store.find_dependent_later_operations(rec)
+        if deps:
+            dep_ref = f"Batch #{deps[0].batch_id}" if deps[0].batch_id else f"operation #{deps[0].id}"
+            return (
+                "dependency",
+                f"Later operation on '{rec.filename}' ({dep_ref}) must be undone first.",
+                {"dependent_ids": [d.id for d in deps]},
+            )
 
         src = Path(rec.dest_path)
         if not src.exists():
-            return False, f"File no longer exists at {src}."
+            self.store.mark_restoration_result(rec.id, undone=False, restore_status="missing", restore_error="File missing at destination")
+            return "missing", f"File no longer exists at {src}.", {}
+        if src.is_symlink():
+            return "blocked", "Symbolic links are blocked from restoration.", {}
 
         orig = Path(rec.original_path)
+        orig_root = Path(rec.source_root) if rec.source_root else orig.parent
+        # Authorized scope check: must restore into watched folders or the recorded source_root
         try:
-            restore_target = retry_on_file_lock(lambda: safe_move_into(src, orig.parent, orig.name))
-        except OSError as exc:
-            return False, f"Could not restore '{orig.name}': {exc}"
-        self.store.mark_undone(record_id)
-        return True, f"Restored '{restore_target.name}' to {restore_target.parent}"
+            orig_parent_norm = orig.parent.resolve(strict=False)
+            allowed = False
+            for r in self.watch_dirs:
+                rr = r.resolve(strict=False)
+                if orig_parent_norm == rr or rr in orig_parent_norm.parents:
+                    allowed = True
+                    break
+            if not allowed and rec.source_root:
+                rr = orig_root.resolve(strict=False)
+                if orig_parent_norm == rr or rr in orig_parent_norm.parents:
+                    allowed = True
+            if not allowed:
+                return "blocked", f"Restore destination outside authorized scope: {orig.parent}", {}
+        except OSError:
+            return "blocked", "Unable to validate original restore destination.", {}
+
+        # Disconnected external volume/drive check (parent mount missing)
+        drive, _ = os.path.splitdrive(str(orig_root))
+        if drive and not Path(drive + os.sep).exists():
+            return "unavailable", f"Original drive is disconnected ({drive}).", {}
+        parts = orig_root.parts
+        if len(parts) >= 3 and parts[0] == "/" and parts[1] == "Volumes":
+            vol_mount = Path("/Volumes") / parts[2]
+            if not vol_mount.exists():
+                return "unavailable", f"Original volume '{parts[2]}' is disconnected.", {}
+        if not orig_root.parent.exists():
+            return "unavailable", f"Original parent location is unavailable ({orig_root.parent}).", {}
+
+        edited_after_sort = False
+        try:
+            st = src.stat()
+            if st.st_size != rec.file_size or (rec.file_hash and compute_sha256(src) != rec.file_hash):
+                edited_after_sort = True
+        except OSError:
+            pass
+
+        if orig.exists():
+            same_content = False
+            try:
+                same_content = compute_sha256(src) == compute_sha256(orig)
+            except OSError:
+                pass
+            return (
+                "conflict",
+                f"Another file already exists at {orig}.",
+                {"same_content": same_content, "existing_path": str(orig), "edited_after_sort": edited_after_sort},
+            )
+
+        return "ready", "Ready to restore", {"edited_after_sort": edited_after_sort}
+
+    def plan_undo_batch(self, batch_id: str) -> Dict[str, object]:
+        """Inspect a batch prior to Undo to report size, conflicts, missing files, and dependencies."""
+        all_recs = self.store.get_all_batch_records(batch_id)
+        active = self.store.get_batch_records(batch_id)
+        conflicts: List[Tuple[MoveRecord, Dict[str, object]]] = []
+        missing: List[MoveRecord] = []
+        dependencies: List[Tuple[MoveRecord, str]] = []
+        blocked: List[Tuple[MoveRecord, str]] = []
+        ready: List[MoveRecord] = []
+        total_bytes = 0
+        for rec in active:
+            total_bytes += max(0, rec.file_size)
+            st, reason, details = self.validate_undo_record(rec)
+            if st == "conflict":
+                conflicts.append((rec, details))
+            elif st == "missing":
+                missing.append(rec)
+            elif st == "dependency":
+                dependencies.append((rec, reason))
+            elif st in ("blocked", "unavailable"):
+                blocked.append((rec, reason))
+            elif st == "ready":
+                ready.append(rec)
+        return {
+            "batch_id": batch_id,
+            "total_records": len(all_recs),
+            "active_count": len(active),
+            "already_restored": max(0, len(all_recs) - len(active)),
+            "total_bytes": total_bytes,
+            "ready": ready,
+            "conflicts": conflicts,
+            "missing": missing,
+            "dependencies": dependencies,
+            "blocked": blocked,
+        }
+
+    def _apply_restoration_protection(self, restored_path: Path, batch_id: str = "") -> None:
+        mode = getattr(self.config, "restoration_protection_mode", "until_manual")
+        if mode != "none":
+            self.store.add_restoration_protection(restored_path, mode=mode, batch_id=batch_id)
+
+    def undo_move(
+        self,
+        record_id: int,
+        conflict_policy: str = "block",
+        custom_dest_dir: Optional[Path] = None,
+    ) -> Tuple[bool, str]:
+        """Restore a previously moved file safely to its original path without overwriting."""
+        with self._undo_lock:
+            if record_id in self._active_undo_records:
+                return False, "Restoration is already in progress for this file."
+            self._active_undo_records.add(record_id)
+        try:
+            rec = self.store.get_record(record_id)
+            if not rec:
+                return False, "Move record not found."
+            status, reason, _details = self.validate_undo_record(rec)
+            if status == "already_restored":
+                return False, reason
+            if status in ("dependency", "missing", "blocked", "unavailable"):
+                self.store.mark_restoration_result(rec.id, undone=False, restore_status=status, restore_error=reason)
+                return False, reason
+
+            src = Path(rec.dest_path)
+            orig = Path(rec.original_path)
+            target_dir = orig.parent
+            target_name = orig.name
+            if status == "conflict":
+                if conflict_policy == "keep_both":
+                    target_name = f"{orig.stem} (Restored){orig.suffix}"
+                elif conflict_policy == "custom_dir" and custom_dest_dir is not None:
+                    target_dir = Path(custom_dest_dir).expanduser()
+                else:
+                    self.store.mark_restoration_result(rec.id, undone=False, restore_status="conflict", restore_error=reason)
+                    return False, reason
+
+            j_id = self.store.log_recovery_entry(rec.batch_id, rec.id, "restore", str(src), str(target_dir / target_name))
+            # Persist protection BEFORE file reaches watched directory so watcher cannot re-sort it
+            predicted_target = unique_destination_path(target_dir, target_name) if target_dir.exists() else (target_dir / target_name)
+            self._apply_restoration_protection(predicted_target, batch_id=rec.batch_id)
+
+            try:
+                restore_target = retry_on_file_lock(lambda: safe_move_into(src, target_dir, target_name))
+            except OSError as exc:
+                self.store.remove_restoration_protection(predicted_target)
+                self.store.mark_restoration_result(rec.id, undone=False, restore_status="error", restore_error=str(exc))
+                self.store.update_recovery_entry(j_id, "failed", error_msg=str(exc))
+                return False, f"Could not restore '{orig.name}': {exc}"
+
+            if restore_target != predicted_target:
+                self.store.remove_restoration_protection(predicted_target)
+                self._apply_restoration_protection(restore_target, batch_id=rec.batch_id)
+
+            self.store.mark_restoration_result(
+                record_id,
+                undone=True,
+                restored_path=str(restore_target),
+                restore_status="restored",
+            )
+            self.store.update_recovery_entry(j_id, "completed", actual_path=str(restore_target))
+            return True, f"Restored '{restore_target.name}' to {restore_target.parent}"
+        finally:
+            with self._undo_lock:
+                self._active_undo_records.discard(record_id)
 
     def undo_last(self) -> Tuple[bool, str]:
         """Undo the most recent non-undone move."""
@@ -1100,27 +1355,98 @@ class Organizer:
         self,
         batch_id: str,
         progress_cb: Optional[Callable[[int, int, str], None]] = None,
+        conflict_policy: str = "block",
+        should_continue: Optional[Callable[[], bool]] = None,
     ) -> Tuple[int, int, str]:
-        """Restore all files from a batch back to their original folders."""
-        records = self.store.get_batch_records(batch_id)
-        if not records:
-            return 0, 0, "No pending files found in this batch."
+        """Restore remaining files from a batch back to their original folders cleanly."""
+        with self._undo_lock:
+            if batch_id in self._active_undo_batches:
+                return 0, 0, "Undo is already running for this batch."
+            self._active_undo_batches.add(batch_id)
+        try:
+            records = self.store.get_batch_records(batch_id)
+            if not records:
+                self.last_undo_summary = {
+                    "batch_id": batch_id,
+                    "restored": 0,
+                    "failed": 0,
+                    "conflicts": 0,
+                    "missing": 0,
+                    "dependencies": 0,
+                    "removed_dirs": 0,
+                    "cancelled": False,
+                }
+                return 0, 0, "No pending files left to restore in this batch."
 
-        total = len(records)
-        restored = 0
-        failed = 0
-        for idx, rec in enumerate(records, start=1):
-            if progress_cb:
-                progress_cb(idx, total, rec.filename)
-            ok, _ = self.undo_move(rec.id)
-            if ok:
-                restored += 1
+            total = len(records)
+            restored = 0
+            failed = 0
+            conflicts = 0
+            missing = 0
+            dependencies = 0
+            cancelled = False
+            errors: List[str] = []
+
+            for idx, rec in enumerate(records, start=1):
+                if should_continue is not None and not should_continue():
+                    cancelled = True
+                    break
+                if progress_cb:
+                    progress_cb(idx, total, rec.filename)
+                ok, msg = self.undo_move(rec.id, conflict_policy=conflict_policy)
+                if ok:
+                    restored += 1
+                else:
+                    failed += 1
+                    errors.append(msg)
+                    st_rec = self.store.get_record(rec.id)
+                    rs = st_rec.restore_status if st_rec else ""
+                    if rs == "conflict":
+                        conflicts += 1
+                    elif rs == "missing":
+                        missing += 1
+                    elif rs == "dependency":
+                        dependencies += 1
+
+            # Only clean up empty folders explicitly created by this batch (never unrelated or pre-existing folders)
+            created_dirs = self.store.get_batch_created_folders(batch_id)
+            removed_dirs = _remove_created_empty_dirs(created_dirs) if created_dirs else 0
+
+            remaining = len(self.store.get_batch_records(batch_id))
+            if cancelled:
+                batch_status = "partial_restore" if restored else "cancelled"
+            elif remaining == 0 and failed == 0:
+                batch_status = "restored"
+            elif restored > 0:
+                batch_status = "partial_restore"
             else:
-                failed += 1
+                batch_status = "restore_failed"
+            self.store.update_batch_restoration(batch_id, batch_status, restored, failed)
 
-        if failed == 0:
-            return restored, 0, f"Restored all {restored} file(s) from the last batch."
-        return restored, failed, f"Restored {restored} file(s); {failed} could not be restored."
+            if cancelled:
+                summary_msg = f"Cancelled after restoring {restored} of {total} file(s); {remaining} remaining."
+            elif failed == 0:
+                summary_msg = f"Restored all {restored} file(s) from the last batch."
+            else:
+                summary_msg = f"Restored {restored} file(s); {failed} could not be restored."
+
+            self.last_undo_summary = {
+                "batch_id": batch_id,
+                "restored": restored,
+                "failed": failed,
+                "conflicts": conflicts,
+                "missing": missing,
+                "dependencies": dependencies,
+                "removed_dirs": removed_dirs,
+                "remaining": remaining,
+                "cancelled": cancelled,
+                "errors": errors,
+                "message": summary_msg,
+            }
+            return restored, failed, summary_msg
+        finally:
+            with self._undo_lock:
+                self._active_undo_batches.discard(batch_id)
 
     def reset_folder(
         self,
@@ -1215,7 +1541,7 @@ class Organizer:
             return False, f"File no longer exists at {target}."
         ok, msg = move_to_trash(target)
         if ok:
-            self.store.mark_undone(record_id)
+            self.store.mark_trashed(record_id)
         return ok, msg
 
     def find_duplicate_clusters(self, source_root: str = "") -> List[DuplicateCluster]:

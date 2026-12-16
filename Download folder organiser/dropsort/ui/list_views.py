@@ -796,7 +796,11 @@ class HistoryEntry:
     batch_id: str = ""
     time_str: str = ""
     count: int = 0
+    remaining_count: int = 0
     has_undoable: bool = False
+    status_label: str = ""
+    operation_label: str = "Batch organize"
+    collapsed: bool = False
     record: Optional[MoveRecord] = None
     route_text: str = ""
     reveal_exists: bool = False
@@ -874,16 +878,19 @@ class HistoryDelegate(QStyledItemDelegate):
         entry: Optional[HistoryEntry] = index.data(Qt.ItemDataRole.UserRole)
         if not entry:
             return "", QRect(), ""
-        if entry.kind == "batch" and entry.has_undoable:
+        if entry.kind == "batch":
             br = self._batch_btn_rect(rect)
-            if br.contains(pos):
-                return "undo_batch", br, f"Restore all {entry.count} file(s) from this batch"
+            if entry.has_undoable and br.contains(pos):
+                rem = entry.remaining_count or entry.count
+                return "undo_batch", br, f"Restore {rem} remaining file(s) from this batch"
+            return "", QRect(), ""
         elif entry.kind == "record" and entry.record is not None:
             r = self._record_rects(rect)
             if entry.reveal_exists and r["reveal"].contains(pos):
                 return "reveal", r["reveal"], "Show in folder"
             if (not entry.record.undone) and entry.undo_exists and r["undo"].contains(pos):
                 return "undo", r["undo"], "Undo move"
+            return "", QRect(), ""
         return "", QRect(), ""
 
     def paint(self, painter: QPainter, option: QStyleOptionViewItem, index: QModelIndex) -> None:
@@ -913,19 +920,30 @@ class HistoryDelegate(QStyledItemDelegate):
         if entry.kind == "batch":
             painter.fillRect(rect, QColor(self.palette.bg_surface_alt))
             cy = rect.top() + rect.height() // 2
+            painter.setFont(_make_font(option.font, 11.0, QFont.Weight.Bold))
+            painter.setPen(QColor(self.palette.text_muted))
+            chev = "›" if entry.collapsed else "⌄"
+            painter.drawText(QRect(rect.left() + 14, rect.top(), 14, rect.height()), Qt.AlignmentFlag.AlignCenter, chev)
+
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QColor("#1680FB"))
-            painter.drawEllipse(QRectF(rect.left() + 20, cy - 4, 8, 8))
+            dot_col = "#16A34A" if entry.status_label == "Restored" else ("#D97706" if "Partial" in entry.status_label else "#1680FB")
+            painter.setBrush(QColor(dot_col))
+            painter.drawEllipse(QRectF(rect.left() + 30, cy - 4, 8, 8))
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
 
             painter.setFont(_make_font(option.font, 12.0, QFont.Weight.DemiBold))
             painter.setPen(QColor(self.palette.text_primary))
-            text_rect = QRect(rect.left() + 38, rect.top(), rect.width() - 154, rect.height())
+            text_rect = QRect(rect.left() + 46, rect.top(), rect.width() - 166, rect.height())
+            op_lbl = entry.operation_label or "Batch organize"
+            short_bid = f"#{entry.batch_id[:6]}" if entry.batch_id else ""
+            status_bit = f"  •  {entry.status_label}" if entry.status_label else ""
+            hdr_txt = f"{op_lbl} {short_bid}  •  {entry.time_str}  •  {entry.count} file(s){status_bit}"
+            fm_hdr = QFontMetrics(painter.font())
             painter.drawText(
                 text_rect,
                 Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-                f"Batch organize  •  {entry.time_str}  •  {entry.count} file(s)",
+                fm_hdr.elidedText(hdr_txt, Qt.TextElideMode.ElideRight, text_rect.width()),
             )
             if entry.has_undoable:
                 br = self._batch_btn_rect(rect)
@@ -937,7 +955,12 @@ class HistoryDelegate(QStyledItemDelegate):
                     painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
                 painter.setFont(_make_font(option.font, 11.5, QFont.Weight.DemiBold))
                 painter.setPen(QColor(self.palette.accent))
-                painter.drawText(br, Qt.AlignmentFlag.AlignCenter, "Undo batch")
+                btn_lbl = (
+                    f"Retry ({entry.remaining_count})"
+                    if 0 < entry.remaining_count < entry.count
+                    else "Undo batch"
+                )
+                painter.drawText(br, Qt.AlignmentFlag.AlignCenter, btn_lbl)
 
             _draw_row_separator(painter, rect, self.palette)
             painter.restore()
@@ -986,15 +1009,30 @@ class HistoryDelegate(QStyledItemDelegate):
         # Status badge
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.setPen(Qt.PenStyle.NoPen)
-        bg_badge = self.palette.bg_input if rec.undone else self.palette.success_bg
-        fg_badge = self.palette.text_muted if rec.undone else self.palette.success
+        rs = getattr(rec, "restore_status", "")
+        op = getattr(rec, "operation_type", "move")
+        if rs == "trashed" or op == "trash":
+            pill_lbl = "Trashed"
+            bg_badge, fg_badge = self.palette.warning_bg, self.palette.warning
+        elif rec.undone:
+            pill_lbl = "Restored"
+            bg_badge, fg_badge = self.palette.bg_input, self.palette.text_muted
+        elif rs in ("conflict", "missing", "error", "blocked") or rec.file_missing:
+            pill_lbl = "Conflict" if rs == "conflict" else ("Missing" if rs == "missing" or rec.file_missing else "Issue")
+            bg_badge, fg_badge = self.palette.danger_bg, self.palette.danger
+        elif op == "rename":
+            pill_lbl = "Renamed"
+            bg_badge, fg_badge = self.palette.success_bg, self.palette.success
+        else:
+            pill_lbl = "Sorted"
+            bg_badge, fg_badge = self.palette.success_bg, self.palette.success
         painter.setBrush(QColor(bg_badge))
         painter.drawRoundedRect(QRectF(r["pill"]), 6.0, 6.0)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
 
         painter.setFont(_make_font(option.font, 11.0, QFont.Weight.DemiBold))
         painter.setPen(QColor(fg_badge))
-        painter.drawText(r["pill"], Qt.AlignmentFlag.AlignCenter, "Restored" if rec.undone else "Sorted")
+        painter.drawText(r["pill"], Qt.AlignmentFlag.AlignCenter, pill_lbl)
 
         _draw_icon_button(painter, r["reveal"], "folder", entry.reveal_exists, hover_act == "reveal", self.palette, 15)
         undo_enabled = (not rec.undone) and entry.undo_exists
@@ -1010,6 +1048,8 @@ class HistoryListView(_InteractiveListView):
     reveal_requested = Signal(Path)
     undo_requested = Signal(int)
     undo_batch_requested = Signal(str)
+    toggle_batch_requested = Signal(str)
+    details_requested = Signal(int)
 
     def __init__(self, palette: Palette, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -1031,16 +1071,24 @@ class HistoryListView(_InteractiveListView):
         if event.button() == Qt.MouseButton.LeftButton:
             pos = event.position().toPoint()
             row, act, _, _ = self._hit_at(pos)
-            if row >= 0 and act:
+            if row >= 0:
                 entry = self.model_ref.entries[row]
                 if act == "undo_batch" and entry.batch_id:
                     self.undo_batch_requested.emit(entry.batch_id)
+                elif entry.kind == "batch" and entry.batch_id:
+                    self.toggle_batch_requested.emit(entry.batch_id)
                 elif entry.record is not None:
                     if act == "reveal":
-                        target = Path(entry.record.original_path if entry.record.undone else entry.record.dest_path)
+                        target = Path(
+                            (entry.record.restored_path or entry.record.original_path)
+                            if entry.record.undone
+                            else entry.record.dest_path
+                        )
                         self.reveal_requested.emit(target)
                     elif act == "undo":
                         self.undo_requested.emit(entry.record.id)
+                    else:
+                        self.details_requested.emit(entry.record.id)
                 event.accept()
                 return
         super().mouseReleaseEvent(event)

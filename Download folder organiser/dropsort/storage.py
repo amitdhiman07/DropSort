@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import csv
+import json
 import os
-
 import re
 import sqlite3
 import threading
+import time
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -74,6 +76,12 @@ class MoveRecord:
     content_snippet: str = ""
     favorite: bool = False
     file_missing: bool = False
+    operation_type: str = "move"
+    restored_at: str = ""
+    restored_path: str = ""
+    restore_status: str = ""
+    restore_error: str = ""
+    previous_operation_id: Optional[int] = None
 
 
 class HistoryStore:
@@ -132,6 +140,67 @@ class HistoryStore:
                 self._conn.execute(
                     "ALTER TABLE move_history ADD COLUMN file_missing INTEGER NOT NULL DEFAULT 0"
                 )
+            for col_name, col_def in (
+                ("operation_type", "TEXT NOT NULL DEFAULT 'move'"),
+                ("restored_at", "TEXT NOT NULL DEFAULT ''"),
+                ("restored_path", "TEXT NOT NULL DEFAULT ''"),
+                ("restore_status", "TEXT NOT NULL DEFAULT ''"),
+                ("restore_error", "TEXT NOT NULL DEFAULT ''"),
+                ("previous_operation_id", "INTEGER"),
+            ):
+                if col_name not in cols:
+                    self._conn.execute(f"ALTER TABLE move_history ADD COLUMN {col_name} {col_def}")
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS batch_operations (
+                    batch_id TEXT PRIMARY KEY,
+                    operation_type TEXT NOT NULL DEFAULT 'move',
+                    trigger_type TEXT NOT NULL DEFAULT 'manual',
+                    status TEXT NOT NULL DEFAULT 'completed',
+                    source_scope TEXT NOT NULL DEFAULT '',
+                    dest_scope TEXT NOT NULL DEFAULT '',
+                    total_count INTEGER NOT NULL DEFAULT 0,
+                    success_count INTEGER NOT NULL DEFAULT 0,
+                    failed_count INTEGER NOT NULL DEFAULT 0,
+                    restored_count INTEGER NOT NULL DEFAULT 0,
+                    total_bytes INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    completed_at TEXT NOT NULL DEFAULT '',
+                    created_folders_json TEXT NOT NULL DEFAULT '[]',
+                    linked_reversal_ids TEXT NOT NULL DEFAULT '[]'
+                )
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS restoration_protections (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    file_path TEXT NOT NULL UNIQUE,
+                    filename TEXT NOT NULL DEFAULT '',
+                    mode TEXT NOT NULL DEFAULT 'until_manual',
+                    expires_at REAL,
+                    batch_id TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS recovery_journal (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    batch_id TEXT NOT NULL,
+                    record_id INTEGER NOT NULL,
+                    action TEXT NOT NULL,
+                    source_path TEXT NOT NULL,
+                    target_path TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'in_progress',
+                    actual_path TEXT NOT NULL DEFAULT '',
+                    error_msg TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_history_created ON move_history(id DESC)"
             )
@@ -242,21 +311,24 @@ class HistoryStore:
         source_root: Optional[Path] = None,
         batch_id: str = "",
         content_text: str = "",
+        operation_type: str = "move",
+        previous_operation_id: Optional[int] = None,
     ) -> MoveRecord:
         now_iso = datetime.now(timezone.utc).isoformat()
         root_str = str(source_root or original_path.parent)
         with self._lock:
             # Repeated move to identical dest_path supersedes stale active record so counts/storage never double-count
             self._conn.execute(
-                "UPDATE move_history SET undone = 1 WHERE undone = 0 AND dest_path = ?",
+                "UPDATE move_history SET undone = 1, restore_status = 'superseded' WHERE undone = 0 AND dest_path = ?",
                 (str(dest_path),),
             )
             cursor = self._conn.execute(
                 """
                 INSERT INTO move_history (
                     filename, original_path, dest_path, source_root, category, subcategory,
-                    method, confidence, reason, file_size, file_hash, created_at, undone, batch_id
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+                    method, confidence, reason, file_size, file_hash, created_at, undone, batch_id,
+                    operation_type, previous_operation_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
                 """,
                 (
                     filename,
@@ -272,6 +344,8 @@ class HistoryStore:
                     file_hash,
                     now_iso,
                     batch_id,
+                    operation_type,
+                    previous_operation_id,
                 ),
             )
             row_id = int(cursor.lastrowid)
@@ -294,6 +368,8 @@ class HistoryStore:
             created_at=now_iso,
             undone=False,
             batch_id=batch_id,
+            operation_type=operation_type,
+            previous_operation_id=previous_operation_id,
         )
 
     @staticmethod
@@ -321,6 +397,12 @@ class HistoryStore:
             batch_id=batch_id,
             favorite=bool(row["favorite"]) if "favorite" in keys else False,
             file_missing=bool(row["file_missing"]) if "file_missing" in keys else False,
+            operation_type=str(row["operation_type"]) if "operation_type" in keys else "move",
+            restored_at=str(row["restored_at"]) if "restored_at" in keys else "",
+            restored_path=str(row["restored_path"]) if "restored_path" in keys else "",
+            restore_status=str(row["restore_status"]) if "restore_status" in keys else "",
+            restore_error=str(row["restore_error"]) if "restore_error" in keys else "",
+            previous_operation_id=row["previous_operation_id"] if "previous_operation_id" in keys else None,
         )
 
     def get_latest(
@@ -333,6 +415,8 @@ class HistoryStore:
         status: str = "",
         method: str = "",
         favorites_only: bool = False,
+        days: int = 0,
+        operation_type: str = "",
     ) -> List[MoveRecord]:
         """Return most recently organized items first."""
         clauses = []
@@ -341,11 +425,26 @@ class HistoryStore:
         if status == "sorted":
             clauses.append("undone = 0")
         elif status == "restored":
-            clauses.append("undone = 1")
+            clauses.append("undone = 1 AND COALESCE(restore_status, '') NOT IN ('superseded', 'trashed')")
+        elif status == "renamed":
+            clauses.append("operation_type = 'rename'")
+        elif status == "issues":
+            clauses.append("(file_missing = 1 OR COALESCE(restore_status, '') IN ('conflict', 'missing', 'error', 'blocked'))")
+        elif status == "trashed":
+            clauses.append("operation_type = 'trash'")
         elif status == "all" or include_undone:
             pass
         else:
             clauses.append("undone = 0")
+
+        if operation_type and operation_type != "All":
+            clauses.append("operation_type = ?")
+            params.append(operation_type)
+
+        if days and days > 0:
+            cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+            clauses.append("created_at >= ?")
+            params.append(cutoff)
 
         if category and category != "All":
             clauses.append("category = ?")
@@ -368,22 +467,24 @@ class HistoryStore:
             fts_query = build_fts_query(query_text)
             if self._fts_enabled and fts_query:
                 clauses.append(
-                    "(filename LIKE ? OR category LIKE ? OR COALESCE(subcategory, '') LIKE ? "
+                    "(filename LIKE ? OR original_path LIKE ? OR dest_path LIKE ? OR batch_id LIKE ? "
+                    "OR category LIKE ? OR COALESCE(subcategory, '') LIKE ? "
                     "OR reason LIKE ? OR source_root LIKE ? "
                     "OR id IN (SELECT record_id FROM file_content_fts WHERE file_content_fts MATCH ?))"
                 )
-                params.extend([like, like, like, like, like, fts_query])
+                params.extend([like, like, like, like, like, like, like, like, fts_query])
             else:
                 clauses.append(
-                    "(filename LIKE ? OR category LIKE ? OR COALESCE(subcategory, '') LIKE ? "
+                    "(filename LIKE ? OR original_path LIKE ? OR dest_path LIKE ? OR batch_id LIKE ? "
+                    "OR category LIKE ? OR COALESCE(subcategory, '') LIKE ? "
                     "OR reason LIKE ? OR source_root LIKE ? "
                     "OR id IN (SELECT record_id FROM file_content_index WHERE content_text LIKE ?))"
                 )
-                params.extend([like, like, like, like, like, like])
+                params.extend([like, like, like, like, like, like, like, like, like])
 
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        sql = f"SELECT * FROM move_history {where_sql} ORDER BY id DESC LIMIT ?"
-        params.append(limit)
+        limit_sql = f"LIMIT {int(limit)}" if limit and limit > 0 else ""
+        sql = f"SELECT * FROM move_history {where_sql} ORDER BY id DESC {limit_sql}"
 
         with self._lock:
             rows = self._conn.execute(sql, tuple(params)).fetchall()
@@ -469,11 +570,420 @@ class HistoryStore:
         return bid, self.get_batch_records(bid)
 
     def mark_undone(self, record_id: int) -> None:
+        self.mark_restoration_result(record_id, undone=True, restore_status="restored")
+
+    def mark_restoration_result(
+        self,
+        record_id: int,
+        undone: bool,
+        restored_path: str = "",
+        restore_status: str = "",
+        restore_error: str = "",
+    ) -> None:
+        now_iso = datetime.now(timezone.utc).isoformat() if undone else ""
         with self._lock:
             self._conn.execute(
-                "UPDATE move_history SET undone = 1 WHERE id = ?", (record_id,)
+                """
+                UPDATE move_history
+                SET undone = ?,
+                    restored_at = CASE WHEN ? != '' THEN ? ELSE restored_at END,
+                    restored_path = CASE WHEN ? != '' THEN ? ELSE restored_path END,
+                    restore_status = ?,
+                    restore_error = ?,
+                    file_missing = CASE WHEN ? = 'missing' THEN 1 ELSE file_missing END
+                WHERE id = ?
+                """,
+                (
+                    1 if undone else 0,
+                    now_iso,
+                    now_iso,
+                    restored_path,
+                    restored_path,
+                    restore_status,
+                    restore_error,
+                    restore_status,
+                    record_id,
+                ),
             )
             self._conn.commit()
+
+    def get_all_batch_records(self, batch_id: str) -> List[MoveRecord]:
+        if not batch_id:
+            return []
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM move_history WHERE batch_id = ? ORDER BY id DESC",
+                (batch_id,),
+            ).fetchall()
+        return [self._row_to_record(r) for r in rows]
+
+    def find_dependent_later_operations(self, rec: MoveRecord) -> List[MoveRecord]:
+        """Return later active (non-undone) moves that operated on this record's destination path."""
+        try:
+            rec_dest_norm = os.path.normcase(os.path.normpath(rec.dest_path))
+        except Exception:
+            rec_dest_norm = rec.dest_path
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM move_history WHERE undone = 0 AND id > ? ORDER BY id DESC",
+                (rec.id,),
+            ).fetchall()
+        dependents: List[MoveRecord] = []
+        for r in rows:
+            later = self._row_to_record(r)
+            if later.previous_operation_id == rec.id:
+                dependents.append(later)
+                continue
+            orig_norm = os.path.normcase(os.path.normpath(later.original_path))
+            if orig_norm == rec_dest_norm:
+                dependents.append(later)
+        return dependents
+
+    def record_batch_operation(
+        self,
+        batch_id: str,
+        operation_type: str = "move",
+        trigger_type: str = "manual",
+        status: str = "completed",
+        source_scope: str = "",
+        dest_scope: str = "",
+        total_count: int = 0,
+        success_count: int = 0,
+        failed_count: int = 0,
+        total_bytes: int = 0,
+        created_folders: Optional[List[str]] = None,
+    ) -> None:
+        if not batch_id:
+            return
+        now_iso = datetime.now(timezone.utc).isoformat()
+        folders_json = json.dumps(list(created_folders or []))
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO batch_operations (
+                    batch_id, operation_type, trigger_type, status, source_scope, dest_scope,
+                    total_count, success_count, failed_count, restored_count, total_bytes,
+                    created_at, completed_at, created_folders_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)
+                ON CONFLICT(batch_id) DO UPDATE SET
+                    operation_type = excluded.operation_type,
+                    trigger_type = excluded.trigger_type,
+                    status = excluded.status,
+                    source_scope = excluded.source_scope,
+                    dest_scope = excluded.dest_scope,
+                    total_count = excluded.total_count,
+                    success_count = excluded.success_count,
+                    failed_count = excluded.failed_count,
+                    total_bytes = excluded.total_bytes,
+                    completed_at = excluded.completed_at,
+                    created_folders_json = excluded.created_folders_json
+                """,
+                (
+                    batch_id,
+                    operation_type,
+                    trigger_type,
+                    status,
+                    source_scope,
+                    dest_scope,
+                    total_count,
+                    success_count,
+                    failed_count,
+                    total_bytes,
+                    now_iso,
+                    now_iso,
+                    folders_json,
+                ),
+            )
+            self._conn.commit()
+
+    def update_batch_restoration(
+        self,
+        batch_id: str,
+        status: str,
+        restored_count: int,
+        failed_count: int,
+    ) -> None:
+        if not batch_id:
+            return
+        with self._lock:
+            self._conn.execute(
+                """
+                UPDATE batch_operations
+                SET status = ?, restored_count = restored_count + ?, failed_count = ?
+                WHERE batch_id = ?
+                """,
+                (status, restored_count, failed_count, batch_id),
+            )
+            self._conn.commit()
+
+    def get_batch_operation(self, batch_id: str) -> Optional[Dict[str, object]]:
+        if not batch_id:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM batch_operations WHERE batch_id = ?", (batch_id,)
+            ).fetchone()
+        return dict(row) if row else None
+
+    def get_batch_created_folders(self, batch_id: str) -> List[str]:
+        op = self.get_batch_operation(batch_id)
+        if not op:
+            return []
+        try:
+            items = json.loads(str(op.get("created_folders_json") or "[]"))
+            return [str(x) for x in items if isinstance(x, str)]
+        except Exception:
+            return []
+
+    @staticmethod
+    def _normalize_protection_key(file_path: Path | str) -> str:
+        raw = str(Path(file_path).expanduser())
+        return os.path.normcase(os.path.normpath(raw))
+
+    def add_restoration_protection(
+        self,
+        file_path: Path | str,
+        mode: str = "until_manual",
+        batch_id: str = "",
+    ) -> None:
+        if mode == "none":
+            return
+        key = self._normalize_protection_key(file_path)
+        fname = Path(file_path).name
+        expires_at: Optional[float] = None
+        if mode == "1h":
+            expires_at = time.time() + 3600.0
+        elif mode == "24h":
+            expires_at = time.time() + 86400.0
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO restoration_protections (file_path, filename, mode, expires_at, batch_id, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(file_path) DO UPDATE SET
+                    filename = excluded.filename,
+                    mode = excluded.mode,
+                    expires_at = excluded.expires_at,
+                    batch_id = excluded.batch_id,
+                    created_at = excluded.created_at
+                """,
+                (key, fname, mode, expires_at, batch_id, now_iso),
+            )
+            self._conn.commit()
+
+    def is_restoration_protected(self, file_path: Path | str, now: Optional[float] = None) -> bool:
+        key = self._normalize_protection_key(file_path)
+        cur = time.time() if now is None else now
+        with self._lock:
+            if self._closed:
+                return False
+            row = self._conn.execute(
+                "SELECT mode, expires_at FROM restoration_protections WHERE file_path = ?",
+                (key,),
+            ).fetchone()
+            if not row:
+                return False
+            exp = row["expires_at"]
+            if exp is not None and float(exp) <= cur:
+                self._conn.execute("DELETE FROM restoration_protections WHERE file_path = ?", (key,))
+                self._conn.commit()
+                return False
+            return True
+
+    def remove_restoration_protection(self, file_path: Path | str) -> bool:
+        key = self._normalize_protection_key(file_path)
+        with self._lock:
+            if self._closed:
+                return False
+            cur = self._conn.execute("DELETE FROM restoration_protections WHERE file_path = ?", (key,))
+            self._conn.commit()
+            return bool(cur.rowcount)
+
+    def list_restoration_protections(self) -> List[Dict[str, object]]:
+        cur_ts = time.time()
+        with self._lock:
+            if self._closed:
+                return []
+            self._conn.execute(
+                "DELETE FROM restoration_protections WHERE expires_at IS NOT NULL AND expires_at <= ?",
+                (cur_ts,),
+            )
+            self._conn.commit()
+            rows = self._conn.execute(
+                "SELECT id, file_path, filename, mode, expires_at, batch_id, created_at FROM restoration_protections ORDER BY id DESC"
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def clear_restoration_protections(self) -> int:
+        with self._lock:
+            if self._closed:
+                return 0
+            cur = self._conn.execute("DELETE FROM restoration_protections")
+            self._conn.commit()
+            return int(cur.rowcount or 0)
+
+    def log_recovery_entry(
+        self,
+        batch_id: str,
+        record_id: int,
+        action: str,
+        source_path: str,
+        target_path: str,
+    ) -> int:
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                INSERT INTO recovery_journal (
+                    batch_id, record_id, action, source_path, target_path, status, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, 'in_progress', ?, ?)
+                """,
+                (batch_id, record_id, action, source_path, target_path, now_iso, now_iso),
+            )
+            self._conn.commit()
+            return int(cur.lastrowid)
+
+    def update_recovery_entry(
+        self,
+        entry_id: int,
+        status: str,
+        actual_path: str = "",
+        error_msg: str = "",
+    ) -> None:
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            self._conn.execute(
+                """
+                UPDATE recovery_journal
+                SET status = ?, actual_path = ?, error_msg = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (status, actual_path, error_msg, now_iso, entry_id),
+            )
+            self._conn.commit()
+
+    def get_incomplete_recovery_entries(self) -> List[Dict[str, object]]:
+        with self._lock:
+            if self._closed:
+                return []
+            rows = self._conn.execute(
+                "SELECT * FROM recovery_journal WHERE status = 'in_progress' ORDER BY id ASC"
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def reconcile_recovery_journal(self) -> int:
+        """Reconcile interrupted journal rows against filesystem state on startup."""
+        entries = self.get_incomplete_recovery_entries()
+        reconciled = 0
+        for row in entries:
+            rid = int(row["record_id"])
+            eid = int(row["id"])
+            src = Path(str(row["source_path"]))
+            dst = Path(str(row["target_path"]))
+            if not src.exists() and dst.exists():
+                self.mark_restoration_result(rid, undone=True, restored_path=str(dst), restore_status="restored")
+                self.update_recovery_entry(eid, "completed", actual_path=str(dst))
+                reconciled += 1
+            else:
+                self.update_recovery_entry(eid, "aborted", error_msg="Interrupted before completion")
+        return reconciled
+
+    def get_history_summary_cards(self, source_root: str = "", days: int = 0) -> Dict[str, int]:
+        """Counts for History Summary cards: Total Operations, Files Organized, Files Restored, Needs Attention."""
+        clauses: List[str] = []
+        params: List[object] = []
+        if source_root and source_root != "All":
+            clauses.append("(source_root = ? OR original_path LIKE ?)")
+            params.extend([source_root, f"{source_root}%"])
+        if days and days > 0:
+            cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+            clauses.append("created_at >= ?")
+            params.append(cutoff)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        and_prefix = f"{where_sql} AND" if where_sql else "WHERE"
+        with self._lock:
+            ops_row = self._conn.execute(
+                f"SELECT COUNT(DISTINCT CASE WHEN batch_id != '' THEN batch_id ELSE CAST(id AS TEXT) END) AS cnt FROM move_history {where_sql}",
+                tuple(params),
+            ).fetchone()
+            org_row = self._conn.execute(
+                f"SELECT COUNT(*) AS cnt FROM move_history {and_prefix} operation_type != 'trash'",
+                tuple(params),
+            ).fetchone()
+            res_row = self._conn.execute(
+                f"SELECT COUNT(*) AS cnt FROM move_history {and_prefix} undone = 1 AND COALESCE(restore_status, '') NOT IN ('superseded', 'trashed')",
+                tuple(params),
+            ).fetchone()
+            att_row = self._conn.execute(
+                f"SELECT COUNT(*) AS cnt FROM move_history {and_prefix} (file_missing = 1 OR COALESCE(restore_status, '') IN ('conflict', 'missing', 'error', 'blocked'))",
+                tuple(params),
+            ).fetchone()
+        return {
+            "total_operations": int(ops_row["cnt"]) if ops_row else 0,
+            "files_organized": int(org_row["cnt"]) if org_row else 0,
+            "files_restored": int(res_row["cnt"]) if res_row else 0,
+            "needs_attention": int(att_row["cnt"]) if att_row else 0,
+        }
+
+    def clear_all_history(self) -> int:
+        """Clear all history and batch/journal records explicitly (irreversibly removes Undo capability)."""
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM move_history")
+            self._conn.execute("DELETE FROM batch_operations")
+            self._conn.execute("DELETE FROM recovery_journal")
+            self._conn.execute("DELETE FROM file_content_index")
+            if self._fts_enabled:
+                self._conn.execute("DELETE FROM file_content_fts")
+            self._conn.commit()
+            return int(cur.rowcount or 0)
+
+    def export_history_csv(self, dest_path: Path, records: Optional[List[MoveRecord]] = None) -> int:
+        rows = records if records is not None else self.get_latest(limit=0, status="all")
+        dest_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(dest_path, "w", newline="", encoding="utf-8") as fh:
+            writer = csv.writer(fh)
+            writer.writerow(
+                [
+                    "id",
+                    "batch_id",
+                    "operation_type",
+                    "filename",
+                    "original_path",
+                    "dest_path",
+                    "category",
+                    "subcategory",
+                    "method",
+                    "confidence",
+                    "file_size",
+                    "status",
+                    "restored_path",
+                    "created_at",
+                    "restored_at",
+                ]
+            )
+            for r in rows:
+                status = "Restored" if r.undone else (r.restore_status.title() if r.restore_status else ("Missing" if r.file_missing else "Organized"))
+                writer.writerow(
+                    [
+                        r.id,
+                        r.batch_id,
+                        r.operation_type,
+                        r.filename,
+                        r.original_path,
+                        r.dest_path,
+                        r.category,
+                        r.subcategory or "",
+                        r.method,
+                        f"{r.confidence:.2f}",
+                        r.file_size,
+                        status,
+                        r.restored_path,
+                        r.created_at,
+                        r.restored_at,
+                    ]
+                )
+        return len(rows)
 
     def toggle_favorite(self, record_id: int) -> bool:
         """Toggle pinned/favorite state for a history record and return new state."""
@@ -548,12 +1058,14 @@ class HistoryStore:
         new_category: str,
         new_subcategory: Optional[str],
         new_reason: str,
+        operation_type: Optional[str] = None,
     ) -> None:
         with self._lock:
             self._conn.execute(
                 """
                 UPDATE move_history
-                SET filename = ?, dest_path = ?, category = ?, subcategory = ?, reason = ?
+                SET filename = ?, dest_path = ?, category = ?, subcategory = ?, reason = ?,
+                    operation_type = COALESCE(?, operation_type)
                 WHERE id = ?
                 """,
                 (
@@ -562,6 +1074,7 @@ class HistoryStore:
                     new_category,
                     new_subcategory,
                     new_reason,
+                    operation_type,
                     record_id,
                 ),
             )
@@ -570,6 +1083,14 @@ class HistoryStore:
             ).fetchone()
             if row is not None:
                 self._upsert_content_index_locked(record_id, new_filename, str(row["content_text"]))
+            self._conn.commit()
+
+    def mark_trashed(self, record_id: int) -> None:
+        with self._lock:
+            self._conn.execute(
+                "UPDATE move_history SET undone = 1, operation_type = 'trash', restore_status = 'trashed' WHERE id = ?",
+                (record_id,),
+            )
             self._conn.commit()
 
     def get_category_counts(self, source_root: str = "") -> Dict[str, int]:

@@ -3937,3 +3937,218 @@ def test_module02_modes_review_revalidation_conflicts_ai_and_temp_ignore(tmp_pat
     win._quitting = True
     win.close()
     app.processEvents()
+
+
+
+def test_module03_batch_undo_protection_conflicts_deps_journal_and_ui(tmp_path: Path) -> None:
+    os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    from PySide6.QtWidgets import QApplication
+
+    from dropsort.ui.dialogs import RestorationProtectionsDialog, UndoConflictDialog
+    from dropsort.ui.main_window import DropSortMainWindow
+    from dropsort.ui.widgets import ModernDropdown
+
+    app = QApplication.instance() or QApplication([])
+
+    dl = tmp_path / "Downloads"
+    desk = tmp_path / "Desktop"
+    dl.mkdir()
+    desk.mkdir()
+    preexisting_keep = dl / "Images"
+    preexisting_keep.mkdir()  # existed prior to batch -> must not be deleted by batch undo
+
+    files_dl = []
+    for i in range(60):
+        f = dl / f"photo_{i:03d}.png"
+        f.write_bytes(b"\x89PNG\r\n\x1a\n")
+        files_dl.append(f)
+    files_desk = []
+    for i in range(40):
+        f = desk / f"doc_{i:03d}.txt"
+        f.write_text(f"desk content {i}", encoding="utf-8")
+        files_desk.append(f)
+
+    cfg = DropSortConfig(
+        watch_dirs=[str(dl), str(desk)],
+        onboarding_completed=True,
+        auto_watch=False,
+        start_at_login=False,
+        stability_wait_seconds=0,
+        restoration_protection_mode="until_manual",
+        safe_desktop_documents_mode=False,
+    )
+    db_file = tmp_path / "mod3.db"
+    store = HistoryStore(db_path=db_file)
+    org = Organizer(cfg, store)
+
+    # 1) 100-file single batch move across multiple folders + provenance folder tracking
+    plans = org.scan_plans()
+    assert len(plans) == 100
+    records = org.organize_plans(plans)
+    assert len(records) == 100
+    batch_ids = {r.batch_id for r in records}
+    assert len(batch_ids) == 1
+    bid = next(iter(batch_ids))
+
+    # Place an unrelated file in Desktop's Documents folder so that folder is retained on Undo
+    unrelated = desk / "Documents" / "keep_me.txt"
+    unrelated.parent.mkdir(parents=True, exist_ok=True)
+    unrelated.write_text("unrelated", encoding="utf-8")
+
+    restored, failed, _msg = org.undo_batch(bid)
+    assert restored == 100 and failed == 0
+    assert all(f.exists() for f in files_dl + files_desk)
+    assert preexisting_keep.exists()  # pre-existing folder preserved
+    assert unrelated.exists() and unrelated.parent.exists()  # folder with unrelated file preserved
+    # Calling duplicate undo on already-restored batch does nothing harmful
+    r2, f2, msg2 = org.undo_batch(bid)
+    assert r2 == 0 and f2 == 0 and "no pending" in msg2.lower()
+
+    # 2) Persistent restoration protection survives restart & blocks background auto-sort until cleared
+    store.close()
+    store = HistoryStore(db_path=db_file)
+    org = Organizer(cfg, store)
+    assert store.is_restoration_protected(files_dl[0]) is True
+    out_meta: Dict[str, str] = {}
+    assert org.organize_file(files_dl[0], check_stability=False, outcome=out_meta, respect_mode=True) is None
+    assert files_dl[0].exists()
+    # Explicit manual organize_plans clears protection
+    manual_plan = org.plan_file(files_dl[0], dl)
+    assert manual_plan is not None
+    rec_manual = org.organize_plans([manual_plan])
+    assert len(rec_manual) == 1
+    assert store.is_restoration_protected(files_dl[0]) is False
+
+    # 3) Partial restore + conflict resolution (keep_both) + modified content preservation + retry remaining
+    store.clear_restoration_protections()
+    f_edit = dl / "editable.txt"
+    f_edit.write_text("v1 original", encoding="utf-8")
+    f_conf = dl / "conflict.txt"
+    f_conf.write_text("sorted copy", encoding="utf-8")
+    f_miss = dl / "missing.txt"
+    f_miss.write_text("ephemeral", encoding="utf-8")
+
+    b_plans = [p for p in [org.plan_file(f_edit, dl), org.plan_file(f_conf, dl), org.plan_file(f_miss, dl)] if p]
+    b_recs = org.organize_plans(b_plans)
+    b_id = b_recs[0].batch_id
+
+    # Edit sorted file in place (UN-09), place colliding file at original location (UN-07), delete missing file (UN-08)
+    r_edit = next(r for r in b_recs if r.filename == "editable.txt")
+    r_conf = next(r for r in b_recs if r.filename == "conflict.txt")
+    r_miss = next(r for r in b_recs if r.filename == "missing.txt")
+    Path(r_edit.dest_path).write_text("v2 user edited", encoding="utf-8")
+    Path(r_conf.original_path).write_text("different user file", encoding="utf-8")
+    Path(r_miss.dest_path).unlink()
+
+    res_p, fail_p, _ = org.undo_batch(b_id, conflict_policy="block")
+    assert res_p == 1 and fail_p == 2
+    assert f_edit.read_text(encoding="utf-8") == "v2 user edited"  # edited content preserved
+    assert Path(r_conf.original_path).read_text(encoding="utf-8") == "different user file"  # not overwritten
+
+    # Retry remaining with keep_both restores only conflict -> 'conflict (Restored).txt', skips already undone editable.txt
+    res_retry, fail_retry, _ = org.undo_batch(b_id, conflict_policy="keep_both")
+    assert res_retry == 1 and fail_retry == 1
+    assert (dl / "conflict (Restored).txt").exists()
+    assert (dl / "conflict (Restored).txt").read_text(encoding="utf-8") == "sorted copy"
+
+    # 4) Later dependent operation detection (UN-25)
+    dep_file = dl / "chain.txt"
+    dep_file.write_text("chain", encoding="utf-8")
+    r1 = org.organize_plans([p for p in [org.plan_file(dep_file, dl)] if p])[0]
+    r2_follow = store.record_move(
+        filename="chain_renamed.txt",
+        original_path=Path(r1.dest_path),
+        dest_path=dl / "Documents" / "chain_renamed.txt",
+        category="Documents",
+        subcategory=None,
+        method="manual",
+        confidence=1.0,
+        reason="Later rename",
+        file_size=5,
+        file_hash=r1.file_hash,
+        source_root=dl,
+        batch_id="laterbatch1",
+        operation_type="rename",
+        previous_operation_id=r1.id,
+    )
+    st_dep, why_dep, _ = org.validate_undo_record(r1)
+    assert st_dep == "dependency"
+    assert "later operation" in why_dep.lower()
+    store.mark_undone(r2_follow.id)
+
+    # 5) Outside-scope, disconnected drive & journal reconciliation checks (UN-11, UN-17, UN-18, UN-29)
+    fake_ext = dl / "outside_test.txt"
+    fake_ext.write_text("x", encoding="utf-8")
+    bad_rec = store.record_move(
+        filename="outside_test.txt",
+        original_path=tmp_path / "UnauthorizedRoot" / "outside_test.txt",
+        dest_path=fake_ext,
+        category="Documents",
+        subcategory=None,
+        method="ext",
+        confidence=1.0,
+        reason="test",
+        file_size=1,
+        file_hash="abc",
+        source_root=dl,
+    )
+    st_blk, _, _ = org.validate_undo_record(bad_rec)
+    assert st_blk == "blocked"
+
+    offline_rec = store.record_move(
+        filename="usb_doc.pdf",
+        original_path=Path("/Volumes/MissingUSBDrive_XY9/Drops/usb_doc.pdf"),
+        dest_path=fake_ext,
+        category="PDFs",
+        subcategory=None,
+        method="ext",
+        confidence=1.0,
+        reason="test",
+        file_size=1,
+        file_hash="abc",
+        source_root=Path("/Volumes/MissingUSBDrive_XY9/Drops"),
+    )
+    st_unavail, _, _ = org.validate_undo_record(offline_rec)
+    assert st_unavail == "unavailable"
+
+    jid = store.log_recovery_entry("btest", bad_rec.id, "restore", str(tmp_path / "gone"), str(fake_ext))
+    assert store.reconcile_recovery_journal() == 1
+    assert store.get_incomplete_recovery_entries() == []
+    assert store.get_record(bad_rec.id).undone is True
+    assert jid > 0
+
+    # Concurrent lock check
+    org._active_undo_batches.add("locked_batch")
+    rc, fc, mc = org.undo_batch("locked_batch")
+    assert (rc, fc) == (0, 0) and "already running" in mc.lower()
+    org._active_undo_batches.discard("locked_batch")
+
+    # 6) CSV Export, History summary cards, Dialogs, and Settings controls
+    csv_out = tmp_path / "history_export.csv"
+    assert store.export_history_csv(csv_out) > 0
+    assert "batch_id" in csv_out.read_text(encoding="utf-8")
+
+    win = DropSortMainWindow(cfg, store, skip_splash=True)
+    assert isinstance(win.restore_prot_combo, ModernDropdown)
+    assert isinstance(win.history_retention_combo, ModernDropdown)
+    for k in ("all", "sorted", "restored", "renamed", "issues", "trashed"):
+        assert k in win.history_status_btns
+
+    cdlg = UndoConflictDialog(win.palette, [(r_conf, {"same_content": False})], parent=win)
+    assert not cdlg.grab().isNull()
+    cdlg._pick("keep_both")
+    assert cdlg.choice == "keep_both"
+    cdlg.close()
+
+    pdlg = RestorationProtectionsDialog(win.palette, store.list_restoration_protections(), lambda _p: None, lambda: None, parent=win)
+    assert not pdlg.grab().isNull()
+    pdlg.close()
+
+    win._toggle_history_batch_collapse(b_id)
+    assert b_id in win._collapsed_history_batches
+    win._toggle_history_batch_collapse(b_id)
+    assert b_id not in win._collapsed_history_batches
+
+    win._quitting = True
+    win.close()
+    app.processEvents()

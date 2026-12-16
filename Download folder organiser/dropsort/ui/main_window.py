@@ -69,7 +69,15 @@ from dropsort.ui.animations import AnimatedStackedWidget
 from dropsort.ui.avatars import AVATAR_SPECS, render_cartoon_avatar, render_cartoon_avatar_icon
 from dropsort.ui.coffee_studio import CoffeeSupportDialog
 from dropsort.ui.data_table import FilterableDataTable, TableColumn, TableRow
-from dropsort.ui.dialogs import ConfirmDialog, ConflictResolutionDialog, FileDetailsDialog, NeedsAttentionDialog, PlanReviewDialog
+from dropsort.ui.dialogs import (
+    ConfirmDialog,
+    ConflictResolutionDialog,
+    FileDetailsDialog,
+    NeedsAttentionDialog,
+    PlanReviewDialog,
+    RestorationProtectionsDialog,
+    UndoConflictDialog,
+)
 from dropsort.ui.drop_overlay import DropOverlay
 from dropsort.ui.duplicate_radar import DuplicateRadarDialog
 from dropsort.ui.icons import render_svg_icon, render_svg_pixmap
@@ -195,6 +203,8 @@ class DropSortMainWindow(QMainWindow):
         self._search_timer.timeout.connect(self._refresh_active_data_view)
 
         self._pending_review_paths: List[str] = []
+        self._collapsed_history_batches: set[str] = set()
+        self.store.reconcile_recovery_journal()
         self._review_notify_timer = QTimer(self)
         self._review_notify_timer.setSingleShot(True)
         self._review_notify_timer.setInterval(650)
@@ -255,7 +265,7 @@ class DropSortMainWindow(QMainWindow):
         self._coffee_day_timer.timeout.connect(self._check_coffee_day_rollover)
         self._coffee_day_timer.start()
         if self.config.organize_on_startup and not self._paused:
-            QTimer.singleShot(300, self._organize_now)
+            QTimer.singleShot(300, lambda: self._run_organize_worker(respect_restoration_protection=True))
         if self.config.auto_clean_installers_days > 0:
             QTimer.singleShot(1800, self._run_auto_installer_cleanup)
         if self.config.auto_check_updates:
@@ -891,7 +901,14 @@ class DropSortMainWindow(QMainWindow):
         filter_row = QHBoxLayout()
         filter_row.setSpacing(8)
         self.history_status_btns: Dict[str, QPushButton] = {}
-        for key, label in (("all", "All activity"), ("sorted", "Sorted"), ("restored", "Restored")):
+        for key, label in (
+            ("all", "All activity"),
+            ("sorted", "Sorted"),
+            ("restored", "Restored"),
+            ("renamed", "Renamed"),
+            ("issues", "Issues"),
+            ("trashed", "Trashed"),
+        ):
             btn = QPushButton(label)
             btn.setObjectName("ChipBtn")
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -902,6 +919,12 @@ class DropSortMainWindow(QMainWindow):
         self.history_summary_lbl = QLabel("")
         self.history_summary_lbl.setObjectName("SectionSub")
         filter_row.addWidget(self.history_summary_lbl)
+
+        self.export_history_btn = QPushButton("Export CSV")
+        self.export_history_btn.setObjectName("OutlinedBtn")
+        self.export_history_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.export_history_btn.clicked.connect(self._export_history_csv)
+        filter_row.addWidget(self.export_history_btn)
 
         self.undo_batch_btn = QPushButton("Undo last batch")
         self.undo_batch_btn.setObjectName("OutlinedBtn")
@@ -922,6 +945,8 @@ class DropSortMainWindow(QMainWindow):
         self.history_list_view.reveal_requested.connect(reveal_in_file_manager)
         self.history_list_view.undo_requested.connect(self._undo_move)
         self.history_list_view.undo_batch_requested.connect(self._undo_specific_batch)
+        self.history_list_view.toggle_batch_requested.connect(self._toggle_history_batch_collapse)
+        self.history_list_view.details_requested.connect(self._open_file_details)
         self.history_body_stack.addWidget(self.history_list_view)
 
         history_empty = QWidget()
@@ -2021,7 +2046,11 @@ class DropSortMainWindow(QMainWindow):
             plan.plan_signature = compute_plan_signature(plan)
         self._run_organize_worker(plans=selected)
 
-    def _run_organize_worker(self, plans: Optional[List[MovePlan]] = None) -> None:
+    def _run_organize_worker(
+        self,
+        plans: Optional[List[MovePlan]] = None,
+        respect_restoration_protection: bool = False,
+    ) -> None:
         if self._quitting:
             return
         if self._org_worker and self._org_worker.isRunning():
@@ -2029,7 +2058,11 @@ class DropSortMainWindow(QMainWindow):
         self.fab_btn.set_loading(True)
         self.apply_selected_btn.setEnabled(False)
         self.progress_strip.update_progress("Organizing folders", 0, 0, "")
-        self._org_worker = OrganizeWorker(self.organizer, plans=plans)
+        self._org_worker = OrganizeWorker(
+            self.organizer,
+            plans=plans,
+            respect_restoration_protection=respect_restoration_protection,
+        )
         self._org_worker.progress.connect(self._on_organize_worker_progress)
         self._org_worker.stage.connect(self._on_organize_stage)
         self._org_worker.finished_records.connect(self._on_organize_finished)
@@ -2949,7 +2982,11 @@ class DropSortMainWindow(QMainWindow):
         rec = self.store.get_record(record_id)
         if not rec:
             return
-        exists = Path(rec.dest_path).exists() if not rec.undone else Path(rec.original_path).exists()
+        exists = (
+            Path(rec.dest_path).exists()
+            if not rec.undone
+            else Path(rec.restored_path or rec.original_path).exists()
+        )
         if not rec.undone and not exists:
             self.store.mark_file_missing(record_id, True)
         dlg = FileDetailsDialog(
@@ -3248,12 +3285,21 @@ class DropSortMainWindow(QMainWindow):
             secondary_cb=secondary_cb,
         )
 
-    def _undo_move_direct(self, record_id: int) -> None:
+    def _undo_move_direct(
+        self,
+        record_id: int,
+        conflict_policy: str = "block",
+        custom_dest_dir: Optional[Path] = None,
+    ) -> None:
         rec = self.store.get_record(record_id)
         if rec is not None:
             self.watcher.suppress_path(Path(rec.original_path))
             self.watcher.suppress_path(Path(rec.dest_path))
-        ok, msg = self.organizer.undo_move(record_id)
+        ok, msg = self.organizer.undo_move(
+            record_id,
+            conflict_policy=conflict_policy,
+            custom_dest_dir=custom_dest_dir,
+        )
         if ok:
             self._show_toast(msg)
             if not self.isVisible():
@@ -3282,19 +3328,34 @@ class DropSortMainWindow(QMainWindow):
         rec = self.store.get_record(record_id)
         if not rec:
             return
-        confirmed = ConfirmDialog.ask(
-            parent=self,
-            palette=self.palette,
-            title=f"Restore '{rec.filename}'?",
-            message="This will move the file back to its original folder location.",
-            confirm_text="Restore file",
-            cancel_text="Keep organized",
-            detail_pill=f"From: {rec.category}" + (f" / {rec.subcategory}" if rec.subcategory else ""),
-            tone="warning",
-        )
-        if not confirmed:
+        status, reason, details = self.organizer.validate_undo_record(rec)
+        if status in ("already_restored", "dependency", "missing", "blocked", "unavailable"):
+            ConfirmDialog.notify(self, self.palette, "Cannot Restore File", reason, tone="warning")
+            self._mark_views_dirty_and_refresh_active()
             return
-        self._undo_move_direct(record_id)
+        conflict_policy = "block"
+        if status == "conflict":
+            cdlg = UndoConflictDialog(self.palette, [(rec, details)], parent=self)
+            if cdlg.exec() != QDialog.DialogCode.Accepted:
+                return
+            if cdlg.choice == "keep_both":
+                conflict_policy = "keep_both"
+            else:
+                return
+        else:
+            confirmed = ConfirmDialog.ask(
+                parent=self,
+                palette=self.palette,
+                title=f"Restore '{rec.filename}'?",
+                message=f"This will move the file back to {Path(rec.original_path).parent}.",
+                confirm_text="Restore file",
+                cancel_text="Keep organized",
+                detail_pill=f"From: {rec.category}" + (f" / {rec.subcategory}" if rec.subcategory else ""),
+                tone="warning",
+            )
+            if not confirmed:
+                return
+        self._undo_move_direct(record_id, conflict_policy=conflict_policy)
 
     def _undo_last(self) -> None:
         last = self.store.get_last_undoable()
@@ -3430,21 +3491,53 @@ class DropSortMainWindow(QMainWindow):
     def _undo_specific_batch(self, batch_id: str) -> None:
         records = self.store.get_batch_records(batch_id)
         if not records:
+            ConfirmDialog.notify(
+                self,
+                self.palette,
+                "Already Restored",
+                "This batch has already been restored. No additional Undo action required.",
+                tone="info",
+            )
             return
+        plan = self.organizer.plan_undo_batch(batch_id)
+        dependencies = list(plan.get("dependencies", []))
+        if dependencies and not plan.get("ready") and not plan.get("conflicts"):
+            _rec, dep_reason = dependencies[0]
+            ConfirmDialog.notify(
+                self,
+                self.palette,
+                "Later Operation Must Be Undone First",
+                dep_reason,
+                tone="warning",
+            )
+            return
+        conflict_policy = "block"
+        conflicts = list(plan.get("conflicts", []))
+        if conflicts:
+            cdlg = UndoConflictDialog(self.palette, conflicts, parent=self)
+            if cdlg.exec() != QDialog.DialogCode.Accepted:
+                return
+            conflict_policy = "keep_both" if cdlg.choice == "keep_both" else "block"
+        total_b = int(plan.get("total_bytes", 0) or 0)
+        missing_cnt = len(plan.get("missing", []))
+        extra = f"\n{missing_cnt} file(s) already missing on disk will be skipped." if missing_cnt else ""
         confirmed = ConfirmDialog.ask(
             parent=self,
             palette=self.palette,
-            title=f"Undo batch ({len(records)} file(s))?",
-            message="Every file from this batch run will be moved back to its original folder.",
+            title=f"Undo batch #{batch_id[:6]} ({len(records)} file(s))?",
+            message=(
+                f"Restore {len(records)} file(s) ({format_bytes(total_b)}) to their original folders and filenames."
+                f"{extra}"
+            ),
             confirm_text=f"Restore {len(records)} file(s)",
             cancel_text="Cancel",
-            detail_pill=f"Batch ID: {batch_id}",
+            detail_pill=f"Batch ID: {batch_id} · Protected from auto re-sort",
             tone="warning",
         )
         if confirmed:
-            self._run_undo_batch(batch_id)
+            self._run_undo_batch(batch_id, conflict_policy=conflict_policy)
 
-    def _run_undo_batch(self, batch_id: str) -> None:
+    def _run_undo_batch(self, batch_id: str, conflict_policy: str = "block") -> None:
         records = self.store.get_batch_records(batch_id)
         if not records or (self._undo_batch_worker and self._undo_batch_worker.isRunning()):
             return
@@ -3453,7 +3546,7 @@ class DropSortMainWindow(QMainWindow):
             self.watcher.suppress_path(Path(rec.dest_path))
         self.undo_batch_btn.setEnabled(False)
         self.progress_strip.update_progress("Restoring batch", 0, len(records), "")
-        self._undo_batch_worker = UndoBatchWorker(self.organizer, batch_id)
+        self._undo_batch_worker = UndoBatchWorker(self.organizer, batch_id, conflict_policy=conflict_policy)
         self._undo_batch_worker.progress.connect(
             lambda c, t, fn: self.progress_strip.update_progress("Restoring", c, t, fn)
         )
@@ -3463,9 +3556,19 @@ class DropSortMainWindow(QMainWindow):
     def _on_undo_batch_finished(self, restored: int, failed: int, msg: str) -> None:
         self.undo_batch_btn.setEnabled(True)
         self.progress_strip.finish()
-        self._show_toast(msg)
-        if failed > 0:
-            ConfirmDialog.notify(self, self.palette, "Batch Restore Completed", msg, tone="warning")
+        summary = dict(getattr(self.organizer, "last_undo_summary", {}))
+        remaining = int(summary.get("remaining", 0) or 0)
+        batch_id = str(summary.get("batch_id", ""))
+        if failed > 0 and remaining > 0 and batch_id:
+            self._show_toast(
+                msg,
+                action_label=f"Retry ({remaining})",
+                undo_cb=lambda bid=batch_id: self._undo_specific_batch(bid),
+                tone="error",
+            )
+            ConfirmDialog.notify(self, self.palette, "Partial Batch Restoration", msg, tone="warning")
+        else:
+            self._show_toast(msg)
         self._mark_views_dirty_and_refresh_active()
         self._start_background_scan()
 
@@ -3518,6 +3621,18 @@ class DropSortMainWindow(QMainWindow):
         )
 
         folder_names = [Path(d).name or d for d in self.config.watch_dirs]
+        if hasattr(self, "undo_last_btn"):
+            action = self.store.get_last_action()
+            if action:
+                self.undo_last_btn.setEnabled(True)
+                self.undo_last_btn.setText(f"Undo last ({len(action)})")
+                self.undo_last_btn.setToolTip(
+                    f"Undo last operation ({len(action)} file(s)) without re-sorting"
+                )
+            else:
+                self.undo_last_btn.setEnabled(False)
+                self.undo_last_btn.setText("Undo last")
+                self.undo_last_btn.setToolTip("No undoable operations currently available")
         missing_dirs = [d for d in self.config.watch_dirs if not Path(d).expanduser().exists()]
         self.tile_folders.set_data(
             len(folder_names),
@@ -3672,6 +3787,73 @@ class DropSortMainWindow(QMainWindow):
             self._show_toast(f"Restored {restored} file(s)")
             self._mark_views_dirty_and_refresh_active()
 
+    def _toggle_history_batch_collapse(self, batch_id: str) -> None:
+        if batch_id in self._collapsed_history_batches:
+            self._collapsed_history_batches.discard(batch_id)
+        else:
+            self._collapsed_history_batches.add(batch_id)
+        self._refresh_history()
+
+    def _export_history_csv(self) -> None:
+        search_q = self.search_bar.text().strip()
+        folder_filter = "" if self._active_folder == "All" else self._active_folder
+        records = self.store.get_latest(
+            limit=0,
+            search=search_q,
+            source_root=folder_filter,
+            status=self._history_status,
+        )
+        out_path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Export DropSort History CSV",
+            str(Path.home() / "Desktop" / "dropsort_history.csv"),
+            "CSV Files (*.csv)",
+        )
+        if not out_path:
+            return
+        exported = self.store.export_history_csv(Path(out_path), records=records)
+        self._show_toast(f"Exported {exported} history record(s) to CSV")
+
+    def _open_restoration_protections_dialog(self) -> None:
+        prots = self.store.list_restoration_protections()
+        dlg = RestorationProtectionsDialog(
+            palette=self.palette,
+            protections=prots,
+            on_remove_one=lambda p: (
+                self.store.remove_restoration_protection(p),
+                self._show_toast(f"Allowed re-sorting for '{Path(p).name}'"),
+                self._start_background_scan(),
+            ),
+            on_clear_all=lambda: (
+                self.store.clear_restoration_protections(),
+                self._show_toast("Cleared all restored-file protections"),
+                self._start_background_scan(),
+            ),
+            parent=self,
+        )
+        dlg.exec()
+
+    def _clear_all_history_dialog(self) -> None:
+        total = self.store.get_total_count(include_undone=True)
+        confirmed = ConfirmDialog.ask(
+            parent=self,
+            palette=self.palette,
+            title=f"Clear all {total} history record(s)?",
+            message=(
+                "Clearing history removes DropSort's local movement log and permanently disables "
+                "Undo for past batches. Your actual files on disk will not be moved or deleted."
+            ),
+            confirm_text="Clear history",
+            cancel_text="Keep history",
+            detail_pill="Irreversible: past batch Undo will be unavailable",
+            tone="warning",
+        )
+        if not confirmed:
+            return
+        self.store.clear_all_history()
+        self._mark_views_dirty_and_refresh_active()
+        self._show_toast("Cleared local organization history")
+
     def _refresh_history(self) -> None:
         self._history_dirty = False
         search_q = self.search_bar.text().strip()
@@ -3682,7 +3864,11 @@ class DropSortMainWindow(QMainWindow):
             source_root=folder_filter,
             status=self._history_status,
         )
-        self.history_summary_lbl.setText(f"{len(records)} recorded event(s)")
+        cards = self.store.get_history_summary_cards(source_root=folder_filter)
+        self.history_summary_lbl.setText(
+            f"{cards['total_operations']} ops · {cards['files_organized']} organized · "
+            f"{cards['files_restored']} restored · {len(records)} shown"
+        )
         _, batch_records = self.store.get_last_undoable_batch()
         if batch_records:
             self.undo_batch_btn.setText(f"Undo last batch ({len(batch_records)})")
@@ -3697,12 +3883,15 @@ class DropSortMainWindow(QMainWindow):
 
         last_day = ""
         batch_counts: Dict[str, int] = {}
-        batch_has_active: Dict[str, bool] = {}
+        batch_active_counts: Dict[str, int] = {}
+        batch_ops: Dict[str, str] = {}
         for r in records:
             if r.batch_id:
                 batch_counts[r.batch_id] = batch_counts.get(r.batch_id, 0) + 1
                 if not r.undone:
-                    batch_has_active[r.batch_id] = True
+                    batch_active_counts[r.batch_id] = batch_active_counts.get(r.batch_id, 0) + 1
+                if r.batch_id not in batch_ops:
+                    batch_ops[r.batch_id] = getattr(r, "operation_type", "move")
 
         seen_batches = set()
         entries: List[HistoryEntry] = []
@@ -3712,22 +3901,39 @@ class DropSortMainWindow(QMainWindow):
                 last_day = day_label
                 entries.append(HistoryEntry(kind="day", day_label=day_label))
 
+            collapsed = bool(rec.batch_id and rec.batch_id in self._collapsed_history_batches)
             if rec.batch_id and batch_counts.get(rec.batch_id, 0) > 1 and rec.batch_id not in seen_batches:
                 seen_batches.add(rec.batch_id)
+                total_c = batch_counts[rec.batch_id]
+                rem_c = batch_active_counts.get(rec.batch_id, 0)
+                if rem_c == 0:
+                    st_lbl = "Restored"
+                elif rem_c < total_c:
+                    st_lbl = "Partial restore"
+                else:
+                    st_lbl = "Completed"
+                op_lbl = "AI folder reorg" if batch_ops.get(rec.batch_id) == "ai_reorg" else "Batch organize"
                 entries.append(
                     HistoryEntry(
                         kind="batch",
                         batch_id=rec.batch_id,
                         time_str=format_clock_time(rec.created_at),
-                        count=batch_counts[rec.batch_id],
-                        has_undoable=batch_has_active.get(rec.batch_id, False),
+                        count=total_c,
+                        remaining_count=rem_c,
+                        has_undoable=rem_c > 0,
+                        status_label=st_lbl,
+                        operation_label=op_lbl,
+                        collapsed=collapsed,
                     )
                 )
+
+            if collapsed and batch_counts.get(rec.batch_id, 0) > 1:
+                continue
 
             src_folder_name = Path(rec.source_root).name or "Downloads"
             dest_txt = f"{rec.category} / {rec.subcategory}" if rec.subcategory else rec.category
             dest_path = Path(rec.dest_path)
-            orig_path = Path(rec.original_path)
+            orig_path = Path(rec.restored_path or rec.original_path)
             reveal_target = orig_path if rec.undone else dest_path
             route_base = f"{src_folder_name}  →  {dest_txt}  •  {rec.reason}"
             if rec.content_snippet:
@@ -4075,6 +4281,14 @@ class DropSortMainWindow(QMainWindow):
         self.config.use_ocr_fallback = self.sw_ocr.isChecked()
         self.config.theme = str(self.theme_combo.currentData())
         self.config.duplicate_policy = str(self.dup_combo.currentData())
+        if hasattr(self, "restore_prot_combo"):
+            self.config.restoration_protection_mode = str(self.restore_prot_combo.currentData() or "until_manual")
+        if hasattr(self, "history_retention_combo"):
+            old_limit = int(getattr(self.config, "history_retention_limit", 0))
+            new_limit = int(self.history_retention_combo.currentData() or 0)
+            self.config.history_retention_limit = new_limit
+            if new_limit > 0 and new_limit != old_limit:
+                self.store.prune_old_history(keep_last=new_limit)
         self.config.auto_clean_installers_days = int(self.installer_clean_combo.currentData() or 0)
         self.config.confirm_large_batch_threshold = int(self.confirm_thresh_combo.currentData() or 15)
         self.config.user_name = self.user_name_input.text().strip()
