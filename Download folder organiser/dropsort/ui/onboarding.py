@@ -453,6 +453,7 @@ class OnboardingView(QWidget):
     """Multi-step editorial welcome, privacy consent, profile personalization & folder-selection experience."""
 
     completed = Signal(list)
+    cancelled = Signal()
     profile_selected = Signal(str, str)
     consent_accepted = Signal(bool)
     skipped = Signal()
@@ -476,7 +477,9 @@ class OnboardingView(QWidget):
         self._probe_worker: Optional[_FolderProbeWorker] = None
         self._probe_results: Optional[List[Tuple[str, Path, int]]] = None
         self._min_spin_elapsed = False
+        self._probe_cancelled = False
         self._welcome_done = False  # True when privacy was already accepted in DropSort Setup
+        self._manage_mode = False  # True when opened from "Manage folders" inside workspace
 
         root = QVBoxLayout(self)
         top_margin = 44 if get_os_name() == "macos" else 24
@@ -516,10 +519,23 @@ class OnboardingView(QWidget):
         QTimer.singleShot(140, lambda: self.name_input.setFocus())
 
     def _sync_back_button(self, idx: int) -> None:
+        if self._manage_mode:
+            self.back_btn.setVisible(True)
+            self.back_btn.setToolTip("Back to DropSort")
+            return
         first_step = 1 if self._welcome_done else 0
         self.back_btn.setVisible(idx > first_step)
+        self.back_btn.setToolTip("Go back")
 
     def _on_back(self) -> None:
+        if self._manage_mode:
+            self.spinner.stop()
+            self._probe_cancelled = True
+            self._min_spin_elapsed = False
+            self._probe_results = None
+            self._manage_mode = False
+            self.cancelled.emit()
+            return
         idx = self.stack.currentIndex()
         if idx == 1 and self._welcome_done:
             return
@@ -527,6 +543,7 @@ class OnboardingView(QWidget):
             self.stack.setCurrentIndexAnimated(1)
         elif idx == 2:
             self.spinner.stop()
+            self._probe_cancelled = True
             self.stack.setCurrentIndexAnimated(1)
         else:
             self.stack.setCurrentIndexAnimated(0)
@@ -834,17 +851,36 @@ class OnboardingView(QWidget):
         self.skipped.emit()
 
     def open_folder_picker(self) -> None:
-        """Jump straight into checking and selecting watched folders."""
+        """Jump straight into checking and selecting watched folders without onboarding steps."""
+        self._manage_mode = True
+        self.folder_title.setText("Manage watched folders")
+        self.folder_sub.setText("Choose which folders DropSort monitors and organizes.")
+        self.finish_btn.setText("Save folders")
+        self.back_btn.setVisible(True)
+        self.back_btn.setToolTip("Back to DropSort")
         self._start_folder_probe()
 
     def _start_folder_probe(self) -> None:
+        if not self._manage_mode:
+            self.folder_title.setText("Select folders to organize")
+            self.folder_sub.setText(
+                "Choose all the folders you want DropSort to monitor and organize."
+            )
+            self.finish_btn.setText("Start Organizing")
         self.stack.setCurrentIndexAnimated(2)
+        self._probe_cancelled = False
         self._probe_results = None
         self._min_spin_elapsed = False
         self.spinner.start()
 
         QTimer.singleShot(650, self._on_min_spin_done)
-        folders = get_suggested_watch_folders()
+        folders = list(get_suggested_watch_folders())
+        known = {str(p.expanduser()) for _lbl, p in folders}
+        for raw_dir in sorted(self.initial_dirs):
+            p = Path(raw_dir).expanduser()
+            if str(p) not in known and p.exists() and p.is_dir():
+                folders.append((p.name or str(p), p))
+                known.add(str(p))
         self._probe_worker = _FolderProbeWorker(folders)
         self._probe_worker.finished_counts.connect(self._on_probe_done)
         self._probe_worker.start()
@@ -858,7 +894,7 @@ class OnboardingView(QWidget):
         self._maybe_show_folders()
 
     def _maybe_show_folders(self) -> None:
-        if not self._min_spin_elapsed or self._probe_results is None:
+        if self._probe_cancelled or not self._min_spin_elapsed or self._probe_results is None:
             return
         self.spinner.stop()
         self._populate_folder_rows(self._probe_results)
@@ -913,7 +949,10 @@ class OnboardingView(QWidget):
         if not selected:
             self._sync_finish_state()
             return
-        self.profile_selected.emit(self.selected_name(), self.selected_avatar)
+        was_manage = self._manage_mode
+        self._manage_mode = False
+        if not was_manage:
+            self.profile_selected.emit(self.selected_name(), self.selected_avatar)
         self.completed.emit(selected)
 
     def stop_background(self) -> None:

@@ -3427,3 +3427,77 @@ def test_filterable_data_table_search_filter_sort_pagination_and_actions(tmp_pat
         win._quitting = True
         win.close()
         app.processEvents()
+
+
+def test_manage_folders_back_button_and_open_folder_controls(tmp_path: Path) -> None:
+    os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    from unittest.mock import patch
+
+    from PySide6.QtWidgets import QApplication
+
+    from dropsort.ui.main_window import DropSortMainWindow
+
+    app = QApplication.instance() or QApplication([])
+    dl = tmp_path / "CustomDrop"
+    dl.mkdir()
+    extra = tmp_path / "WorkBox"
+    extra.mkdir()
+
+    cfg = DropSortConfig(
+        watch_dirs=[str(dl), str(extra)],
+        onboarding_completed=True,
+        privacy_consent_accepted=True,
+        user_name="Amit",
+        auto_watch=False,
+        start_at_login=False,
+        stability_wait_seconds=0,
+    )
+    store = HistoryStore(db_path=tmp_path / "mf_test.db")
+    with patch.object(DropSortConfig, "config_path", return_value=tmp_path / "mf_cfg.json"):
+        win = DropSortMainWindow(cfg, store, skip_splash=True)
+        assert win.root_stack.currentIndex() == 1
+
+        # Manage folders opens directly in folder mode, and back returns cleanly to workspace
+        win._reopen_folder_picker()
+        assert win.root_stack.currentIndex() == 0
+        assert win.onboarding_view._manage_mode is True
+        assert win.onboarding_view.finish_btn.text() == "Save folders"
+        assert not win.onboarding_view.back_btn.isHidden()
+
+        win.onboarding_view.back_btn.click()
+        app.processEvents()
+        assert win.root_stack.currentIndex() == 1
+        assert win.onboarding_view._manage_mode is False
+        assert win.config.watch_dirs == [str(dl), str(extra)]
+        assert win.config.user_name == "Amit"
+
+        # Custom folders remain preserved in _populate_folder_rows during manage mode
+        win._reopen_folder_picker()
+        win.onboarding_view._populate_folder_rows([("CustomDrop", dl, 0), ("WorkBox", extra, 0)])
+        assert [str(r.path) for r in win.onboarding_view._folder_rows if r.is_selected()] == [
+            str(dl),
+            str(extra),
+        ]
+        win.onboarding_view.finish_btn.click()
+        app.processEvents()
+        assert win.root_stack.currentIndex() == 1
+        assert win.config.user_name == "Amit"
+
+        # Open folder opens selected watched folder directly or warns cleanly if missing
+        opened: List[Path] = []
+        with patch("dropsort.ui.main_window.open_file", side_effect=lambda p: opened.append(p) or True):
+            win._select_folder_filter(str(extra))
+            win._open_active_folder()
+            assert opened[-1] == extra
+
+            win._select_folder_filter("All")
+            win._open_active_folder()  # non-button call falls back cleanly to first watched folder
+            assert opened[-1] == dl
+
+        with patch("dropsort.ui.main_window.ConfirmDialog.notify") as mock_notify:
+            win._open_folder_target(tmp_path / "DoesNotExist")
+            assert mock_notify.called
+
+        win._quitting = True
+        win.close()
+        app.processEvents()

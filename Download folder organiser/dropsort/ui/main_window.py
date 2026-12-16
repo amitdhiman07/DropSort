@@ -158,6 +158,7 @@ class DropSortMainWindow(QMainWindow):
         self._preview_dirty = True
         self._analytics_dirty = True
         self._onboarding_palette_dirty = False
+        self._managing_folders = False
         self._last_stage_popup_ts = 0.0
         self._last_stage_name = ""
         self._scan_worker: Optional[ScanWorker] = None
@@ -271,6 +272,7 @@ class DropSortMainWindow(QMainWindow):
         self.onboarding_view.profile_selected.connect(self._on_profile_updated)
         self.onboarding_view.consent_accepted.connect(self._on_privacy_consent_updated)
         self.onboarding_view.completed.connect(self._on_onboarding_completed)
+        self.onboarding_view.cancelled.connect(self._on_manage_folders_cancelled)
         self.onboarding_view.skipped.connect(self._on_onboarding_skipped)
         if not self.config.onboarding_completed and self.config.privacy_consent_accepted:
             # Privacy was already accepted in DropSort Setup: don't ask again
@@ -1379,11 +1381,44 @@ class DropSortMainWindow(QMainWindow):
         self._select_folder_filter(norm)
         self._start_background_scan()
 
+    def _open_folder_target(self, target: Path) -> None:
+        resolved = Path(target).expanduser()
+        if not resolved.exists():
+            ConfirmDialog.notify(
+                self,
+                self.palette,
+                "Folder Not Found",
+                f"'{resolved}' no longer exists on disk.",
+                tone="warning",
+            )
+            return
+        if not open_file(resolved):
+            ConfirmDialog.notify(
+                self,
+                self.palette,
+                "Could Not Open Folder",
+                f"Unable to open '{resolved}' in your file manager.",
+                tone="warning",
+            )
+
     def _open_active_folder(self) -> None:
         if self._active_folder != "All":
-            open_file(Path(self._active_folder))
-        else:
-            open_file(self.organizer.watch_dir)
+            self._open_folder_target(Path(self._active_folder))
+            return
+
+        dirs = self.organizer.watch_dirs
+        if len(dirs) > 1 and hasattr(self, "open_dl_btn") and self.sender() is self.open_dl_btn:
+            menu = self._themed_menu(self)
+            for p in dirs:
+                act = menu.addAction((p.name or str(p)).replace("&", "&&"))
+                act.setToolTip(str(p))
+                act.triggered.connect(lambda _c=False, path=p: self._open_folder_target(path))
+            pos = self.open_dl_btn.mapToGlobal(QPoint(0, self.open_dl_btn.height() + 4))
+            menu.exec(pos)
+            return
+
+        target = dirs[0] if dirs else self.organizer.watch_dir
+        self._open_folder_target(target)
 
     def _reopen_folder_picker(self) -> None:
         if self._onboarding_palette_dirty:
@@ -1392,9 +1427,14 @@ class DropSortMainWindow(QMainWindow):
             self._onboarding_palette_dirty = False
         self._last_stage_popup_ts = 0.0
         self._last_stage_name = ""
+        self._managing_folders = True
         self.onboarding_view.initial_dirs = {str(Path(d).expanduser()) for d in self.config.watch_dirs}
         self.root_stack.setCurrentIndexAnimated(0)
         self.onboarding_view.open_folder_picker()
+
+    def _on_manage_folders_cancelled(self) -> None:
+        self._managing_folders = False
+        self.root_stack.setCurrentIndexAnimated(1)
 
     def _on_profile_updated(self, name: str, avatar: str) -> None:
         self.config.user_name = name.strip()
@@ -1467,6 +1507,8 @@ class DropSortMainWindow(QMainWindow):
         self.config.save()
 
     def _on_onboarding_completed(self, selected_dirs: List[str]) -> None:
+        was_manage_mode = self._managing_folders
+        self._managing_folders = False
         self.config.watch_dirs = selected_dirs
         self.config.watch_dir = selected_dirs[0]
         self.config.privacy_consent_accepted = True
@@ -1483,7 +1525,14 @@ class DropSortMainWindow(QMainWindow):
             self.root_stack.setCurrentIndexAnimated(1)
         finally:
             self.setUpdatesEnabled(True)
-        self._run_organize_worker()
+        if was_manage_mode:
+            self._refresh_folder_controls()
+            self._mark_views_dirty_and_refresh_active()
+            self._refresh_system_health()
+            self._start_background_scan()
+            self._show_toast(f"Watching {len(selected_dirs)} folder(s)")
+        else:
+            self._run_organize_worker()
 
     def _on_onboarding_skipped(self) -> None:
         self.config.privacy_consent_accepted = True

@@ -91,8 +91,8 @@ def get_app_data_dir(app_name: str = "DropSort") -> Path:
 
 
 def open_file(path: Path) -> bool:
-    """Open a file with the system's default application."""
-    target = Path(path)
+    """Open a file or folder with the system's default application."""
+    target = Path(path).expanduser()
     if not target.exists():
         return False
     os_name = get_os_name()
@@ -100,7 +100,7 @@ def open_file(path: Path) -> bool:
         if os_name == "macos":
             subprocess.Popen(["open", str(target)])
         elif os_name == "windows":
-            os.startfile(str(target))  # type: ignore[attr-defined]
+            os.startfile(os.path.normpath(str(target)))  # type: ignore[attr-defined]
         else:
             subprocess.Popen(["xdg-open", str(target)])
         return True
@@ -110,7 +110,7 @@ def open_file(path: Path) -> bool:
 
 def reveal_in_file_manager(path: Path) -> bool:
     """Reveal and highlight a file in Finder, Explorer, or Linux file manager."""
-    target = Path(path)
+    target = Path(path).expanduser()
     if not target.exists():
         return False
     os_name = get_os_name()
