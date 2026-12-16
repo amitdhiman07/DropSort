@@ -1866,6 +1866,8 @@ class DropSortMainWindow(QMainWindow):
         self._start_ai_folder_reorg(Path(chosen))
 
     def _start_ai_folder_reorg(self, folder: Path) -> None:
+        if self._quitting:
+            return
         if self._ai_reorg_worker and self._ai_reorg_worker.isRunning():
             return
         self.dry_run_summary.setText(f"Analyzing {folder.name} with local AI...")
@@ -1951,6 +1953,8 @@ class DropSortMainWindow(QMainWindow):
         self._run_organize_worker(plans=selected)
 
     def _run_organize_worker(self, plans: Optional[List[MovePlan]] = None) -> None:
+        if self._quitting:
+            return
         if self._org_worker and self._org_worker.isRunning():
             return
         self.fab_btn.set_loading(True)

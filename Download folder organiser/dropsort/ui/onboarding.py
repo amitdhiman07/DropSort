@@ -7,6 +7,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 from PySide6.QtCore import (
     QEasingCurve,
+    QObject,
     QPointF,
     QRectF,
     Qt,
@@ -198,23 +199,28 @@ class _FolderProbeWorker(QThread):
 
     finished_counts = Signal(list)
 
-    def __init__(self, folders: List[Tuple[str, Path]]) -> None:
-        super().__init__()
+    def __init__(self, folders: List[Tuple[str, Path]], parent: Optional[QObject] = None) -> None:
+        super().__init__(parent)
         self.folders = folders
 
     def run(self) -> None:
         results: List[Tuple[str, Path, int]] = []
         for label, path in self.folders:
+            if self.isInterruptionRequested():
+                return
             count = 0
             if path.exists() and path.is_dir():
                 try:
                     for entry in path.iterdir():
+                        if self.isInterruptionRequested():
+                            return
                         if not entry.is_dir() and not entry.name.startswith("."):
                             count += 1
                 except OSError:
                     count = 0
             results.append((label, path, count))
-        self.finished_counts.emit(results)
+        if not self.isInterruptionRequested():
+            self.finished_counts.emit(results)
 
 
 _FOLDER_PALETTES: Tuple[Tuple[str, str, str], ...] = (
@@ -475,9 +481,11 @@ class OnboardingView(QWidget):
         self._avatar_buttons: Dict[str, QPushButton] = {}
         self._folder_rows: List[_FolderOptionRow] = []
         self._probe_worker: Optional[_FolderProbeWorker] = None
+        self._retired_probe_workers: List[_FolderProbeWorker] = []
         self._probe_results: Optional[List[Tuple[str, Path, int]]] = None
         self._min_spin_elapsed = False
         self._probe_cancelled = False
+        self._stopping = False
         self._welcome_done = False  # True when privacy was already accepted in DropSort Setup
         self._manage_mode = False  # True when opened from "Manage folders" inside workspace
 
@@ -531,6 +539,7 @@ class OnboardingView(QWidget):
         if self._manage_mode:
             self.spinner.stop()
             self._probe_cancelled = True
+            self._retire_probe_worker()
             self._min_spin_elapsed = False
             self._probe_results = None
             self._manage_mode = False
@@ -544,6 +553,7 @@ class OnboardingView(QWidget):
         elif idx == 2:
             self.spinner.stop()
             self._probe_cancelled = True
+            self._retire_probe_worker()
             self.stack.setCurrentIndexAnimated(1)
         else:
             self.stack.setCurrentIndexAnimated(0)
@@ -850,8 +860,28 @@ class OnboardingView(QWidget):
         self.consent_accepted.emit(True)
         self.skipped.emit()
 
+    def _retire_probe_worker(self) -> None:
+        prev = self._probe_worker
+        if prev is None:
+            return
+        self._probe_worker = None
+        try:
+            prev.finished_counts.disconnect(self._on_probe_done)
+        except (RuntimeError, TypeError):
+            pass
+        if prev.isRunning():
+            prev.requestInterruption()
+            if not prev.wait(250):
+                self._retired_probe_workers.append(prev)
+                prev.finished.connect(
+                    lambda w=prev: self._retired_probe_workers.remove(w)
+                    if w in self._retired_probe_workers
+                    else None
+                )
+
     def open_folder_picker(self) -> None:
         """Jump straight into checking and selecting watched folders without onboarding steps."""
+        self._stopping = False
         self._manage_mode = True
         self.folder_title.setText("Manage watched folders")
         self.folder_sub.setText("Choose which folders DropSort monitors and organizes.")
@@ -861,12 +891,15 @@ class OnboardingView(QWidget):
         self._start_folder_probe()
 
     def _start_folder_probe(self) -> None:
+        if self._stopping:
+            return
         if not self._manage_mode:
             self.folder_title.setText("Select folders to organize")
             self.folder_sub.setText(
                 "Choose all the folders you want DropSort to monitor and organize."
             )
             self.finish_btn.setText("Start Organizing")
+        self._retire_probe_worker()
         self.stack.setCurrentIndexAnimated(2)
         self._probe_cancelled = False
         self._probe_results = None
@@ -881,9 +914,10 @@ class OnboardingView(QWidget):
             if str(p) not in known and p.exists() and p.is_dir():
                 folders.append((p.name or str(p), p))
                 known.add(str(p))
-        self._probe_worker = _FolderProbeWorker(folders)
-        self._probe_worker.finished_counts.connect(self._on_probe_done)
-        self._probe_worker.start()
+        worker = _FolderProbeWorker(folders, parent=self)
+        self._probe_worker = worker
+        worker.finished_counts.connect(self._on_probe_done)
+        worker.start()
 
     def _on_min_spin_done(self) -> None:
         self._min_spin_elapsed = True
@@ -894,7 +928,7 @@ class OnboardingView(QWidget):
         self._maybe_show_folders()
 
     def _maybe_show_folders(self) -> None:
-        if self._probe_cancelled or not self._min_spin_elapsed or self._probe_results is None:
+        if self._stopping or self._probe_cancelled or not self._min_spin_elapsed or self._probe_results is None:
             return
         self.spinner.stop()
         self._populate_folder_rows(self._probe_results)
@@ -956,10 +990,16 @@ class OnboardingView(QWidget):
         self.completed.emit(selected)
 
     def stop_background(self) -> None:
+        self._stopping = True
+        self._probe_cancelled = True
         self.anim_logo.stop_animation()
         self.spinner.stop()
-        if self._probe_worker and self._probe_worker.isRunning():
-            self._probe_worker.wait(1000)
+        self._retire_probe_worker()
+        for w in list(self._retired_probe_workers):
+            if w.isRunning():
+                w.requestInterruption()
+                w.wait(5000)
+        self._retired_probe_workers = [w for w in self._retired_probe_workers if w.isRunning()]
 
     def apply_palette(self, palette: Palette) -> None:
         self.palette = palette
