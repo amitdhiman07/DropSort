@@ -19,7 +19,6 @@ from PySide6.QtGui import (
     QColor,
     QFont,
     QFontMetrics,
-    QLinearGradient,
     QMouseEvent,
     QPainter,
     QPainterPath,
@@ -51,6 +50,7 @@ from dropsort.ui.avatars import (
     render_cartoon_avatar_icon,
 )
 from dropsort.ui.theme import Palette
+from dropsort.ui.widgets import draw_glossy_folder_shell, lerp_color
 
 
 class AnimatedLogoWidget(QWidget):
@@ -227,16 +227,6 @@ _FOLDER_PALETTES: Tuple[Tuple[str, str, str], ...] = (
 )
 
 
-def _lerp_color(c0: QColor, c1: QColor, t: float) -> QColor:
-    clamped = max(0.0, min(1.0, float(t)))
-    return QColor(
-        int(c0.red() + (c1.red() - c0.red()) * clamped),
-        int(c0.green() + (c1.green() - c0.green()) * clamped),
-        int(c0.blue() + (c1.blue() - c0.blue()) * clamped),
-        int(c0.alpha() + (c1.alpha() - c0.alpha()) * clamped),
-    )
-
-
 def _folder_accent_for(label: str, path: Path) -> Tuple[QColor, QColor, QColor]:
     low = label.lower()
     if "download" in low:
@@ -379,11 +369,8 @@ class _FolderOptionRow(QFrame):
         ht = self._hover_t
 
         box = QRectF(self.rect()).adjusted(6.0, 10.0, -6.0, -6.0)
-        left, top, right, bottom = box.left(), box.top(), box.right(), box.bottom()
+        left, right, bottom = box.left(), box.right(), box.bottom()
         w = box.width()
-        tab_w = min(98.0, w * 0.37)
-        tab_h = 13.0
-        r = 14.0
 
         # Folder gray vs colorful stops
         gray_back = QColor("#2D3340") if dark else QColor("#B9C2CF")
@@ -391,119 +378,35 @@ class _FolderOptionRow(QFrame):
         gray_bot = QColor("#272C37") if dark else QColor("#C1CAD6")
 
         col_back, col_top, col_bot = _folder_accent_for(self.label, self.path)
-        back_col = _lerp_color(gray_back, col_back, t)
-        flap_top_col = _lerp_color(gray_top, col_top, t)
-        flap_bot_col = _lerp_color(gray_bot, col_bot, t)
+        back_col = lerp_color(gray_back, col_back, t)
+        flap_top_col = lerp_color(gray_top, col_top, t)
+        flap_bot_col = lerp_color(gray_bot, col_bot, t)
 
-        # Soft ambient drop shadow
-        sh_alpha = int((14 + 16 * t + 10 * ht) if not dark else (22 + 20 * t + 10 * ht))
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor(0, 0, 0, sh_alpha))
-        p.drawRoundedRect(QRectF(left + 2.0, top + tab_h + 5.0, w - 4.0, box.height() - tab_h), r, r)
-
-        # 1. Folder back plate with smooth rounded tab
-        back_path = QPainterPath()
-        shoulder_top = top + tab_h
-        back_path.moveTo(left + r, top)
-        back_path.lineTo(left + tab_w - 14.0, top)
-        back_path.cubicTo(
-            left + tab_w - 4.0,
-            top,
-            left + tab_w,
-            shoulder_top,
-            left + tab_w + 12.0,
-            shoulder_top,
+        pocket_top = draw_glossy_folder_shell(
+            p,
+            box,
+            back_col=back_col,
+            flap_top_col=flap_top_col,
+            flap_bot_col=flap_bot_col,
+            doc_count=self.visible_doc_count(),
+            color_t=t,
+            hover_t=ht,
+            dark=dark,
         )
-        back_path.lineTo(right - r, shoulder_top)
-        back_path.arcTo(QRectF(right - 2 * r, shoulder_top, 2 * r, 2 * r), 90.0, -90.0)
-        back_path.lineTo(right, bottom - r)
-        back_path.arcTo(QRectF(right - 2 * r, bottom - 2 * r, 2 * r, 2 * r), 0.0, -90.0)
-        back_path.lineTo(left + r, bottom)
-        back_path.arcTo(QRectF(left, bottom - 2 * r, 2 * r, 2 * r), 270.0, -90.0)
-        back_path.lineTo(left, top + r)
-        back_path.arcTo(QRectF(left, top, 2 * r, 2 * r), 180.0, -90.0)
-        back_path.closeSubpath()
-
-        p.setBrush(back_col)
-        p.drawPath(back_path)
-
-        # 2. Fanned document sheets inside folder based on item_count
-        pocket_top = shoulder_top + 19.0
-        doc_n = self.visible_doc_count()
-        if doc_n > 0:
-            p.save()
-            # Clip documents cleanly above the bottom of the folder and within horizontal pocket
-            inner_clip = QPainterPath()
-            inner_clip.addRoundedRect(QRectF(left + 8.0, top + 2.0, w - 16.0, bottom - top - 4.0), 10.0, 10.0)
-            p.setClipPath(inner_clip)
-
-            lift = 4.5 * t + 3.0 * ht
-            sheet_w = min(132.0, w * 0.56)
-            sheet_h = 46.0
-            cx_docs = left + w * 0.50
-
-            for i in range(doc_n):
-                frac = (i / max(1, doc_n - 1)) - 0.5 if doc_n > 1 else 0.0
-                angle = frac * (13.0 + 3.0 * t + 2.0 * ht) - 3.0
-                dx = frac * (24.0 + 6.0 * doc_n)
-                dy = abs(frac) * 3.5 - lift - (doc_n - 1 - i) * 1.1
-
-                p.save()
-                p.translate(cx_docs + dx, pocket_top + 4.0 + dy)
-                p.rotate(angle)
-                doc_rect = QRectF(-sheet_w * 0.5, -20.0, sheet_w, sheet_h)
-                sheet_col = QColor("#E5E7EB") if (dark and t < 0.3) else QColor("#FFFFFF")
-                sheet_tint = sheet_col.darker(100 + (doc_n - 1 - i) * 3)
-                p.setBrush(sheet_tint)
-                p.setPen(QPen(QColor(15, 23, 42, 34), 0.9))
-                p.drawRoundedRect(doc_rect, 8.0, 8.0)
-                p.restore()
-            p.restore()
-
-        # 3. Glossy front pocket flap
-        flap_rect = QRectF(left, pocket_top, w, bottom - pocket_top)
-        flap_path = QPainterPath()
-        flap_path.addRoundedRect(flap_rect, r, r)
-
-        flap_grad = QLinearGradient(flap_rect.topLeft(), flap_rect.bottomRight())
-        flap_grad.setColorAt(0.0, flap_top_col)
-        flap_grad.setColorAt(1.0, flap_bot_col)
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(flap_grad)
-        p.drawPath(flap_path)
-
-        # Diagonal specular gloss reflection across front flap
-        p.save()
-        p.setClipPath(flap_path)
-        sheen = QPainterPath()
-        sheen.moveTo(left + w * 0.25, bottom)
-        sheen.lineTo(left + w * 0.68, pocket_top)
-        sheen.lineTo(right, pocket_top)
-        sheen.lineTo(right - w * 0.14, bottom)
-        sheen.closeSubpath()
-        p.setBrush(QColor(255, 255, 255, int(20 + 26 * t)))
-        p.drawPath(sheen)
-        p.restore()
-
-        # Crisp top edge rim
-        rim_col = QColor(255, 255, 255, int(65 + 75 * t) if not dark else int(35 + 65 * t))
-        p.setPen(QPen(rim_col, 1.1))
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        p.drawPath(flap_path)
 
         # 4. Typography & select indicator on front pocket
         gray_title = QColor("#E2E8F0") if dark else QColor("#1F2937")
         gray_sub = QColor("#94A3B8") if dark else QColor("#4B5563")
-        title_col = _lerp_color(gray_title, QColor("#FFFFFF"), t)
-        sub_col = _lerp_color(gray_sub, QColor(255, 255, 255, 225), t)
-        meta_col = _lerp_color(gray_sub, QColor(255, 255, 255, 195), t)
+        title_col = lerp_color(gray_title, QColor("#FFFFFF"), t)
+        sub_col = lerp_color(gray_sub, QColor(255, 255, 255, 225), t)
+        meta_col = lerp_color(gray_sub, QColor(255, 255, 255, 195), t)
 
         pad_x = left + 16.0
         # Top-right circular selection badge
         badge_cx = right - 22.0
         badge_cy = pocket_top + 20.0
         if t > 0.08:
-            chk_bg = _lerp_color(QColor(255, 255, 255, 0), QColor(255, 255, 255, 235), t)
+            chk_bg = lerp_color(QColor(255, 255, 255, 0), QColor(255, 255, 255, 235), t)
             p.setBrush(chk_bg)
             p.setPen(QPen(QColor(255, 255, 255, int(140 + 115 * t)), 1.4))
             p.drawEllipse(QPointF(badge_cx, badge_cy), 9.0, 9.0)

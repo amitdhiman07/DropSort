@@ -26,6 +26,9 @@ dropsort = "dropsort.app:main"
 [tool.setuptools.packages.find]
 include = ["dropsort*"]
 
+[tool.setuptools.package-data]
+"dropsort.data" = ["*.json"]
+
 [tool.pytest.ini_options]
 pythonpath = ["."]
 testpaths = ["tests"]

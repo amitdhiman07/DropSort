@@ -417,6 +417,7 @@ class AnalyticsPage(QWidget):
         prev7_b = sum(b for _, _, b in daily[-14:-7]) if len(daily) > 7 else 0
         self.kpi_size.count_lbl.setText(format_bytes(total_bytes))
         self.kpi_size.sub_lbl.setText(f"{len(by_cat)} active categories")
+        self.kpi_size.set_doc_count(len(by_cat))
         if prev7_b > 0:
             b_pct = ((last7_b - prev7_b) / float(prev7_b)) * 100.0
             self.kpi_size.set_trend(
@@ -432,10 +433,12 @@ class AnalyticsPage(QWidget):
             self.kpi_top.count_lbl.setText(top_name)
             self.kpi_top.sub_lbl.setText(f"{top_cnt} file(s) • {format_bytes(top_b)}")
             self.kpi_top.set_trend(f"{share}%", "up")
+            self.kpi_top.set_doc_count(top_cnt)
         else:
             self.kpi_top.count_lbl.setText("—")
             self.kpi_top.sub_lbl.setText("No files yet")
             self.kpi_top.set_trend("—", "neutral")
+            self.kpi_top.set_doc_count(0)
         conf_pct = int(round(avg_conf * 100)) if total_sorted else 0
         self.kpi_conf.set_data(
             conf_pct,

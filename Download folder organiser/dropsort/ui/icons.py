@@ -146,13 +146,34 @@ _PIXMAP_CACHE: dict[tuple[str, str, int, str], QPixmap] = {}
 _ICON_CACHE: dict[tuple[str, str, int, str], QIcon] = {}
 
 
+_ICON_ALIASES: dict[str, str] = {
+    "Music & Audio": "Music",
+    "Archives": "folder",
+    "Emails": "Documents",
+    "Design & Creative": "Images",
+    "Fonts": "Documents",
+    "eBooks & Publications": "PDFs",
+    "Web Files": "Code & Data",
+    "Other / Unclassified": "default",
+    "Databases": "layers",
+    "Finance & Accounting": "PDFs",
+    "Engineering & CAD": "rules",
+    "3D Models & Printing": "layers",
+    "GIS & Mapping": "folder",
+    "Virtual Machines & Disk Images": "Tools & Installers",
+    "Scientific & Research": "analytics",
+    "Backups": "history",
+}
+
+
 def render_svg_pixmap(name: str, color: str, size: int = 20, accent: str = "#0B57D0") -> QPixmap:
     """Render an inline SVG icon at 2x DPI into a cached crisp QPixmap."""
-    key = (name, color, size, accent)
+    resolved = _ICON_ALIASES.get(name, name)
+    key = (resolved, color, size, accent)
     cached = _PIXMAP_CACHE.get(key)
     if cached is not None:
         return cached
-    body = _SVG_PATHS.get(name, _SVG_PATHS["default"]).format(color=color, accent=accent)
+    body = _SVG_PATHS.get(resolved, _SVG_PATHS["default"]).format(color=color, accent=accent)
     svg = (
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">'
         f"{body}</svg>"

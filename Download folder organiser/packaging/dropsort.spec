@@ -20,6 +20,7 @@ if not os.path.exists(icon_file):
 ui_datas = [
     (os.path.join(repo_root, "dropsort", "ui", "*.png"), os.path.join("dropsort", "ui")),
     (os.path.join(repo_root, "dropsort", "ui", "*.ico"), os.path.join("dropsort", "ui")),
+    (os.path.join(repo_root, "dropsort", "data", "*.json"), os.path.join("dropsort", "data")),
 ]
 
 a = Analysis(

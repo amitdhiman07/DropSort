@@ -11,7 +11,13 @@ from typing import Dict, List, Optional, Tuple
 from PIL import Image
 
 from dropsort.ai_sorter import classify_with_ollama_structured, extract_file_ai_context
-from dropsort.config import DropSortConfig
+from dropsort.config import DEFAULT_CATEGORY_EXTENSIONS, DropSortConfig
+from dropsort.extension_registry import (
+    evaluate_protection,
+    get_extension_registry,
+    normalize_suffix,
+    resolve_extension,
+)
 from dropsort.pdf_analyzer import (
     classify_pdf,
     extract_image_text_with_ocr,
@@ -58,27 +64,27 @@ class ClassificationResult:
     content_text: str = ""
 
 
-def _is_ignorable_name(path: Path, config: DropSortConfig) -> bool:
+def _is_ignorable_name(path: Path, config: DropSortConfig, allow_disk_metadata: bool = True) -> bool:
     name_low = path.name.lower()
     if name_low in SYSTEM_NOISE_NAMES or name_low.startswith("."):
         return True
     if name_low.endswith(".savedsearch") or name_low.endswith(".search-ms"):
         return True
-    for pat in config.ignore_filenames:
-        clean_pat = pat.strip().lower()
-        if clean_pat and (name_low == clean_pat or fnmatch(name_low, clean_pat)):
-            return True
-    suffix = path.suffix.lower()
-    if suffix in [ext.lower() for ext in config.ignore_extensions]:
+    if evaluate_protection(
+        path,
+        ignore_globs=config.ignore_filenames,
+        ignore_extensions=config.ignore_extensions,
+        allow_disk_metadata=allow_disk_metadata,
+    ) is not None:
         return True
     return False
 
 
 def is_ignorable_file(path: Path, config: DropSortConfig) -> bool:
-    """Return True if path is a directory, hidden/system file, ignored pattern, or partial download."""
+    """Return True if path is a directory, hidden/system file, protected artifact, or partial download."""
     if not path.exists() or path.is_dir():
         return True
-    return _is_ignorable_name(path, config)
+    return _is_ignorable_name(path, config, allow_disk_metadata=True)
 
 
 def _inspect_image_screenshot_metadata(path: Path) -> Optional[str]:
@@ -130,11 +136,8 @@ def detect_screenshot(path: Path, config: DropSortConfig) -> Tuple[bool, str]:
 
 
 def _compound_suffix(path: Path) -> str:
-    """Return compound archive suffix like '.tar.gz' when applicable, else standard suffix."""
-    suffixes = [s.lower() for s in path.suffixes]
-    if len(suffixes) >= 2 and suffixes[-2] == ".tar":
-        return "".join(suffixes[-2:])
-    return path.suffix.lower()
+    """Return longest compound suffix matching the registry (e.g. '.tar.gz', '.nii.gz', '.d.ts'), else final suffix."""
+    return get_extension_registry().longest_suffix(path)
 
 
 _STOP_TOKENS = {
@@ -209,24 +212,51 @@ def _combine_content_signals(base_text: str, domains: List[str]) -> str:
     return " ".join(parts)[:6000]
 
 
+def _custom_category_extension_overrides(config: DropSortConfig) -> List[Tuple[str, List[str]]]:
+    """Return user-added categories or extensions beyond DEFAULT_CATEGORY_EXTENSIONS."""
+    out: List[Tuple[str, List[str]]] = []
+    for category, exts in config.category_extensions.items():
+        base_set = {e.lower() for e in DEFAULT_CATEGORY_EXTENSIONS.get(category, [])}
+        added = [e for e in exts if e.lower() not in base_set]
+        if category not in DEFAULT_CATEGORY_EXTENSIONS or added:
+            out.append((category, added if category in DEFAULT_CATEGORY_EXTENSIONS else exts))
+    return out
+
+
 def _classify_non_pdf(
     path: Path,
     config: DropSortConfig,
     allow_disk_metadata: bool = True,
     domains: Optional[List[str]] = None,
+    hold_out: Optional[List[Tuple[str, str]]] = None,
 ) -> Optional[ClassificationResult]:
-    """Classify images, screenshots, custom rules, origin domains, and extension categories."""
+    """Classify images, screenshots, custom rules, origin domains, and Master Registry extensions."""
     suffix = path.suffix.lower()
-    compound = _compound_suffix(path)
     origin_list = domains or []
+    reg = get_extension_registry()
+    compound = reg.longest_suffix(path) if config.use_extension_registry else _compound_suffix(path)
+
+    parent_low = path.parent.name.lower()
+    skip_categories = (
+        {"Documents", "Code & Data"}
+        if (config.safe_desktop_documents_mode and parent_low in ("desktop", "documents"))
+        else set()
+    )
 
     image_exts = {ext.lower() for ext in config.category_extensions.get("Images", [])}
+    if config.use_extension_registry:
+        image_exts.update(
+            e.extension for e in reg.extensions if e.category_id == "CAT-003" and e.default_enabled
+        )
     if suffix in image_exts:
         if allow_disk_metadata:
             is_shot, reason = detect_screenshot(path, config)
         else:
             stem_low = path.stem.lower()
-            matched_pat = next((p.strip() for p in config.screenshot_patterns if p.strip() and p.lower().strip() in stem_low), "")
+            matched_pat = next(
+                (p.strip() for p in config.screenshot_patterns if p.strip() and p.lower().strip() in stem_low),
+                "",
+            )
             is_shot = bool(matched_pat)
             reason = f"filename matches '{matched_pat}'" if matched_pat else ""
         if is_shot:
@@ -252,22 +282,6 @@ def _classify_non_pdf(
                 reason=f"Downloaded from {dom_match[0]}",
                 content_text=_combine_content_signals("", origin_list),
             )
-        return ClassificationResult(
-            category="Images",
-            subcategory=None,
-            relative_folder=Path("Images"),
-            method="extension",
-            confidence=0.95,
-            reason=f"Image ({suffix})",
-            content_text=_combine_content_signals("", origin_list),
-        )
-
-    parent_low = path.parent.name.lower()
-    skip_categories = (
-        {"Documents", "Code & Data"}
-        if (config.safe_desktop_documents_mode and parent_low in ("desktop", "documents"))
-        else set()
-    )
 
     stem_low = path.stem.lower()
     for category, keywords in config.custom_keyword_rules.items():
@@ -311,6 +325,71 @@ def _classify_non_pdf(
                 ),
             )
 
+    # Explicit user overrides in category_extensions JSON take priority over built-in defaults
+    for category, exts in _custom_category_extension_overrides(config):
+        if category in skip_categories:
+            continue
+        ext_set = {ext.lower() for ext in exts}
+        if suffix in ext_set or compound in ext_set:
+            matched_ext = compound if compound in ext_set else suffix
+            return ClassificationResult(
+                category=category,
+                subcategory=None,
+                relative_folder=Path(category),
+                method="custom-extension",
+                confidence=0.95,
+                reason=f"Custom rule ({matched_ext})",
+                content_text=_combine_content_signals(
+                    _extract_plain_text_snippet(path) if allow_disk_metadata else "",
+                    origin_list,
+                ),
+            )
+
+    if config.use_extension_registry:
+        res = resolve_extension(
+            path,
+            enabled_category_ids=set(config.enabled_categories),
+            custom_mappings=config.custom_extensions,
+            allow_disk_metadata=allow_disk_metadata,
+            registry=reg,
+        )
+        if res.decision == "sort":
+            if res.category_name in skip_categories:
+                if hold_out is not None:
+                    hold_out.append(("protect", f"Preserved safely in {path.parent.name}"))
+                return None
+            sub = res.subcategory if config.nested_category_folders else None
+            rel = Path(res.category_name) / sub if sub else Path(res.category_name)
+            return ClassificationResult(
+                category=res.category_name,
+                subcategory=sub,
+                relative_folder=rel,
+                method=res.method,
+                confidence=res.confidence,
+                reason=res.reason,
+                content_text=_combine_content_signals(
+                    _extract_plain_text_snippet(path) if allow_disk_metadata else "",
+                    origin_list,
+                ),
+            )
+        if res.decision in ("review", "disabled_category", "protect"):
+            if hold_out is not None:
+                hold_out.append((res.decision, res.reason))
+            return None
+        if res.decision == "unmatched" and config.other_folder:
+            return ClassificationResult(
+                category=config.other_folder,
+                subcategory=None,
+                relative_folder=Path(config.other_folder),
+                method="fallback",
+                confidence=0.5,
+                reason="Unmatched extension",
+                content_text=_combine_content_signals("", origin_list),
+            )
+        if hold_out is not None and res.decision == "unmatched":
+            hold_out.append(("unmatched", res.reason))
+        return None
+
     friendly_labels = {
         "Music": "Audio track",
         "Videos": "Video",
@@ -318,7 +397,6 @@ def _classify_non_pdf(
         "Documents": "Document",
         "Code & Data": "Code / data",
     }
-
     for category, extensions in config.category_extensions.items():
         if category == "Images" or category in skip_categories:
             continue
@@ -358,7 +436,7 @@ def preview_filename_route(filename: str, config: DropSortConfig) -> Optional[Cl
     if not clean:
         return None
     pseudo_path = Path(clean)
-    if _is_ignorable_name(pseudo_path, config):
+    if _is_ignorable_name(pseudo_path, config, allow_disk_metadata=False):
         return None
     if pseudo_path.suffix.lower() == ".pdf":
         best_cat, _, confidence, signals = score_pdf_rules(pseudo_path.name, "", config.pdf_rules)
@@ -413,20 +491,51 @@ def _try_ai_nested_classification(
     )
 
 
-def classify_file(
+def inspect_file_route(
     path: Path,
     config: DropSortConfig,
     existing_folders: Optional[List[str]] = None,
     store=None,
-) -> Optional[ClassificationResult]:
-    """Determine destination category and folder for a downloaded file."""
-    if is_ignorable_file(path, config):
-        return None
+) -> Tuple[Optional[ClassificationResult], Optional[str], Optional[str]]:
+    """Evaluate protections, ambiguity, and routing returning ``(result, hold_action, hold_reason)``."""
+    if not path.exists() or path.is_dir():
+        hit = evaluate_protection(
+            path,
+            ignore_globs=config.ignore_filenames,
+            ignore_extensions=config.ignore_extensions,
+            allow_disk_metadata=True,
+        )
+        if hit is not None:
+            return None, hit.action.lower(), hit.reason
+        return None, "skip", "Directory or missing path"
+
+    hit = evaluate_protection(
+        path,
+        ignore_globs=config.ignore_filenames,
+        ignore_extensions=config.ignore_extensions,
+        allow_disk_metadata=True,
+    )
+    if hit is not None:
+        return None, hit.action.lower(), hit.reason
+
+    name_low = path.name.lower()
+    if name_low in SYSTEM_NOISE_NAMES or name_low.endswith((".savedsearch", ".search-ms")):
+        return None, "skip", "OS metadata file"
 
     domains = get_download_origin_domains(path)
 
-    # 1. PDFs -> content-based subfolder under PDFs/ (or AI nested path when enabled)
+    # 1. PDFs -> verify %PDF- header if non-empty (EXT-15), then content-based subfolder
     if path.suffix.lower() == ".pdf":
+        if config.use_extension_registry:
+            pdf_chk = resolve_extension(
+                path,
+                enabled_category_ids=set(config.enabled_categories),
+                custom_mappings=config.custom_extensions,
+                allow_disk_metadata=True,
+            )
+            if pdf_chk.decision in ("review", "disabled_category", "protect"):
+                return None, pdf_chk.decision, pdf_chk.reason
+
         if config.ai_smart_nesting:
             kind, excerpt = extract_file_ai_context(path, use_ocr=config.use_ocr_fallback)
             if kind == "pdf":
@@ -441,7 +550,7 @@ def classify_file(
                 if ai_res is not None:
                     if not ai_res.suggested_name and config.smart_pdf_rename:
                         ai_res.suggested_name = suggest_clean_pdf_filename(path, excerpt)
-                    return ai_res
+                    return ai_res, None, None
 
         pdf_res = classify_pdf(
             path=path,
@@ -476,18 +585,32 @@ def classify_file(
                     method = "origin-domain"
                     confidence = 0.88
                     human_reason = f"Downloaded from {matched_dom}"
-        return ClassificationResult(
-            category=config.pdfs_folder,
-            subcategory=subcat,
-            relative_folder=Path(config.pdfs_folder) / subcat,
-            method=method,
-            confidence=confidence,
-            reason=human_reason,
-            suggested_name=pdf_res.suggested_name if config.smart_pdf_rename else None,
-            content_text=_combine_content_signals(pdf_res.content_text, domains),
+        return (
+            ClassificationResult(
+                category=config.pdfs_folder,
+                subcategory=subcat,
+                relative_folder=Path(config.pdfs_folder) / subcat,
+                method=method,
+                confidence=confidence,
+                reason=human_reason,
+                suggested_name=pdf_res.suggested_name if config.smart_pdf_rename else None,
+                content_text=_combine_content_signals(pdf_res.content_text, domains),
+            ),
+            None,
+            None,
         )
 
-    base_res = _classify_non_pdf(path, config, allow_disk_metadata=True, domains=domains)
+    hold_info: List[Tuple[str, str]] = []
+    base_res = _classify_non_pdf(
+        path,
+        config,
+        allow_disk_metadata=True,
+        domains=domains,
+        hold_out=hold_info,
+    )
+    if hold_info and hold_info[0][0] in ("review", "disabled_category", "protect"):
+        return None, hold_info[0][0], hold_info[0][1]
+
     if config.ai_smart_nesting and (base_res is None or base_res.method != "custom-keyword"):
         parent_low = path.parent.name.lower()
         skip_cats = (
@@ -508,5 +631,23 @@ def classify_file(
                 store=store,
             )
             if ai_res is not None:
-                return ai_res
-    return base_res
+                return ai_res, None, None
+    if base_res is None and hold_info:
+        return None, hold_info[0][0], hold_info[0][1]
+    return base_res, None, None
+
+
+def classify_file(
+    path: Path,
+    config: DropSortConfig,
+    existing_folders: Optional[List[str]] = None,
+    store=None,
+) -> Optional[ClassificationResult]:
+    """Determine destination category and folder for a downloaded file."""
+    result, _action, _reason = inspect_file_route(
+        path,
+        config,
+        existing_folders=existing_folders,
+        store=store,
+    )
+    return result

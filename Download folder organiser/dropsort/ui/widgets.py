@@ -21,7 +21,16 @@ from PySide6.QtCore import (
     QVariantAnimation,
     Signal,
 )
-from PySide6.QtGui import QColor, QCursor, QMouseEvent, QPainter, QPainterPath, QPalette, QPen
+from PySide6.QtGui import (
+    QColor,
+    QCursor,
+    QLinearGradient,
+    QMouseEvent,
+    QPainter,
+    QPainterPath,
+    QPalette,
+    QPen,
+)
 from PySide6.QtWidgets import (
     QApplication,
     QFrame,
@@ -397,8 +406,157 @@ class ProgressStrip(QFrame):
             self.hide()
 
 
+def lerp_color(c0: QColor, c1: QColor, t: float) -> QColor:
+    """Linearly interpolate between two QColors at fraction ``t`` in [0, 1]."""
+    clamped = max(0.0, min(1.0, float(t)))
+    return QColor(
+        int(c0.red() + (c1.red() - c0.red()) * clamped),
+        int(c0.green() + (c1.green() - c0.green()) * clamped),
+        int(c0.blue() + (c1.blue() - c0.blue()) * clamped),
+        int(c0.alpha() + (c1.alpha() - c0.alpha()) * clamped),
+    )
+
+
+def draw_glossy_folder_shell(
+    p: QPainter,
+    box: QRectF,
+    *,
+    back_col: QColor,
+    flap_top_col: QColor,
+    flap_bot_col: QColor,
+    doc_count: int = 0,
+    color_t: float = 1.0,
+    hover_t: float = 0.0,
+    dark: bool = False,
+    tab_h: float = 13.0,
+    pocket_gap: float = 19.0,
+    radius: float = 14.0,
+) -> float:
+    """Paint a 3D glossy folder shell with tab, fanned docs, sheen, and return pocket_top Y."""
+    left, top, right, bottom = box.left(), box.top(), box.right(), box.bottom()
+    w = box.width()
+    tab_w = min(98.0, w * 0.37)
+    r = radius
+    shoulder_top = top + tab_h
+    pocket_top = shoulder_top + pocket_gap
+
+    # Soft ambient drop shadow
+    sh_alpha = int((14 + 16 * color_t + 10 * hover_t) if not dark else (22 + 20 * color_t + 10 * hover_t))
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(QColor(0, 0, 0, sh_alpha))
+    p.drawRoundedRect(QRectF(left + 2.0, shoulder_top + 5.0, w - 4.0, box.height() - tab_h), r, r)
+
+    # 1. Folder back plate with smooth rounded tab
+    back_path = QPainterPath()
+    back_path.moveTo(left + r, top)
+    back_path.lineTo(left + tab_w - 14.0, top)
+    back_path.cubicTo(
+        left + tab_w - 4.0,
+        top,
+        left + tab_w,
+        shoulder_top,
+        left + tab_w + 12.0,
+        shoulder_top,
+    )
+    back_path.lineTo(right - r, shoulder_top)
+    back_path.arcTo(QRectF(right - 2 * r, shoulder_top, 2 * r, 2 * r), 90.0, -90.0)
+    back_path.lineTo(right, bottom - r)
+    back_path.arcTo(QRectF(right - 2 * r, bottom - 2 * r, 2 * r, 2 * r), 0.0, -90.0)
+    back_path.lineTo(left + r, bottom)
+    back_path.arcTo(QRectF(left, bottom - 2 * r, 2 * r, 2 * r), 270.0, -90.0)
+    back_path.lineTo(left, top + r)
+    back_path.arcTo(QRectF(left, top, 2 * r, 2 * r), 180.0, -90.0)
+    back_path.closeSubpath()
+
+    p.setBrush(back_col)
+    p.drawPath(back_path)
+
+    # 2. Fanned document sheets inside folder based on doc_count
+    doc_n = max(0, min(5, int(doc_count)))
+    if doc_n > 0:
+        p.save()
+        inner_clip = QPainterPath()
+        inner_clip.addRoundedRect(QRectF(left + 8.0, top + 2.0, w - 16.0, bottom - top - 4.0), 10.0, 10.0)
+        p.setClipPath(inner_clip)
+
+        lift = 4.5 * color_t + 3.5 * hover_t
+        sheet_w = min(132.0, w * 0.56)
+        sheet_h = 46.0
+        cx_docs = left + w * 0.50
+
+        for i in range(doc_n):
+            frac = (i / max(1, doc_n - 1)) - 0.5 if doc_n > 1 else 0.0
+            angle = frac * (13.0 + 3.0 * color_t + 2.5 * hover_t) - 3.0
+            dx = frac * (24.0 + 6.0 * doc_n)
+            dy = abs(frac) * 3.5 - lift - (doc_n - 1 - i) * 1.1
+
+            p.save()
+            p.translate(cx_docs + dx, pocket_top + 4.0 + dy)
+            p.rotate(angle)
+            doc_rect = QRectF(-sheet_w * 0.5, -20.0, sheet_w, sheet_h)
+            sheet_col = QColor("#E5E7EB") if (dark and color_t < 0.3) else QColor("#FFFFFF")
+            sheet_tint = sheet_col.darker(100 + (doc_n - 1 - i) * 3)
+            p.setBrush(sheet_tint)
+            p.setPen(QPen(QColor(15, 23, 42, 34), 0.9))
+            p.drawRoundedRect(doc_rect, 8.0, 8.0)
+            p.restore()
+        p.restore()
+
+    # 3. Glossy front pocket flap
+    flap_rect = QRectF(left, pocket_top, w, bottom - pocket_top)
+    flap_path = QPainterPath()
+    flap_path.addRoundedRect(flap_rect, r, r)
+
+    flap_grad = QLinearGradient(flap_rect.topLeft(), flap_rect.bottomRight())
+    flap_grad.setColorAt(0.0, flap_top_col)
+    flap_grad.setColorAt(1.0, flap_bot_col)
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(flap_grad)
+    p.drawPath(flap_path)
+
+    # Diagonal specular gloss reflection across front flap
+    p.save()
+    p.setClipPath(flap_path)
+    sheen = QPainterPath()
+    sheen.moveTo(left + w * 0.25, bottom)
+    sheen.lineTo(left + w * 0.68, pocket_top)
+    sheen.lineTo(right, pocket_top)
+    sheen.lineTo(right - w * 0.14, bottom)
+    sheen.closeSubpath()
+    p.setBrush(QColor(255, 255, 255, int(20 + 24 * color_t + 14 * hover_t)))
+    p.drawPath(sheen)
+    p.restore()
+
+    # Crisp top edge rim
+    rim_alpha = int((65 + 75 * color_t + 25 * hover_t) if not dark else (35 + 65 * color_t + 20 * hover_t))
+    p.setPen(QPen(QColor(255, 255, 255, min(220, rim_alpha)), 1.1))
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.drawPath(flap_path)
+    return pocket_top
+
+
+_KPI_FOLDER_THEMES = {
+    "#0B7A4B": (
+        ("#0A6C42", "#1FA96E", "#0B7D4D"),
+        ("#0A5434", "#168757", "#09613B"),
+    ),
+    "#1680FB": (
+        ("#1D4ED8", "#4F8CF8", "#2563EB"),
+        ("#1A42B5", "#356FE0", "#1E4EC2"),
+    ),
+    "#7B61FF": (
+        ("#5E4AE0", "#8B78FB", "#6551E8"),
+        ("#4D3BBF", "#7260E0", "#5340CA"),
+    ),
+    "#F24E1E": (
+        ("#C93E17", "#F37345", "#DC481D"),
+        ("#A83414", "#D65C32", "#B83A18"),
+    ),
+}
+
+
 class StatTile(QFrame):
-    """Modern KPI metric card with circular icon badge, animated counter, and trend pill."""
+    """3D glossy folder KPI metric card with icon badge, animated counter, and trend pill."""
 
     clicked = Signal()
 
@@ -417,26 +575,45 @@ class StatTile(QFrame):
         self._icon_name = icon_name or self._infer_icon(title)
         self._delta_text = ""
         self._delta_tone = "neutral"
+        self._doc_count = 2
+        self._hover_t = 0.0
         self.setObjectName("StatTile")
+        self.setFixedHeight(156)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
         if clickable:
             self.setCursor(Qt.CursorShape.PointingHandCursor)
 
+        self._hover_anim = QVariantAnimation(self)
+        self._hover_anim.setDuration(180)
+        self._hover_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._hover_anim.valueChanged.connect(self._on_hover_tick)
+
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(20, 16, 20, 16)
-        lay.setSpacing(10)
+        lay.setContentsMargins(18, 38, 18, 14)
+        lay.setSpacing(6)
 
         top = QHBoxLayout()
-        top.setSpacing(9)
+        top.setSpacing(8)
         self._icon_badge = QLabel()
-        self._icon_badge.setFixedSize(28, 28)
+        self._icon_badge.setFixedSize(26, 26)
         self._icon_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._title = QLabel(title)
         top.addWidget(self._icon_badge)
         top.addWidget(self._title)
         top.addStretch()
+        if clickable:
+            self._arrow_hint = QLabel("↗")
+            self._arrow_hint.setStyleSheet(
+                "color: rgba(255, 255, 255, 0.78); font-size: 13px; font-weight: 700; background: transparent;"
+            )
+            top.addWidget(self._arrow_hint)
+        else:
+            self._arrow_hint = None
         lay.addLayout(top)
 
         self.count_lbl = AnimatedCounterLabel(0)
+        self.count_lbl.setMinimumWidth(0)
+        self.count_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         lay.addWidget(self.count_lbl)
 
         bottom = QHBoxLayout()
@@ -447,6 +624,8 @@ class StatTile(QFrame):
         bottom.addWidget(self.trend_pill)
 
         self.sub_lbl = QLabel("")
+        self.sub_lbl.setMinimumWidth(0)
+        self.sub_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         bottom.addWidget(self.sub_lbl, stretch=1)
         lay.addLayout(bottom)
 
@@ -467,6 +646,16 @@ class StatTile(QFrame):
             return "rules"
         return "latest"
 
+    def _on_hover_tick(self, val) -> None:
+        self._hover_t = float(val)
+        self.update()
+
+    def set_doc_count(self, count: int) -> None:
+        target = 0 if count <= 0 else min(5, int(count))
+        if target != self._doc_count:
+            self._doc_count = target
+            self.update()
+
     def set_data(
         self,
         count: int,
@@ -477,6 +666,7 @@ class StatTile(QFrame):
         self.count_lbl.set_count(count)
         self.sub_lbl.setText(subtitle)
         self.set_trend(delta_text, delta_tone)
+        self.set_doc_count(count)
 
     def set_trend(self, delta_text: str = "", tone: str = "neutral") -> None:
         self._delta_text = (delta_text or "").strip()
@@ -494,48 +684,85 @@ class StatTile(QFrame):
             bg = "#3A181D" if dark else "#FEE2E2"
             fg = "#FB7185" if dark else "#DC2626"
         else:
-            bg = "#252B3B" if dark else "#F1F5F9"
-            fg = "#93C5FD" if dark else "#334155"
+            bg = "rgba(15, 23, 42, 0.34)" if dark else "rgba(255, 255, 255, 0.88)"
+            fg = "#E2E8F0" if dark else "#1E293B"
         self.trend_pill.setStyleSheet(
             f"background-color: {bg}; color: {fg}; border-radius: 9px; "
-            "padding: 3px 8px; font-size: 11px; font-weight: 700;"
+            "padding: 2px 8px; font-size: 11px; font-weight: 700;"
+        )
+
+    def _folder_colors(self) -> Tuple[QColor, QColor, QColor]:
+        dark = self._palette.name == "dark"
+        key = (self._accent or "").upper()
+        if key in _KPI_FOLDER_THEMES:
+            light_s, dark_s = _KPI_FOLDER_THEMES[key]
+            b, t, bot = dark_s if dark else light_s
+            return QColor(b), QColor(t), QColor(bot)
+        base = QColor(self._accent or "#3B82F6")
+        return (
+            base.darker(125 if dark else 110),
+            base.lighter(115 if dark else 130),
+            base.darker(135 if dark else 112),
         )
 
     def apply_palette(self, palette: Palette) -> None:
         self._palette = palette
         dark = palette.name == "dark"
-        card_bg = "#1C2029" if dark else "#FFFFFF"
-        card_border = "#2D3342" if dark else "#E5E7EB"
-        hover_border = "#475569" if dark else "#CBD5E1"
-        icon_bg = "#272D3B" if dark else "#F1F5F9"
-        icon_fg = "#E2E8F0" if dark else "#1E293B"
-        title_fg = "#94A3B8" if dark else "#64748B"
-        value_fg = "#F9FAFB" if dark else "#111827"
-        sub_fg = "#94A3B8" if dark else "#6B7280"
+        surface_marker = "#1C2029" if dark else "#FFFFFF"
 
-        hover_rule = (
-            f"#StatTile:hover {{ background-color: {card_bg}; border-color: {hover_border}; }}"
-            if self._clickable
-            else ""
-        )
         self.setStyleSheet(
-            f"#StatTile {{ background-color: {card_bg}; "
-            f"border: 1px solid {card_border}; border-radius: 18px; }} {hover_rule}"
+            f"#StatTile {{ background: transparent; border: none; }} /* {surface_marker} */"
         )
         self._icon_badge.setStyleSheet(
-            f"background-color: {icon_bg}; border-radius: 14px; border: none;"
+            "background-color: rgba(255, 255, 255, 0.22); "
+            "border: 1px solid rgba(255, 255, 255, 0.28); border-radius: 13px;"
         )
-        self._icon_badge.setPixmap(render_svg_pixmap(self._icon_name, color=icon_fg, size=14))
+        self._icon_badge.setPixmap(render_svg_pixmap(self._icon_name, color="#FFFFFF", size=13))
         self._title.setStyleSheet(
-            f"color: {title_fg}; font-size: 13px; font-weight: 500; background: transparent;"
+            "color: rgba(255, 255, 255, 0.92); font-size: 12.5px; font-weight: 600; background: transparent;"
         )
         self.count_lbl.setStyleSheet(
-            f"color: {value_fg}; font-size: 27px; font-weight: 700; letter-spacing: -0.7px; background: transparent;"
+            "color: #FFFFFF; font-size: 23px; font-weight: 700; letter-spacing: -0.6px; background: transparent;"
         )
         self.sub_lbl.setStyleSheet(
-            f"color: {sub_fg}; font-size: 11.5px; font-weight: 500; background: transparent;"
+            "color: rgba(255, 255, 255, 0.86); font-size: 11.5px; font-weight: 500; background: transparent;"
         )
         self._style_trend_pill()
+        self.update()
+
+    def enterEvent(self, event) -> None:  # noqa: N802
+        self._hover_anim.stop()
+        self._hover_anim.setStartValue(self._hover_t)
+        self._hover_anim.setEndValue(1.0)
+        self._hover_anim.start()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        self._hover_anim.stop()
+        self._hover_anim.setStartValue(self._hover_t)
+        self._hover_anim.setEndValue(0.0)
+        self._hover_anim.start()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        back_col, top_col, bot_col = self._folder_colors()
+        draw_glossy_folder_shell(
+            p,
+            QRectF(self.rect()).adjusted(2.0, 2.0, -2.0, -4.0),
+            back_col=back_col,
+            flap_top_col=top_col,
+            flap_bot_col=bot_col,
+            doc_count=self._doc_count,
+            color_t=1.0,
+            hover_t=self._hover_t,
+            dark=self._palette.name == "dark",
+            tab_h=12.0,
+            pocket_gap=18.0,
+            radius=15.0,
+        )
+        p.end()
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
         if self._clickable and event.button() == Qt.MouseButton.LeftButton:

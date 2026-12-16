@@ -10,7 +10,7 @@ import time
 from dataclasses import asdict, dataclass, field
 from datetime import date
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 from dropsort.platform_utils import get_app_data_dir, get_downloads_dir
 
@@ -279,6 +279,12 @@ class DropSortConfig:
     auto_check_updates: bool = True
     last_notified_update: str = ""
     safe_desktop_documents_mode: bool = True
+    use_extension_registry: bool = True
+    nested_category_folders: bool = True
+    enabled_categories: List[str] = field(
+        default_factory=lambda: [f"CAT-{i:03d}" for i in range(1, 16)]
+    )
+    custom_extensions: Dict[str, Dict[str, str]] = field(default_factory=dict)
     smart_pdf_rename: bool = False
     auto_clean_installers_days: int = 0
     confirm_large_batch_threshold: int = 15
@@ -333,9 +339,55 @@ class DropSortConfig:
         """Return folder names created inside watch_dir that the watcher must never re-sort."""
         names = [self.screenshots_folder, self.pdfs_folder]
         names.extend(self.category_extensions.keys())
+        if self.use_extension_registry:
+            try:
+                from dropsort.extension_registry import get_extension_registry
+
+                names.extend(get_extension_registry().category_folder_names())
+            except Exception:
+                pass
         if self.other_folder:
             names.append(self.other_folder)
         return list(dict.fromkeys(names))
+
+    def is_category_enabled(self, category_id: str) -> bool:
+        return category_id in set(self.enabled_categories)
+
+    def set_category_enabled(self, category_id: str, enabled: bool) -> None:
+        cur = list(self.enabled_categories)
+        if enabled and category_id not in cur:
+            cur.append(category_id)
+        elif not enabled and category_id in cur:
+            cur.remove(category_id)
+        self.enabled_categories = cur
+
+    def add_custom_extension(
+        self,
+        ext: str,
+        category_id_or_name: str,
+        subcategory: str = "",
+        allow_overwrite: bool = False,
+    ) -> Tuple[bool, str]:
+        """Validate and save a custom extension mapping without conflicting defaults (EXT-03, EXT-20)."""
+        from dropsort.extension_registry import get_extension_registry
+
+        reg = get_extension_registry()
+        ok, norm, cid_or_err = reg.validate_custom_extension(
+            ext,
+            category_id_or_name,
+            subcategory=subcategory,
+            existing_custom=self.custom_extensions,
+            allow_overwrite=allow_overwrite,
+        )
+        if not ok:
+            return False, cid_or_err
+        updated = dict(self.custom_extensions)
+        updated[norm] = {
+            "category_id": cid_or_err,
+            "subcategory": (subcategory or "").strip(),
+        }
+        self.custom_extensions = updated
+        return True, f"Mapped '{norm}' -> {reg.categories_by_id[cid_or_err].name}"
 
     @classmethod
     def config_path(cls) -> Path:

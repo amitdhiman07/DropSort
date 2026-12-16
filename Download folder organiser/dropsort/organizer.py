@@ -9,7 +9,7 @@ import re
 import shutil
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple, TypeVar
 
@@ -20,8 +20,19 @@ from dropsort.ai_sorter import (
     extract_file_ai_context,
     propose_folder_taxonomy_with_ollama,
 )
-from dropsort.classifier import ClassificationResult, _combine_content_signals, classify_file, is_ignorable_file
+from dropsort.classifier import (
+    ClassificationResult,
+    _combine_content_signals,
+    classify_file,
+    inspect_file_route,
+    is_ignorable_file,
+)
 from dropsort.config import DropSortConfig
+from dropsort.extension_registry import (
+    RelatedGroupMatch,
+    detect_related_groups,
+    get_extension_registry,
+)
 from dropsort.platform_utils import get_download_origin_domains, move_to_trash
 from dropsort.storage import HistoryStore, MoveRecord
 
@@ -38,6 +49,19 @@ class MovePlan:
     file_size: int
     mtime: float
     is_exact_duplicate: bool = False
+    group_id: str = ""
+    group_name: str = ""
+
+
+@dataclass
+class ReviewItem:
+    """Non-auto-sorted item held for safety, ambiguity, incomplete group, or disabled category."""
+
+    source_path: Path
+    action: str  # "review" | "protect" | "wait" | "disabled_category" | "unmatched"
+    reason: str
+    candidates: str = ""
+    group_name: str = ""
 
 
 @dataclass
@@ -199,6 +223,7 @@ class Organizer:
         self.config = config
         self.store = store
         self.last_errors: List[str] = []
+        self.last_review_items: List[ReviewItem] = []
 
     @property
     def watch_dir(self) -> Path:
@@ -217,6 +242,22 @@ class Organizer:
                 unique.append(p)
         return unique
 
+    def _is_internal_store_file(self, path: Path) -> bool:
+        """Never move DropSort's own SQLite history database, WAL/SHM sidecars, or config."""
+        try:
+            cand = path.resolve()
+            db_resolved = Path(self.store.db_path).resolve()
+            if cand == db_resolved:
+                return True
+            for tail in ("-wal", "-shm", "-journal"):
+                if cand == Path(f"{db_resolved}{tail}"):
+                    return True
+            if cand == self.config.config_path().resolve():
+                return True
+        except OSError:
+            pass
+        return False
+
     def plan_file(
         self,
         path: Path,
@@ -224,7 +265,7 @@ class Organizer:
         existing_folders: Optional[List[str]] = None,
     ) -> Optional[MovePlan]:
         """Compute where a file would move without changing the filesystem."""
-        if is_ignorable_file(path, self.config):
+        if self._is_internal_store_file(path) or is_ignorable_file(path, self.config):
             return None
 
         matched_root: Optional[Path] = target_root
@@ -282,40 +323,235 @@ class Organizer:
             is_exact_duplicate=is_dup,
         )
 
+    def _build_plan_for_classification(
+        self,
+        path: Path,
+        matched_root: Path,
+        classification: ClassificationResult,
+        *,
+        group_id: str = "",
+        group_name: str = "",
+    ) -> MovePlan:
+        dest_dir = matched_root / classification.relative_folder
+        target_name = classification.suggested_name or path.name
+        raw_target = dest_dir / target_name
+        is_dup = False
+        if raw_target.exists() and self.config.duplicate_policy == "skip_exact":
+            try:
+                if compute_sha256(path) == compute_sha256(raw_target):
+                    is_dup = True
+            except OSError:
+                pass
+
+        dest_path = raw_target if is_dup else unique_destination_path(dest_dir, target_name)
+        try:
+            stat = path.stat()
+            file_size = stat.st_size
+            mtime = stat.st_mtime
+        except OSError:
+            file_size = 0
+            mtime = 0.0
+
+        return MovePlan(
+            source_path=path,
+            dest_path=dest_path,
+            classification=classification,
+            file_size=file_size,
+            mtime=mtime,
+            is_exact_duplicate=is_dup,
+            group_id=group_id,
+            group_name=group_name,
+        )
+
+    def _plan_related_group(
+        self,
+        grp: RelatedGroupMatch,
+        matched_root: Path,
+        folder_hints: Optional[List[str]] = None,
+    ) -> List[MovePlan]:
+        """Resolve a related-file group into coordinated MovePlans or record ReviewItem holds."""
+        if grp.protected:
+            self.last_review_items.append(
+                ReviewItem(
+                    source_path=grp.primary_path,
+                    action="protect",
+                    reason=grp.reason,
+                    candidates=grp.category_name,
+                    group_name=grp.group_name,
+                )
+            )
+            return []
+        if not grp.complete or grp.group_id == "GRP-009":
+            self.last_review_items.append(
+                ReviewItem(
+                    source_path=grp.primary_path,
+                    action="review",
+                    reason=grp.reason,
+                    candidates=grp.category_name,
+                    group_name=grp.group_name,
+                )
+            )
+            return []
+
+        if self.config.use_extension_registry and not self.config.is_category_enabled(grp.category_id):
+            self.last_review_items.append(
+                ReviewItem(
+                    source_path=grp.primary_path,
+                    action="disabled_category",
+                    reason=f"Group '{grp.group_name}' requires category '{grp.category_name}' enabled",
+                    candidates=grp.category_name,
+                    group_name=grp.group_name,
+                )
+            )
+            return []
+
+        # Sidecar groups (photo/video) adopt exact destination of their primary file
+        if grp.group_id in ("GRP-006", "GRP-007"):
+            primary_cls, hold_act, hold_rsn = inspect_file_route(
+                grp.primary_path,
+                self.config,
+                existing_folders=folder_hints,
+                store=self.store,
+            )
+            if primary_cls is None:
+                self.last_review_items.append(
+                    ReviewItem(
+                        source_path=grp.primary_path,
+                        action=hold_act or "review",
+                        reason=hold_rsn or grp.reason,
+                        candidates=grp.category_name,
+                        group_name=grp.group_name,
+                    )
+                )
+                return []
+            plans: List[MovePlan] = []
+            for member in grp.members:
+                if not member.exists() or member.is_dir():
+                    continue
+                cls = primary_cls
+                if member != grp.primary_path:
+                    cls = ClassificationResult(
+                        category=primary_cls.category,
+                        subcategory=primary_cls.subcategory,
+                        relative_folder=primary_cls.relative_folder,
+                        method=f"group-{grp.group_id.lower()}",
+                        confidence=primary_cls.confidence,
+                        reason=f"{grp.group_name} with {grp.primary_path.name}",
+                    )
+                plans.append(
+                    self._build_plan_for_classification(
+                        member,
+                        matched_root,
+                        cls,
+                        group_id=grp.group_id,
+                        group_name=grp.group_name,
+                    )
+                )
+            return plans
+
+        # Multipart archives & GIS shapefiles move together into Category(/Subcategory)
+        sub = grp.subcategory if self.config.nested_category_folders else None
+        rel = Path(grp.category_name) / sub if sub else Path(grp.category_name)
+        plans = []
+        for member in grp.members:
+            if not member.exists() or member.is_dir():
+                continue
+            cls = ClassificationResult(
+                category=grp.category_name,
+                subcategory=sub,
+                relative_folder=rel,
+                method=f"group-{grp.group_id.lower()}",
+                confidence=0.95,
+                reason=f"{grp.group_name} ({grp.primary_path.name})",
+            )
+            plans.append(
+                self._build_plan_for_classification(
+                    member,
+                    matched_root,
+                    cls,
+                    group_id=grp.group_id,
+                    group_name=grp.group_name,
+                )
+            )
+        return plans
+
     def scan_plans(
         self,
         progress_cb: Optional[Callable[[int, int, str], None]] = None,
     ) -> List[MovePlan]:
         """Scan all configured watch_dirs and return plans sorted newest modified first."""
-        entries: List[Tuple[Path, Path]] = []
+        self.last_review_items = []
         folder_hints: Dict[str, List[str]] = {}
+        root_listings: List[Tuple[Path, List[Path], object]] = []
+        total_files = 0
+        managed_low = {name.lower() for name in self.config.managed_root_folders()}
+
         for root in self.watch_dirs:
-            if root.exists():
-                if self.config.ai_smart_nesting:
-                    folder_hints[str(root)] = discover_existing_folders(
-                        root, max_depth=self.config.ai_max_depth
-                    )
-                for e in root.iterdir():
-                    if not e.is_dir():
-                        entries.append((e, root))
-        if not entries:
+            if not root.exists():
+                continue
+            if self.config.ai_smart_nesting:
+                folder_hints[str(root)] = discover_existing_folders(
+                    root, max_depth=self.config.ai_max_depth
+                )
+            raw_entries = [
+                e for e in root.iterdir()
+                if e.name.lower() not in managed_low and not self._is_internal_store_file(e)
+            ]
+            group_scan = (
+                detect_related_groups(raw_entries)
+                if self.config.use_extension_registry
+                else None
+            )
+            file_entries = [e for e in raw_entries if not e.is_dir()]
+            total_files += len(file_entries)
+            root_listings.append((root, file_entries, group_scan))
+
+        if total_files == 0:
             return []
 
-        total = len(entries)
         plans: List[MovePlan] = []
-        for idx, (entry, root) in enumerate(entries, start=1):
-            if progress_cb:
-                progress_cb(idx, total, entry.name)
-            plan = self.plan_file(
-                entry,
-                target_root=root,
-                existing_folders=folder_hints.get(str(root)),
-            )
-            if plan:
-                plans.append(plan)
+        handled_groups: set = set()
+        seen_idx = 0
+
+        for root, file_entries, group_scan in root_listings:
+            hints = folder_hints.get(str(root))
+            for entry in file_entries:
+                seen_idx += 1
+                if progress_cb:
+                    progress_cb(seen_idx, total_files, entry.name)
+
+                if group_scan is not None and entry in group_scan.member_to_group:
+                    grp = group_scan.member_to_group[entry]
+                    key = id(grp)
+                    if key not in handled_groups:
+                        handled_groups.add(key)
+                        plans.extend(self._plan_related_group(grp, root, hints))
+                    continue
+
+                cls, hold_action, hold_reason = inspect_file_route(
+                    entry,
+                    self.config,
+                    existing_folders=hints,
+                    store=self.store,
+                )
+                if cls is not None:
+                    plans.append(self._build_plan_for_classification(entry, root, cls))
+                elif hold_action in ("review", "protect", "wait", "disabled_category", "unmatched"):
+                    self.last_review_items.append(
+                        ReviewItem(
+                            source_path=entry,
+                            action=hold_action,
+                            reason=hold_reason or hold_action,
+                        )
+                    )
 
         plans.sort(key=lambda p: p.mtime, reverse=True)
         return plans
+
+    def scan_review_items(self) -> List[ReviewItem]:
+        """Scan watch_dirs and return items held for Review / Protection / Disabled categories."""
+        self.scan_plans()
+        return list(self.last_review_items)
 
     def plan_ai_folder_reorganization(
         self,
@@ -758,8 +994,8 @@ class Organizer:
             tools_dir = root / "Tools & Installers"
             if not tools_dir.exists() or not tools_dir.is_dir():
                 continue
-            for item in sorted(tools_dir.iterdir()):
-                if not item.is_file() or item.name.startswith("."):
+            for item in sorted(tools_dir.rglob("*")):
+                if not item.is_file() or item.is_symlink() or item.name.startswith("."):
                     continue
                 try:
                     if item.stat().st_mtime < cutoff:

@@ -92,8 +92,10 @@ def test_extension_routing_music_tools_and_partial_ignore(tmp_path: Path) -> Non
     partial = tmp_path / "large-iso.crdownload"
     partial.write_bytes(b"downloading")
 
-    assert classify_file(song, cfg).category == "Music"
-    assert classify_file(installer, cfg).category == "Tools & Installers"
+    assert classify_file(song, cfg).category == "Music & Audio"
+    assert classify_file(song, cfg).subcategory == "Common audio"
+    assert classify_file(installer, cfg).category == "Archives"
+    assert classify_file(installer, cfg).subcategory == "Compound archives"
     assert classify_file(partial, cfg) is None
 
 
@@ -173,8 +175,8 @@ def test_organizer_latest_first_duplicates_and_undo(tmp_path: Path) -> None:
     # Organize all
     records = org.organize_all()
     assert len(records) == 2
-    assert (tmp_path / "Music" / "older_song.mp3").exists()
-    assert (tmp_path / "Images" / "newer_photo.jpg").exists()
+    assert (tmp_path / "Music & Audio" / "Common audio" / "older_song.mp3").exists()
+    assert (tmp_path / "Images" / "Common images" / "newer_photo.jpg").exists()
 
     # Latest feed must put newer_photo.jpg first!
     latest = store.get_latest()
@@ -186,13 +188,13 @@ def test_organizer_latest_first_duplicates_and_undo(tmp_path: Path) -> None:
     rec_dup = org.organize_file(dup_song, check_stability=False)
     assert rec_dup is not None
     assert rec_dup.filename == "older_song (2).mp3"
-    assert (tmp_path / "Music" / "older_song (2).mp3").exists()
+    assert (tmp_path / "Music & Audio" / "Common audio" / "older_song (2).mp3").exists()
 
     # Undo last restores it back to its original Downloads path
     ok, _ = org.undo_last()
     assert ok
     assert (tmp_path / "older_song.mp3").exists()
-    assert not (tmp_path / "Music" / "older_song (2).mp3").exists()
+    assert not (tmp_path / "Music & Audio" / "Common audio" / "older_song (2).mp3").exists()
     store.close()
 
 
@@ -373,7 +375,7 @@ def test_multi_folder_organizer(tmp_path: Path) -> None:
 
     records = org.organize_all()
     assert len(records) == 2
-    assert (dl_dir / "Music" / "song.mp3").exists()
+    assert (dl_dir / "Music & Audio" / "Common audio" / "song.mp3").exists()
     assert (desk_dir / "Screenshots" / "Screenshot 2026-12-13.png").exists()
     store.close()
 
@@ -485,7 +487,7 @@ def test_file_lock_retry_and_backoff(tmp_path: Path) -> None:
 
     assert attempts["count"] == 3
     assert rec is not None
-    assert (tmp_path / "Music" / "locked_track.mp3").exists()
+    assert (tmp_path / "Music & Audio" / "Common audio" / "locked_track.mp3").exists()
     store.close()
 
 
@@ -1147,6 +1149,9 @@ def test_analytics_ask_before_trash_and_full_customization(tmp_path: Path) -> No
         assert not win.analytics_page.kpi_total.trend_pill.isHidden()
         assert "▲" in win.analytics_page.kpi_total.trend_pill.text()
         assert "#DCFCE7" in win.analytics_page.kpi_total.trend_pill.styleSheet()
+        assert win.analytics_page.kpi_total._doc_count == 2
+        assert win.analytics_page.kpi_total.height() == 156
+        assert not win.analytics_page.kpi_total.grab().isNull()
 
         win.tile_pending.set_trend("▼ 1.8%", "down")
         assert "#FEE2E2" in win.tile_pending.trend_pill.styleSheet()
@@ -1523,9 +1528,9 @@ def test_drag_and_drop_sorting_and_undo(tmp_path: Path) -> None:
 
     records = org.organize_dropped_paths([drop_img, drop_folder])
     assert len(records) == 2
-    assert (dl / "Images" / "photo.png").exists()
+    assert (dl / "Images" / "Common images" / "photo.png").exists()
     assert not drop_img.exists()
-    assert (drop_folder / "Music" / "beat.mp3").exists()
+    assert (drop_folder / "Music & Audio" / "Common audio" / "beat.mp3").exists()
     assert not drop_song.exists()
 
     # Batch undo restores both dropped files back to original paths
@@ -2389,8 +2394,8 @@ def test_watcher_does_not_retry_intentionally_skipped_duplicates(tmp_path: Path)
     cfg = DropSortConfig(watch_dirs=[str(tmp_path)], stability_wait_seconds=0, duplicate_policy="skip_exact")
     store = HistoryStore(db_path=tmp_path / "dup.db")
     org = Organizer(cfg, store)
-    (tmp_path / "Music").mkdir()
-    (tmp_path / "Music" / "song.mp3").write_bytes(b"same-bytes")
+    (tmp_path / "Music & Audio" / "Common audio").mkdir(parents=True)
+    (tmp_path / "Music & Audio" / "Common audio" / "song.mp3").write_bytes(b"same-bytes")
     dup = tmp_path / "song.mp3"
     dup.write_bytes(b"same-bytes")
 

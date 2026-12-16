@@ -46,6 +46,7 @@ from PySide6.QtWidgets import (
 from dropsort import __app_name__, __version__
 from dropsort.classifier import preview_filename_route, suggest_keyword_from_filename
 from dropsort.config import DropSortConfig
+from dropsort.extension_registry import evaluate_protection, get_extension_registry, resolve_extension
 from dropsort.organizer import MovePlan, Organizer
 from dropsort.pdf_analyzer import classify_pdf, test_ollama_connection
 from dropsort.platform_utils import (
@@ -624,11 +625,17 @@ class DropSortMainWindow(QMainWindow):
             self.config.screenshots_folder,
             "Images",
             self.config.pdfs_folder,
-            "Music",
-            "Tools & Installers",
-            "Videos",
             "Documents",
+            "Music & Audio",
+            "Videos",
+            "Archives",
+            "Tools & Installers",
+            "Emails",
             "Code & Data",
+            "Design & Creative",
+            "Fonts",
+            "eBooks & Publications",
+            "Web Files",
         ]
         for cat in categories:
             btn = QPushButton(cat.replace("&", "&&"))
@@ -3167,6 +3174,27 @@ class DropSortMainWindow(QMainWindow):
             return
         res = preview_filename_route(clean, self.config)
         if res is None:
+            pseudo = Path(clean)
+            hit = evaluate_protection(
+                pseudo,
+                ignore_globs=self.config.ignore_filenames,
+                ignore_extensions=self.config.ignore_extensions,
+                allow_disk_metadata=False,
+            )
+            if hit is not None:
+                self.pdf_test_label.setText(
+                    f"{hit.action}: {hit.reason} ({hit.rule_id}) — left untouched"
+                )
+                return
+            ext_res = resolve_extension(
+                pseudo,
+                enabled_category_ids=set(self.config.enabled_categories),
+                custom_mappings=self.config.custom_extensions,
+                allow_disk_metadata=False,
+            )
+            if ext_res.decision in ("review", "disabled_category"):
+                self.pdf_test_label.setText(ext_res.reason)
+                return
             self.pdf_test_label.setText(
                 f"'{clean}' will be skipped or left untouched in root based on your current ignore/unmatched rules."
             )
@@ -3248,6 +3276,27 @@ class DropSortMainWindow(QMainWindow):
         else:
             ConfirmDialog.notify(self, self.palette, "Autostart Repair Failed", msg, tone="warning")
 
+    def _on_pro_categories_toggled(self, checked: bool) -> None:
+        reg = get_extension_registry()
+        for cid in reg.professional_category_ids:
+            self.config.set_category_enabled(cid, checked)
+        self.config.save()
+        state = "enabled" if checked else "disabled"
+        self._show_toast(f"Professional categories {state} (8 families)")
+        self._start_background_scan()
+
+    def _add_custom_extension_rule(self) -> None:
+        ext_txt = self.custom_ext_input.text().strip()
+        cat_id = str(self.custom_ext_cat_combo.currentData() or "")
+        ok, msg = self.config.add_custom_extension(ext_txt, cat_id)
+        if not ok:
+            ConfirmDialog.notify(self, self.palette, "Extension Mapping Rejected", msg, tone="warning")
+            return
+        self.config.save()
+        self.custom_ext_input.clear()
+        self._show_toast(msg)
+        self._start_background_scan()
+
     def _save_settings(self, toast_text: str = "Settings saved") -> None:
         old_autostart = self.config.start_at_login
         old_theme = self.config.theme
@@ -3260,6 +3309,8 @@ class DropSortMainWindow(QMainWindow):
             self._snooze_timer.stop()
             self._snooze_remaining_secs = 0
         self.config.safe_desktop_documents_mode = self.sw_safe_mode.isChecked()
+        if hasattr(self, "sw_nested_category_folders"):
+            self.config.nested_category_folders = self.sw_nested_category_folders.isChecked()
         self.config.smart_pdf_rename = self.sw_smart_rename.isChecked()
         self.config.organize_on_startup = self.sw_startup_org.isChecked()
         self.config.start_at_login = self.sw_autostart.isChecked()

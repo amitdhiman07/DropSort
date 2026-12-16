@@ -218,6 +218,14 @@ def build_settings_page(win: DropSortMainWindow) -> QWidget:
     win.sw_safe_mode = MaterialSwitch(win.config.safe_desktop_documents_mode, win.palette)
     r_safe = SettingRow("Safe mode for Desktop & Documents", "Leave personal notes and code untouched on Desktop & Documents while sorting media, PDFs, and installers.", win.sw_safe_mode, win.palette)
 
+    win.sw_nested_category_folders = MaterialSwitch(win.config.nested_category_folders, win.palette)
+    r_nest_cat = SettingRow(
+        "Nested category subfolders",
+        "Create organized Category / Subcategory folders (e.g. Documents/Excel spreadsheets, Images/Camera RAW images).",
+        win.sw_nested_category_folders,
+        win.palette,
+    )
+
     win.sw_smart_rename = MaterialSwitch(win.config.smart_pdf_rename, win.palette)
     r_ren = SettingRow("Smart PDF filename cleanup", "Rename generic downloads like 'document(1).pdf' using the PDF title when available.", win.sw_smart_rename, win.palette)
 
@@ -303,12 +311,13 @@ def build_settings_page(win: DropSortMainWindow) -> QWidget:
         is_last=True,
     )
 
-    for row in (r1, r2, r_safe, r_ren, r3, r4, r5, r6, r_ign, r_upd):
+    for row in (r1, r2, r_safe, r_nest_cat, r_ren, r3, r4, r5, r6, r_ign, r_upd):
         g_lay.addWidget(row)
         win._setting_rows.append(row)
     win._switches.extend([
         win.sw_auto_watch,
         win.sw_safe_mode,
+        win.sw_nested_category_folders,
         win.sw_smart_rename,
         win.sw_startup_org,
         win.sw_autostart,
@@ -406,6 +415,56 @@ def build_settings_page(win: DropSortMainWindow) -> QWidget:
         win._setting_rows.append(row)
     win._switches.extend([win.sw_ocr, win.sw_ollama, win.sw_ai_nesting, win.sw_ai_rename])
     b_lay.addWidget(ai_sheet)
+
+    from dropsort.extension_registry import get_extension_registry
+
+    reg = get_extension_registry()
+    pro_enabled = any(win.config.is_category_enabled(cid) for cid in reg.professional_category_ids)
+    b_lay.addWidget(_section_hdr(f"EXTENSION DATABASE ({len(reg.extensions)} FORMATS • {len(reg.subcategories)} SUBFOLDERS)"))
+    reg_sheet = QFrame()
+    reg_sheet.setObjectName("SurfaceSheet")
+    reg_lay = QVBoxLayout(reg_sheet)
+    reg_lay.setContentsMargins(0, 0, 0, 0)
+    reg_lay.setSpacing(0)
+
+    win.sw_pro_categories = MaterialSwitch(pro_enabled, win.palette)
+    r_pro = SettingRow(
+        "Professional categories (8 families)",
+        "Enable Databases, Finance & Tax, CAD, 3D Models, GIS, VM Disks, Scientific & Backups.",
+        win.sw_pro_categories,
+        win.palette,
+    )
+
+    cust_ctrl = QWidget()
+    cust_h = QHBoxLayout(cust_ctrl)
+    cust_h.setContentsMargins(0, 0, 0, 0)
+    cust_h.setSpacing(8)
+    win.custom_ext_input = QLineEdit()
+    win.custom_ext_input.setFixedSize(112, 32)
+    win.custom_ext_input.setPlaceholderText(".example")
+    win.custom_ext_cat_combo = win._make_combo()
+    win.custom_ext_cat_combo.setFixedWidth(186)
+    for cat in reg.categories:
+        win.custom_ext_cat_combo.addItem(cat.name, cat.id)
+    add_ext_btn = QPushButton("Add")
+    add_ext_btn.setObjectName("OutlinedBtn")
+    add_ext_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+    add_ext_btn.clicked.connect(win._add_custom_extension_rule)
+    cust_h.addWidget(win.custom_ext_input)
+    cust_h.addWidget(win.custom_ext_cat_combo)
+    cust_h.addWidget(add_ext_btn)
+    r_cust = SettingRow(
+        "Custom extension mapping",
+        "Add an extension to any category without code changes (conflicts rejected safely).",
+        cust_ctrl,
+        win.palette,
+        is_last=True,
+    )
+    for row in (r_pro, r_cust):
+        reg_lay.addWidget(row)
+        win._setting_rows.append(row)
+    win._switches.append(win.sw_pro_categories)
+    b_lay.addWidget(reg_sheet)
 
     b_lay.addWidget(_section_hdr("MAINTENANCE & SAFETY"))
     tools_sheet = QFrame()
@@ -554,6 +613,10 @@ def build_settings_page(win: DropSortMainWindow) -> QWidget:
     # Auto-save all settings immediately on interaction
     win.sw_auto_watch.toggled.connect(lambda _v: win._save_settings(toast_text="Auto-sort updated"))
     win.sw_safe_mode.toggled.connect(lambda _v: win._save_settings(toast_text="Safe mode updated"))
+    win.sw_nested_category_folders.toggled.connect(
+        lambda _v: win._save_settings(toast_text="Nested folder structure updated")
+    )
+    win.sw_pro_categories.toggled.connect(win._on_pro_categories_toggled)
     win.sw_smart_rename.toggled.connect(lambda _v: win._save_settings(toast_text="Smart PDF rename updated"))
     win.sw_startup_org.toggled.connect(lambda _v: win._save_settings(toast_text="Launch preference updated"))
     win.sw_autostart.toggled.connect(lambda _v: win._save_settings(toast_text="Login startup updated"))
