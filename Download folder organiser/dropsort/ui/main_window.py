@@ -297,7 +297,6 @@ class DropSortMainWindow(QMainWindow):
 
         ensure_autostart_registered(self.config.start_at_login)
         self._refresh_autostart_status()
-        self._refresh_system_health()
 
         QTimer.singleShot(60, self._start_background_scan)
         self._backfill_timer = QTimer(self)
@@ -2896,6 +2895,8 @@ class DropSortMainWindow(QMainWindow):
             self._refresh_analytics()
 
         self.pages.setCurrentIndexAnimated(index)
+        if index == 5 and hasattr(self, "settings_stack"):
+            self._switch_settings_section(self.settings_stack.currentIndex())
         titles = [
             ("Latest", self._latest_subtitle()),
             ("Preview", "Select which pending files to sort, ignore, or move to Trash."),
@@ -5307,6 +5308,14 @@ class DropSortMainWindow(QMainWindow):
         self.health_ocr_lbl.setText("Ready" if ocr_ready else "Not installed")
 
         if hasattr(self, "health_diagnostics_list_layout"):
+            sec_idx = self.settings_stack.currentIndex() if hasattr(self, "settings_stack") else -1
+            on_health_view = (
+                hasattr(self, "pages")
+                and self.pages.currentIndex() == 5
+                and sec_idx == 10
+            )
+            if not on_health_view and self.health_diagnostics_list_layout.count() > 0:
+                return
             while self.health_diagnostics_list_layout.count():
                 it = self.health_diagnostics_list_layout.takeAt(0)
                 w = it.widget()
@@ -5314,6 +5323,8 @@ class DropSortMainWindow(QMainWindow):
                     w.hide()
                     w.setParent(None)
                     w.deleteLater()
+            if not on_health_view:
+                return
             diag = collect_system_health_diagnostics(self.config, self.store, watcher_running=self.watcher.is_running)
             for chk in diag["checks"]:
                 row_lbl = QLabel(f"• {chk['component']}: [{chk['status']}]  {chk['detail']}")
@@ -5624,8 +5635,15 @@ class DropSortMainWindow(QMainWindow):
         undo_cb: Optional[Callable[[], None]] = None,
         action_label: str = "Undo",
         tone: str = "auto",
+        duration_ms: int = 4500,
     ) -> None:
-        self.toast.show_message(text, undo_cb=undo_cb, action_label=action_label, tone=tone)
+        self.toast.show_message(
+            text,
+            undo_cb=undo_cb,
+            action_label=action_label,
+            tone=tone,
+            duration_ms=duration_ms,
+        )
 
     # ------------------------------------------------------------------ Drag & Drop Sorting
     def _default_drop_root(self) -> Path:
@@ -5763,12 +5781,20 @@ class DropSortMainWindow(QMainWindow):
                 self.config.save()
                 if not self.config.show_popup_widget and not manual:
                     self._pin_update_banner()
+                if not manual:
+                    self._show_toast(
+                        f"DropSort {info.short_id} available: {summary_title}",
+                        undo_cb=lambda: self._apply_pending_update(),
+                        action_label="Update now",
+                        tone="info",
+                        duration_ms=15000,
+                    )
                 self._show_avatar_popup(
                     "happy",
                     f"DropSort update ready ({info.short_id})",
                     info.summary or summary_title,
                     action_label="Update now",
-                    action_cb=self._apply_pending_update,
+                    action_cb=lambda: self._apply_pending_update(),
                     force=True,
                     stage_badge="UPDATE",
                     persistent=True,
@@ -5795,6 +5821,8 @@ class DropSortMainWindow(QMainWindow):
                         self._apply_pending_update()
                     else:
                         self._pin_update_banner()
+            elif not manual:
+                self._pin_update_banner()
         else:
             self._pending_update = None
             rev = info.short_id or __version__

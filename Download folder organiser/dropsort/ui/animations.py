@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import sys
 from typing import Optional
 
 from PySide6.QtCore import (
@@ -58,7 +59,13 @@ class AnimatedStackedWidget(QStackedWidget):
     def setCurrentIndexAnimated(self, index: int, duration_ms: int = 125) -> None:
         if index == self.currentIndex() or index < 0 or index >= self.count():
             return
-        if not self._animations_enabled or not self.isVisible() or self.width() <= 0 or self.height() <= 0:
+        if (
+            not self._animations_enabled
+            or sys.platform == "win32"
+            or not self.isVisible()
+            or self.width() <= 0
+            or self.height() <= 0
+        ):
             self.setCurrentIndex(index)
             return
 

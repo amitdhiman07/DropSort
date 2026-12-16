@@ -29,6 +29,17 @@ AI_MODEL_CHOICES = {
     "2": ("llama3.2:1b", "Llama 3.2 Lite (1B)", "~1.3 GB"),
     "3": ("", "Skip AI (Rules + PDF/OCR only)", "0 MB"),
 }
+INSTALLER_AVATAR_CHOICES: List[Tuple[str, str, str]] = [
+    ("fox", "Sunny Fox", "#FFE8D6"),
+    ("panda", "Mint Panda", "#DCF7EA"),
+    ("cat", "Sky Kitty", "#DFF0FF"),
+    ("owl", "Cozy Owl", "#FFF2CC"),
+    ("bunny", "Lilac Bunny", "#EFE5FF"),
+    ("robot", "Cobalt Bot", "#E0F7FA"),
+    ("bear", "Honey Bear", "#FFE3DC"),
+    ("koala", "Berry Koala", "#FCE4EC"),
+]
+VALID_AVATAR_IDS = {aid for aid, _, _ in INSTALLER_AVATAR_CHOICES}
 
 
 # Optional observer for progress events, used by the browser-based setup UI (setup_web.py).
@@ -553,11 +564,17 @@ def apply_installer_preferences(
     privacy_consent: bool,
     ollama_model: Optional[str],
     config_path: Optional[Path] = None,
+    user_name: Optional[str] = None,
+    user_avatar: Optional[str] = None,
 ) -> None:
-    """Persist installer consent and optional AI model choice into DropSortConfig."""
+    """Persist installer consent, profile name/avatar, and optional AI model into DropSortConfig."""
     cfg = DropSortConfig.load(config_path)
     if privacy_consent:
         cfg.privacy_consent_accepted = True
+    if user_name is not None:
+        cfg.user_name = str(user_name).strip()
+    if user_avatar is not None and str(user_avatar).strip() in VALID_AVATAR_IDS:
+        cfg.user_avatar = str(user_avatar).strip()
     if ollama_model:
         cfg.use_ollama_fallback = True
         cfg.ai_smart_nesting = True
@@ -721,6 +738,23 @@ def _prompt_ai_choice(ansi: _Ansi) -> str:
         print(ansi.dim("  Please choose 1, 2, or 3."))
 
 
+def _prompt_profile_choice(ansi: _Ansi) -> Tuple[Optional[str], Optional[str]]:
+    print(ansi.bold("  Personalize Profile (Optional)"))
+    try:
+        name_val = input(ansi.bold("  Your display name (press Enter to set later): ")).strip()
+        opts = ", ".join(f"[{i + 1}] {label}" for i, (_aid, label, _bg) in enumerate(INSTALLER_AVATAR_CHOICES))
+        print(f"  Avatars: {opts}")
+        av_raw = input(ansi.bold("  Choose avatar [1-8] (default 1 Sunny Fox): ")).strip()
+    except (EOFError, StopIteration):
+        print()
+        return None, None
+    print()
+    chosen_avatar: Optional[str] = "fox"
+    if av_raw.isdigit() and 1 <= int(av_raw) <= len(INSTALLER_AVATAR_CHOICES):
+        chosen_avatar = INSTALLER_AVATAR_CHOICES[int(av_raw) - 1][0]
+    return (name_val if name_val else None), chosen_avatar
+
+
 def run_installer(
     project_root: Path,
     non_interactive: bool = False,
@@ -741,12 +775,15 @@ def run_installer(
 
     consent_marker = project_root / ".venv" / ".consent_accepted"
     selected_model = ""
+    chosen_name: Optional[str] = None
+    chosen_avatar: Optional[str] = None
 
     if not non_interactive:
         if not consent_marker.exists():
             if not _prompt_consent(ansi):
                 return 1
         selected_model = _prompt_ai_choice(ansi)
+        chosen_name, chosen_avatar = _prompt_profile_choice(ansi)
 
     print(ansi.bold("  [3/5] Installing DropSort Runtime & Dependencies"))
     ok, err_msg = ensure_venv_and_deps(project_root, ansi, log_path)
@@ -783,6 +820,8 @@ def run_installer(
     apply_installer_preferences(
         privacy_consent=not non_interactive,
         ollama_model=selected_model or None,
+        user_name=chosen_name,
+        user_avatar=chosen_avatar,
     )
 
     print()

@@ -1011,7 +1011,5 @@ def build_settings_page(win: DropSortMainWindow) -> QWidget:
     win.backup_retention_combo.activated.connect(lambda _i: win._save_settings(toast_text="Backups to keep updated"))
 
     win._switch_settings_section(int(getattr(win.config, "settings_active_section", 0)))
-    win._refresh_ai_ocr_readiness()
-    win._refresh_backups_list_ui()
     win._refresh_shortcuts_ui()
     return page

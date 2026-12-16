@@ -11,6 +11,7 @@ import re
 import shutil
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import urllib.error
 import urllib.request
@@ -83,11 +84,15 @@ def inspect_ollama_status(config: DropSortConfig, timeout: float = 2.0) -> Dict[
             "models": [],
         }
 
-    endpoint = config.ollama_url.rstrip("/") + "/api/tags"
+    probe_url = config.ollama_url.rstrip("/")
+    # On Windows, 'localhost' often resolves via IPv6 ::1 first and stalls ~1s before IPv4 fallback
+    if probe_url.startswith("http://localhost:"):
+        probe_url = probe_url.replace("http://localhost:", "http://127.0.0.1:", 1)
+    endpoint = probe_url + "/api/tags"
     req = urllib.request.Request(endpoint, method="GET")
     models: List[str] = []
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with urllib.request.urlopen(req, timeout=min(timeout, 0.45) if sys.platform == "win32" else timeout) as resp:
             data = json.loads(resp.read().decode("utf-8"))
             models = [str(m.get("name", "")).strip() for m in data.get("models", []) if m.get("name")]
     except Exception as exc:
@@ -138,12 +143,14 @@ def inspect_ocr_status(config: DropSortConfig) -> Dict[str, Any]:
     installed_langs: List[str] = []
     if tess:
         try:
+            sub_kwargs = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)} if sys.platform == "win32" else {}
             res = subprocess.run(
                 [tess, "--list-langs"],
                 capture_output=True,
                 text=True,
                 timeout=3.0,
                 check=False,
+                **sub_kwargs,
             )
             for line in (res.stdout or "").splitlines()[1:]:
                 lang = line.strip()

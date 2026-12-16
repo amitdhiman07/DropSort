@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Dict, List, Optional
 from urllib.parse import parse_qs, urlparse
 
-from dropsort import __app_name__, __version__
+from dropsort import __app_name__, __creators__, __version__
 from dropsort import installer as inst
 
 _PAGE_PATH = Path(__file__).resolve().parent / "setup_page.html"
@@ -53,6 +53,8 @@ class SetupSession:
         self.exit_event = threading.Event()
         self.phase = "welcome"  # welcome | installing | done | error
         self.model = ""
+        self.user_name: Optional[str] = None
+        self.user_avatar: Optional[str] = None
         self.error = ""
         self.detail = ""
         self.history: List[str] = []
@@ -74,7 +76,12 @@ class SetupSession:
             "ollama_installed": bool(inst.find_ollama_binary()),
             "version": __version__,
             "app_name": __app_name__,
+            "creators": __creators__,
         }
+        self.avatars = [
+            {"id": aid, "label": label, "bg": bg}
+            for aid, label, bg in inst.INSTALLER_AVATAR_CHOICES
+        ]
         self.models = [
             {"id": model_id, "label": label, "size": size}
             for model_id, label, size in inst.AI_MODEL_CHOICES.values()
@@ -154,19 +161,29 @@ class SetupSession:
                 "no_launch": self.no_launch,
                 "log_path": str(self.log_path),
                 "system": self.system,
+                "avatars": self.avatars,
                 "models": self.models,
             }
 
     # ------------------------------------------------------------------ actions
-    def start(self, model: str) -> bool:
+    def start(
+        self,
+        model: str,
+        user_name: Optional[str] = None,
+        user_avatar: Optional[str] = None,
+    ) -> bool:
         valid = {m["id"] for m in self.models}
         if model not in valid:
+            return False
+        if user_avatar is not None and user_avatar.strip() and user_avatar.strip() not in inst.VALID_AVATAR_IDS:
             return False
         with self.lock:
             if self.phase not in ("welcome", "error"):
                 return False
             self.phase = "installing"
             self.model = model
+            self.user_name = user_name.strip() if user_name is not None else None
+            self.user_avatar = user_avatar.strip() if user_avatar else None
             self.error = ""
             self.history = []
             self.detail = ""
@@ -226,7 +243,12 @@ class SetupSession:
 
             # 3. Preferences + shortcuts
             self._begin("finish", "Saving your preferences")
-            inst.apply_installer_preferences(privacy_consent=True, ollama_model=model or None)
+            inst.apply_installer_preferences(
+                privacy_consent=True,
+                ollama_model=model or None,
+                user_name=self.user_name,
+                user_avatar=self.user_avatar,
+            )
             marker = root / ".venv" / ".consent_accepted"
             try:
                 marker.parent.mkdir(parents=True, exist_ok=True)
@@ -359,7 +381,13 @@ class _Handler(BaseHTTPRequestHandler):
             body = self._read_json()
             if body.get("consent") is not True:
                 return self._json(400, {"ok": False, "error": "consent required"})
-            ok = session.start(str(body.get("model", "")))
+            raw_name = body.get("name")
+            raw_avatar = body.get("avatar")
+            ok = session.start(
+                str(body.get("model", "")),
+                user_name=str(raw_name) if raw_name is not None else None,
+                user_avatar=str(raw_avatar) if raw_avatar is not None else None,
+            )
             return self._json(200 if ok else 409, {"ok": ok})
         if route == "/api/launch":
             return self._json(200, {"ok": session.launch()})

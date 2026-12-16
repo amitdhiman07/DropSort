@@ -1379,6 +1379,7 @@ class ToastBanner(QFrame):
         undo_cb: Optional[Callable[[], None]] = None,
         action_label: str = "Undo",
         tone: str = "auto",
+        duration_ms: int = 4500,
     ) -> None:
         self._tone = _infer_toast_tone(text, tone)
         self._msg.setText(text)
@@ -1388,7 +1389,7 @@ class ToastBanner(QFrame):
         self.apply_palette(self._palette)
         self.show()
         self.raise_()
-        self._timer.start()
+        self._timer.start(max(1200, int(duration_ms)))
 
     def _on_undo(self) -> None:
         self._timer.stop()
@@ -2524,11 +2525,9 @@ class ModernDropdown(QWidget):
         self._chevron_anim = QVariantAnimation(self, duration=160, easingCurve=QEasingCurve.Type.OutCubic)
         self._chevron_anim.valueChanged.connect(self._set_chevron_angle)
 
-        shadow = QGraphicsDropShadowEffect(self)
-        shadow.setBlurRadius(14)
-        shadow.setOffset(0, 2)
-        self._trigger_shadow = shadow
-        self.setGraphicsEffect(shadow)
+        # Paint a crisp hairline shadow edge in paintEvent rather than QGraphicsDropShadowEffect,
+        # avoiding per-dropdown offscreen CPU blur buffers that stall scrolling & tab switches on Windows.
+        self._trigger_shadow = None
         self.apply_palette(palette)
 
     # ---- QComboBox-compatible API -----------------------------------
@@ -2605,8 +2604,6 @@ class ModernDropdown(QWidget):
 
     def apply_palette(self, palette: Palette) -> None:
         self._palette = palette
-        dark = palette.name == "dark"
-        self._trigger_shadow.setColor(QColor(0, 0, 0, 75) if dark else QColor(99, 102, 241, 24))
         self._popup.apply_palette(palette)
         self.update()
 
@@ -2717,6 +2714,10 @@ class ModernDropdown(QWidget):
 
         path = QPainterPath()
         path.addRoundedRect(rect, radius, radius)
+        # Subtle bottom rim in place of expensive QGraphicsDropShadowEffect offscreen blur
+        rim_col = QColor(0, 0, 0, 55 if dark else 16)
+        p.setPen(QPen(rim_col, 1.0))
+        p.drawRoundedRect(rect.translated(0.0, 1.0), radius, radius)
         p.fillPath(path, bg)
         p.setPen(QPen(border_col, 1.3 if self._is_open else 1.0))
         p.drawPath(path)

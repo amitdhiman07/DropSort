@@ -36,8 +36,9 @@ body {
 /* Top bar */
 .top, .track { width: min(1160px, calc(100% - 2 * max(4vw, 20px))); margin-inline: auto; }
 .top { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 18px 0; }
-.brand { display: flex; align-items: center; gap: 10px; font-weight: 650; font-size: 16px; }
+.brand { display: flex; align-items: center; gap: 10px; font-weight: 650; font-size: 16px; flex-wrap: wrap; }
 .brand img { width: 28px; height: 28px; border-radius: 7px; }
+.byline { font-size: 12.5px; font-weight: 500; color: var(--muted); padding-left: 2px; }
 .where { font-size: 14px; color: var(--muted); }
 .where b { color: var(--ink); font-weight: 600; }
 .track { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; }
@@ -135,6 +136,18 @@ details { margin-top: 22px; }
 details summary { cursor: pointer; font-size: 14px; color: var(--muted); width: max-content; }
 details pre { margin: 10px 0 0; max-height: 160px; overflow: auto; padding: 12px 14px; background: var(--panel); border-radius: 10px; font: 12.5px/1.6 ui-monospace, "SF Mono", Menlo, Consolas, monospace; color: var(--ink-2); white-space: pre-wrap; }
 
+/* Profile name & avatar picker */
+.profile-box { margin-top: 18px; padding: 14px 16px; border: 1px solid var(--line); border-radius: 14px; background: var(--card); }
+.profile-box h3 { font-size: 13.5px; font-weight: 600; color: var(--muted); margin: 0 0 10px; }
+.profile-row { display: grid; gap: 10px; }
+.text-input { width: 100%; height: 42px; padding: 0 13px; border-radius: 10px; border: 1px solid var(--line); background: var(--panel); color: var(--ink); font: inherit; font-size: 15px; }
+.text-input:focus { outline: 2px solid var(--blue); border-color: transparent; background: var(--card); }
+.avatar-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+.av-btn { display: flex; flex-direction: column; align-items: center; gap: 4px; padding: 8px 4px; border-radius: 12px; border: 1.5px solid var(--line); background: var(--panel); color: var(--ink-2); font-size: 11.5px; font-weight: 500; transition: border-color .15s, background .15s, transform .12s; }
+.av-btn:hover { background: var(--card); border-color: var(--muted); transform: translateY(-1px); }
+.av-btn.on { border-color: var(--blue); background: var(--blue-soft); color: var(--ink); font-weight: 600; }
+.av-btn svg { width: 34px; height: 34px; display: block; }
+
 /* Done */
 .badge-ok { width: 48px; height: 48px; border-radius: 50%; background: var(--green); display: grid; place-items: center; margin-bottom: 22px; }
 .badge-ok::after { content: ""; width: 18px; height: 9px; border: solid #fff; border-width: 0 0 3.5px 3.5px; transform: translateY(-2px) rotate(-45deg); }
@@ -160,7 +173,7 @@ details pre { margin: 10px 0 0; max-height: 160px; overflow: auto; padding: 12px
 </head>
 <body>
 <header class="top">
-  <div class="brand"><img src="/icon.png" alt="">DropSort</div>
+  <div class="brand"><img src="/icon.png" alt="">DropSort <span class="byline">by Amit Dhiman &amp; Athul</span></div>
   <div class="where" id="where" aria-live="polite"></div>
 </header>
 <div class="track" id="track" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
@@ -222,6 +235,13 @@ details pre { margin: 10px 0 0; max-height: 160px; overflow: auto; padding: 12px
       <h1 id="h3">How should files be sorted?</h1>
       <p class="lead">You can change this at any time in Settings.</p>
       <div class="choices" id="choices" role="radiogroup" aria-labelledby="h3"></div>
+      <div class="profile-box">
+        <h3>Personalize your DropSort profile</h3>
+        <div class="profile-row">
+          <input id="profileName" class="text-input" type="text" placeholder="Your display name (e.g. Alex)" autocomplete="name">
+          <div class="avatar-grid" id="avatarChoices" role="radiogroup" aria-label="Choose avatar"></div>
+        </div>
+      </div>
       <p class="small" id="sysnote" style="margin:14px 2px 0"></p>
       <div class="actions"><button class="btn primary" data-next>Install</button><button class="btn" data-back>Back</button></div>
     </div>
@@ -315,7 +335,7 @@ details pre { margin: 10px 0 0; max-height: 160px; overflow: auto; padding: 12px
     ["HEIC", "IMG_2231.HEIC", "Photo", "Images"],
   ];
 
-  let state = null, step = null, model = null, timer = null, fails = 0;
+  let state = null, step = null, model = null, avatar = "fox", timer = null, fails = 0;
   const api = async (path, body) => {
     const o = { headers: { "X-DropSort-Token": TOKEN }, cache: "no-store" };
     if (body !== undefined) { o.method = "POST"; o.headers["Content-Type"] = "application/json"; o.body = JSON.stringify(body); }
@@ -337,7 +357,8 @@ details pre { margin: 10px 0 0; max-height: 160px; overflow: auto; padding: 12px
     const btn = document.querySelector("#s-sorting [data-next]");
     btn.disabled = true;
     try {
-      const r = await api("/api/start", { model: model ?? "", consent: $("#consent").checked });
+      const nameVal = ($("#profileName")?.value || "").trim();
+      const r = await api("/api/start", { model: model ?? "", consent: $("#consent").checked, name: nameVal, avatar: avatar });
       if (r.ok) { state.phase = "installing"; show("install"); schedule(300); }
     } catch (_) {}
     btn.disabled = false;
@@ -383,6 +404,30 @@ details pre { margin: 10px 0 0; max-height: 160px; overflow: auto; padding: 12px
     $("#sysnote").textContent = `${ram} ${ol}`.trim();
     $("#exampleRows").innerHTML = (model ? AI : RULES).map(r => fileRow(r, false)).join("");
     $("#modeLabel").textContent = model ? "AI sorting" : "Rules only";
+    const list = $("#avatarChoices");
+    if (list && state.avatars) renderAvatars();
+  }
+
+  const AV_SVGS = {
+    fox: '<circle cx="32" cy="32" r="30" fill="#FFE8D6"/><path d="M13 28 L17 11 L27 21 Z" fill="#F97316"/><path d="M51 28 L47 11 L37 21 Z" fill="#F97316"/><ellipse cx="32" cy="36" rx="18" ry="16" fill="#F97316"/><path d="M14 37 Q22 33 32 45 Q42 33 50 37 Q47 52 32 52 Q17 52 14 37 Z" fill="#FFF7ED"/><circle cx="24" cy="33" r="2.5" fill="#1D1D1F"/><circle cx="40" cy="33" r="2.5" fill="#1D1D1F"/><ellipse cx="32" cy="40.5" rx="3.2" ry="2.3" fill="#1D1D1F"/>',
+    panda: '<circle cx="32" cy="32" r="30" fill="#DCF7EA"/><circle cx="17" cy="18" r="7" fill="#27272A"/><circle cx="47" cy="18" r="7" fill="#27272A"/><ellipse cx="32" cy="36" rx="18.5" ry="16.5" fill="#FFFFFF"/><ellipse cx="24" cy="34" rx="5" ry="6" fill="#27272A"/><ellipse cx="40" cy="34" rx="5" ry="6" fill="#27272A"/><circle cx="24.5" cy="33.5" r="1.8" fill="#FFFFFF"/><circle cx="39.5" cy="33.5" r="1.8" fill="#FFFFFF"/><ellipse cx="32" cy="39.5" rx="3.2" ry="2.2" fill="#27272A"/>',
+    cat: '<circle cx="32" cy="32" r="30" fill="#DFF0FF"/><path d="M14 29 L17 12 L27 21 Z" fill="#FBBF24"/><path d="M50 29 L47 12 L37 21 Z" fill="#FBBF24"/><ellipse cx="32" cy="36" rx="18" ry="16" fill="#FCD34D"/><circle cx="24" cy="34" r="2.4" fill="#1D1D1F"/><circle cx="40" cy="34" r="2.4" fill="#1D1D1F"/><polygon points="32,41 29,37.5 35,37.5" fill="#FB7185"/>',
+    owl: '<circle cx="32" cy="32" r="30" fill="#FFF2CC"/><path d="M15 24 Q20 14 32 19 Q44 14 49 24 L47 44 Q32 53 17 44 Z" fill="#8B5CF6"/><circle cx="24" cy="31" r="6.5" fill="#FFFFFF" stroke="#4C1D95" stroke-width="2"/><circle cx="40" cy="31" r="6.5" fill="#FFFFFF" stroke="#4C1D95" stroke-width="2"/><circle cx="24" cy="31" r="2.4" fill="#1D1D1F"/><circle cx="40" cy="31" r="2.4" fill="#1D1D1F"/>',
+    bunny: '<circle cx="32" cy="32" r="30" fill="#EFE5FF"/><ellipse cx="23" cy="18" rx="5.5" ry="12" fill="#FFFFFF"/><ellipse cx="41" cy="18" rx="5.5" ry="12" fill="#FFFFFF"/><ellipse cx="32" cy="38" rx="17" ry="14.5" fill="#FFFFFF"/><circle cx="25" cy="35" r="2.4" fill="#1D1D1F"/><circle cx="39" cy="35" r="2.4" fill="#1D1D1F"/><ellipse cx="32" cy="39" rx="2.6" ry="1.9" fill="#FB7185"/>',
+    robot: '<circle cx="32" cy="32" r="30" fill="#E0F7FA"/><rect x="16" y="18" width="32" height="30" rx="10" fill="#2563EB"/><rect x="20" y="24" width="24" height="12" rx="6" fill="#0F172A"/><circle cx="26.5" cy="30" r="2.6" fill="#38BDF8"/><circle cx="37.5" cy="30" r="2.6" fill="#38BDF8"/>',
+    bear: '<circle cx="32" cy="32" r="30" fill="#FFE3DC"/><circle cx="17" cy="20" r="6.8" fill="#B45309"/><circle cx="47" cy="20" r="6.8" fill="#B45309"/><ellipse cx="32" cy="36" rx="18" ry="16" fill="#D97706"/><ellipse cx="32" cy="41.5" rx="8.5" ry="6.5" fill="#FEF3C7"/><circle cx="24" cy="33" r="2.4" fill="#1D1D1F"/><circle cx="40" cy="33" r="2.4" fill="#1D1D1F"/><ellipse cx="32" cy="39" rx="3.2" ry="2.2" fill="#451A03"/>',
+    koala: '<circle cx="32" cy="32" r="30" fill="#FCE4EC"/><circle cx="15" cy="27" r="8.5" fill="#64748B"/><circle cx="49" cy="27" r="8.5" fill="#64748B"/><ellipse cx="32" cy="36" rx="16.5" ry="15.5" fill="#94A3B8"/><circle cx="24.5" cy="33" r="2.3" fill="#1E293B"/><circle cx="39.5" cy="33" r="2.3" fill="#1E293B"/><ellipse cx="32" cy="37.5" rx="4.2" ry="5.5" fill="#1E293B"/>',
+  };
+  function renderAvatars() {
+    $("#avatarChoices").innerHTML = (state.avatars || []).map(a =>
+      `<button type="button" class="av-btn${a.id === avatar ? " on" : ""}" data-av="${esc(a.id)}" aria-pressed="${a.id === avatar}">
+        <svg viewBox="0 0 64 64" aria-hidden="true">${AV_SVGS[a.id] || AV_SVGS.fox}</svg>
+        <span>${esc(a.label)}</span></button>`
+    ).join("");
+    document.querySelectorAll("#avatarChoices .av-btn").forEach(b => b.addEventListener("click", () => {
+      avatar = b.dataset.av || "fox";
+      renderAvatars();
+    }));
   }
 
   const mmss = t => `${Math.floor(t / 60)}:${String(t % 60).padStart(2, "0")}`;

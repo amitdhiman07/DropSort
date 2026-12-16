@@ -219,15 +219,61 @@ def test_module06_settings_sections_privacy_ai_ocr_backups_health_and_shortcuts(
         assert undo_calls == []
         assert win.user_name_input.text() == "Alice"
 
-        # Creator attribution visible on web setup welcome, onboarding welcome, and workspace
+        # Creator attribution visible on web setup welcome/header, onboarding welcome, and workspace
         setup_html = (Path(__file__).resolve().parent.parent / "dropsort" / "setup_page.html").read_text(encoding="utf-8")
         assert "Amit Dhiman" in setup_html and "Athul" in setup_html
+        assert 'id="profileName"' in setup_html and 'id="avatarChoices"' in setup_html
+        assert "byline" in setup_html
+
+        # Cloned profile override & Update Now toast button triggers _apply_pending_update cleanly
+        from dropsort import installer as _inst
+        stale_cfg = DropSortConfig(watch_dirs=[str(dl)], user_name="OldCloneOwner", user_avatar="fox")
+        stale_cfg.save(cfg_file)
+        _inst.apply_installer_preferences(
+            privacy_consent=True,
+            ollama_model=None,
+            config_path=cfg_file,
+            user_name="Sam",
+            user_avatar="panda",
+        )
+        reloaded = DropSortConfig.load(cfg_file)
+        assert reloaded.user_name == "Sam" and reloaded.user_avatar == "panda"
+
+        from dropsort import setup_web as _sw
+        sess = _sw.SetupSession(tmp_path / "web_proj", no_launch=True)
+        assert sess.snapshot()["system"]["creators"] == "Amit Dhiman & Athul"
+        assert len(sess.snapshot()["avatars"]) == 8
+
         win.root_stack.setCurrentIndex(1)
-        win._apply_sidebar_collapsed_content(False)
+        app.processEvents()
+        from dropsort.updater import UpdateInfo
+        upd = UpdateInfo(
+            available=True,
+            remote_id="v9.9.9",
+            short_id="v9.9.9",
+            title="New Update",
+            summary="Fix toast",
+            download_url="https://github.com/amitdhiman07/DropSort/releases/download/v9.9.9/dropsort-update.zip",
+            source="release",
+        )
+        win.config.last_notified_update = ""
+        win._on_update_check_finished(False, upd)
+        assert win.toast.isVisible() and win.toast._undo_btn.text() == "Update now"
+        with patch.object(win, "_apply_pending_update") as mock_apply_toast:
+            win.toast._undo_btn.click()
+            mock_apply_toast.assert_called_once()
+        # Simulate restart when remote_id == last_notified_update -> pins update banner instead of dropping notification
+        win._on_update_check_finished(False, upd)
+        assert win.update_banner.isVisible()
+        with patch.object(win, "_apply_pending_update") as mock_apply_banner:
+            win.update_banner.update_now_btn.click()
+            mock_apply_banner.assert_called_once()
+
+        win._set_sidebar_collapsed(False, persist=False)
         app.processEvents()
         assert "Amit Dhiman" in win.creators_footer_lbl.text() and "Athul" in win.creators_footer_lbl.text()
         assert win.creators_footer_lbl.isVisible() is True
-        win._apply_sidebar_collapsed_content(True)
+        win._set_sidebar_collapsed(True, persist=False)
         assert win.creators_footer_lbl.isVisible() is False
         win._switch_page(0)
         from dropsort.ui.onboarding import OnboardingView

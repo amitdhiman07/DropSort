@@ -368,7 +368,11 @@ def _update_git_checkout(
 
     def git(*args: str) -> subprocess.CompletedProcess:
         return subprocess.run(
-            ["git", "-C", str(git_root), *args], capture_output=True, text=True, timeout=timeout, check=False
+            ["git", "-c", "core.fileMode=false", "-C", str(git_root), *args],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
         )
 
     try:
@@ -379,7 +383,7 @@ def _update_git_checkout(
         # published it): nothing to merge, so local edits are irrelevant. Just relaunch.
         if git("merge-base", "--is-ancestor", f"refs/tags/{tag}", "HEAD").returncode == 0:
             return True, f"Already on {tag}. Restarting to load it."
-        if git("status", "--porcelain").stdout.strip():
+        if git("status", "--porcelain", "--untracked-files=no").stdout.strip():
             return False, "Your DropSort folder has local changes, so it wasn't updated. " + manual
         if git("merge", "--ff-only", f"refs/tags/{tag}").returncode != 0:
             return False, manual
