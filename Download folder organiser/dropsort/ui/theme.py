@@ -393,6 +393,14 @@ def build_stylesheet(p: Palette) -> str:
         padding: 2px 10px;
     }}
 
+    QLabel#SidebarCredits {{
+        color: {p.text_muted};
+        font-size: 11px;
+        font-weight: 500;
+        padding: 2px 8px 0px 8px;
+        background: transparent;
+    }}
+
     QLabel#SettingTitle {{
         color: {p.text_primary};
         font-size: 13px;

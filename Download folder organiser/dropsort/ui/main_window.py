@@ -45,7 +45,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from dropsort import __app_name__, __version__
+from dropsort import __app_name__, __creators__, __version__
 from dropsort.classifier import preview_filename_route, suggest_keyword_from_filename
 from dropsort.config import DEFAULT_CATEGORY_EXTENSIONS, DropSortConfig
 from dropsort.extension_registry import evaluate_protection, get_extension_registry, resolve_extension
@@ -553,6 +553,13 @@ class DropSortMainWindow(QMainWindow):
         self.profile_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.profile_btn.clicked.connect(lambda: self._switch_page(5))
         side.addWidget(self.profile_btn)
+
+        self.creators_footer_lbl = QLabel(f"Created by {__creators__}")
+        self.creators_footer_lbl.setObjectName("SidebarCredits")
+        self.creators_footer_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.creators_footer_lbl.setToolTip(f"{__app_name__} — Created by {__creators__}")
+        self.creators_footer_lbl.setVisible(not self._sidebar_collapsed)
+        side.addWidget(self.creators_footer_lbl)
 
         shell.addWidget(self.sidebar)
 
@@ -1841,6 +1848,9 @@ class DropSortMainWindow(QMainWindow):
                 btn.setMaximumSize(16777215, 36)
                 btn.setText(f" {label}")
                 btn.setIconSize(QSize(17, 17))
+
+        if hasattr(self, "creators_footer_lbl"):
+            self.creators_footer_lbl.setVisible(not collapsed)
 
         self._refresh_folder_controls()
         self._refresh_profile_ui()

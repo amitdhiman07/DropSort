@@ -219,6 +219,24 @@ def test_module06_settings_sections_privacy_ai_ocr_backups_health_and_shortcuts(
         assert undo_calls == []
         assert win.user_name_input.text() == "Alice"
 
+        # Creator attribution visible on web setup welcome, onboarding welcome, and workspace
+        setup_html = (Path(__file__).resolve().parent.parent / "dropsort" / "setup_page.html").read_text(encoding="utf-8")
+        assert "Amit Dhiman" in setup_html and "Athul" in setup_html
+        win.root_stack.setCurrentIndex(1)
+        win._apply_sidebar_collapsed_content(False)
+        app.processEvents()
+        assert "Amit Dhiman" in win.creators_footer_lbl.text() and "Athul" in win.creators_footer_lbl.text()
+        assert win.creators_footer_lbl.isVisible() is True
+        win._apply_sidebar_collapsed_content(True)
+        assert win.creators_footer_lbl.isVisible() is False
+        win._switch_page(0)
+        from dropsort.ui.onboarding import OnboardingView
+        ob = OnboardingView(win.palette, [str(dl)])
+        assert "Amit Dhiman" in ob.creators_lbl.text() and "Athul" in ob.creators_lbl.text()
+        ob.stop_background()
+        ob.close()
+
+        win.user_name_input.blockSignals(True)
         win._quitting = True
         win.close()
         app.processEvents()

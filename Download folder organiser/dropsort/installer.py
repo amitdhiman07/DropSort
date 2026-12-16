@@ -19,7 +19,7 @@ import urllib.request
 from pathlib import Path
 from typing import Callable, List, Optional, Tuple
 
-from dropsort import __app_name__, __version__
+from dropsort import __app_name__, __creators__, __version__
 from dropsort.config import DropSortConfig
 from dropsort.platform_utils import get_os_name
 
@@ -735,6 +735,7 @@ def run_installer(
 
     print()
     print(ansi.bold(f"  {__app_name__} Installer  v{__version__}"))
+    print(ansi.dim(f"  Created by {__creators__}"))
     print(ansi.dim(f"  {_platform_summary()}"))
     print()
 

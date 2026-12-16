@@ -2,3 +2,4 @@
 
 __version__ = "2.5.6"
 __app_name__ = "DropSort"
+__creators__ = "Amit Dhiman & Athul"

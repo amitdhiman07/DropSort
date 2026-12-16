@@ -17,7 +17,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from dropsort import __app_name__, __version__
+from dropsort import __app_name__, __creators__, __version__
 from dropsort.extension_registry import get_extension_registry
 from dropsort.ui.avatars import AVATAR_SPECS, render_cartoon_avatar_icon
 from dropsort.ui.shortcuts import SHORTCUT_DESCRIPTIONS, shortcut_label, shortcuts_summary
@@ -930,11 +930,15 @@ def build_settings_page(win: DropSortMainWindow) -> QWidget:
     upd_h.addWidget(win.check_updates_btn)
     upd_h.addWidget(win.install_update_btn)
     upd_h.addWidget(win.sw_auto_updates)
-    _add_row(11, sec11_rows, "Software update", "Check for new versions and install them in place. Each check is counted anonymously so we know how many people use DropSort; no files, names, or paths are sent.", upd_ctrl, "update github check now privacy anonymous count")
+    _add_row(11, sec11_rows, "Software update", "Check for new versions and install them in place.", upd_ctrl, "update github check now")
 
     ver_lbl = QLabel(f"{__app_name__} v{__version__} • Local-First Privacy Architecture")
     ver_lbl.setObjectName("SettingDesc")
-    _add_row(11, sec11_rows, "Version", "No tracking, no cloud uploads, and every file move can be undone.", ver_lbl, "about version license", is_last=True)
+    _add_row(11, sec11_rows, "Version", "No tracking, no cloud uploads, and every file move can be undone.", ver_lbl, "about version license")
+
+    creators_lbl = QLabel(__creators__)
+    creators_lbl.setObjectName("SettingTitle")
+    _add_row(11, sec11_rows, "Created by", "Designed and built locally with focus on privacy and safety.", creators_lbl, "creators authors credits amit dhiman athul", is_last=True)
 
     win._switches.append(win.sw_auto_updates)
     win.settings_stack.addWidget(_build_section_scroll(sec11_rows))

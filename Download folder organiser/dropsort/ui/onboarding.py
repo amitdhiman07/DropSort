@@ -41,7 +41,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from dropsort import __app_name__
+from dropsort import __app_name__, __creators__
 from dropsort.platform_utils import get_os_name, get_suggested_watch_folders
 from dropsort.ui.animations import AnimatedStackedWidget
 from dropsort.ui.avatars import (
@@ -648,6 +648,11 @@ class OnboardingView(QWidget):
         self.skip_btn.clicked.connect(self._on_skip_setup)
         lay.addWidget(self.skip_btn, alignment=Qt.AlignmentFlag.AlignCenter)
 
+        lay.addSpacing(6)
+        self.creators_lbl = QLabel(f"Created by {__creators__}")
+        self.creators_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lay.addWidget(self.creators_lbl, alignment=Qt.AlignmentFlag.AlignCenter)
+
         self._sync_consent_state()
         return page
 
@@ -1038,6 +1043,10 @@ class OnboardingView(QWidget):
         self.consent_hint_lbl.setStyleSheet(
             f"color: {palette.text_muted}; font-size: 12px;"
         )
+        if hasattr(self, "creators_lbl"):
+            self.creators_lbl.setStyleSheet(
+                f"color: {palette.text_muted}; font-size: 12px; font-weight: 500; background: transparent;"
+            )
         pill_cta = (
             f"QPushButton {{ background-color: {palette.accent}; color: {palette.accent_text_on}; "
             "border: none; border-radius: 22px; font-size: 14px; font-weight: 600; } "
