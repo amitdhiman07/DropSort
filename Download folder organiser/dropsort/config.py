@@ -292,6 +292,9 @@ class DropSortConfig:
     restoration_protection_mode: str = "until_manual"  # "until_manual" | "1h" | "24h" | "permanent" | "none"
     history_retention_limit: int = 0  # 0 = Unlimited local history
     organization_mode: str = "smart_review"  # "automatic", "smart_review", "manual"
+    analytics_active_tab: int = 0
+    analytics_period_days: int = 14
+    report_presets: Dict[str, Dict[str, object]] = field(default_factory=dict)
     folder_organization_modes: Dict[str, str] = field(default_factory=dict)
     ignore_filenames: List[str] = field(default_factory=list)
     temporary_ignores: Dict[str, float] = field(default_factory=dict)

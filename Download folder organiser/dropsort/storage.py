@@ -82,6 +82,14 @@ class MoveRecord:
     restore_status: str = ""
     restore_error: str = ""
     previous_operation_id: Optional[int] = None
+    execution_mode: str = "automatic"
+    rule_name: str = ""
+    ai_decision: str = ""
+    ai_response_ms: int = 0
+    ocr_used: bool = False
+    terminal_status: str = "success"
+    error_code: str = ""
+    error_detail: str = ""
 
 
 class HistoryStore:
@@ -147,9 +155,32 @@ class HistoryStore:
                 ("restore_status", "TEXT NOT NULL DEFAULT ''"),
                 ("restore_error", "TEXT NOT NULL DEFAULT ''"),
                 ("previous_operation_id", "INTEGER"),
+                ("execution_mode", "TEXT NOT NULL DEFAULT 'automatic'"),
+                ("rule_name", "TEXT NOT NULL DEFAULT ''"),
+                ("ai_decision", "TEXT NOT NULL DEFAULT ''"),
+                ("ai_response_ms", "INTEGER NOT NULL DEFAULT 0"),
+                ("ocr_used", "INTEGER NOT NULL DEFAULT 0"),
+                ("terminal_status", "TEXT NOT NULL DEFAULT 'success'"),
+                ("error_code", "TEXT NOT NULL DEFAULT ''"),
+                ("error_detail", "TEXT NOT NULL DEFAULT ''"),
             ):
                 if col_name not in cols:
                     self._conn.execute(f"ALTER TABLE move_history ADD COLUMN {col_name} {col_def}")
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS report_history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    template TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    period_label TEXT NOT NULL DEFAULT '',
+                    folder_scope TEXT NOT NULL DEFAULT 'All folders',
+                    fmt TEXT NOT NULL,
+                    output_path TEXT NOT NULL,
+                    include_paths INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
             self._conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS batch_operations (
@@ -313,6 +344,14 @@ class HistoryStore:
         content_text: str = "",
         operation_type: str = "move",
         previous_operation_id: Optional[int] = None,
+        execution_mode: str = "automatic",
+        rule_name: str = "",
+        ai_decision: str = "",
+        ai_response_ms: int = 0,
+        ocr_used: bool = False,
+        terminal_status: str = "success",
+        error_code: str = "",
+        error_detail: str = "",
     ) -> MoveRecord:
         now_iso = datetime.now(timezone.utc).isoformat()
         root_str = str(source_root or original_path.parent)
@@ -327,8 +366,9 @@ class HistoryStore:
                 INSERT INTO move_history (
                     filename, original_path, dest_path, source_root, category, subcategory,
                     method, confidence, reason, file_size, file_hash, created_at, undone, batch_id,
-                    operation_type, previous_operation_id
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
+                    operation_type, previous_operation_id, execution_mode, rule_name,
+                    ai_decision, ai_response_ms, ocr_used, terminal_status, error_code, error_detail
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     filename,
@@ -346,6 +386,14 @@ class HistoryStore:
                     batch_id,
                     operation_type,
                     previous_operation_id,
+                    execution_mode,
+                    rule_name,
+                    ai_decision,
+                    ai_response_ms,
+                    1 if ocr_used else 0,
+                    terminal_status,
+                    error_code,
+                    error_detail,
                 ),
             )
             row_id = int(cursor.lastrowid)
@@ -370,6 +418,83 @@ class HistoryStore:
             batch_id=batch_id,
             operation_type=operation_type,
             previous_operation_id=previous_operation_id,
+            execution_mode=execution_mode,
+            rule_name=rule_name,
+            ai_decision=ai_decision,
+            ai_response_ms=ai_response_ms,
+            ocr_used=ocr_used,
+            terminal_status=terminal_status,
+            error_code=error_code,
+            error_detail=error_detail,
+        )
+
+    def record_failed_operation(
+        self,
+        filename: str,
+        original_path: Path,
+        error_code: str,
+        error_detail: str,
+        source_root: Optional[Path] = None,
+        batch_id: str = "",
+        execution_mode: str = "automatic",
+        category: str = "",
+        method: str = "",
+    ) -> MoveRecord:
+        """Persist a terminal failure without counting it as a successful organization event."""
+        now_iso = datetime.now(timezone.utc).isoformat()
+        root_str = str(source_root or original_path.parent)
+        try:
+            fsize = int(original_path.stat().st_size) if original_path.exists() else 0
+        except OSError:
+            fsize = 0
+        with self._lock:
+            cursor = self._conn.execute(
+                """
+                INSERT INTO move_history (
+                    filename, original_path, dest_path, source_root, category, subcategory,
+                    method, confidence, reason, file_size, file_hash, created_at, undone, batch_id,
+                    operation_type, execution_mode, terminal_status, error_code, error_detail, restore_status
+                ) VALUES (?, ?, ?, ?, ?, NULL, ?, 0.0, ?, ?, '', ?, 0, ?, 'move', ?, 'failed', ?, ?, 'error')
+                """,
+                (
+                    filename,
+                    str(original_path),
+                    str(original_path),
+                    root_str,
+                    category or "Unclassified",
+                    method or "error",
+                    error_detail,
+                    fsize,
+                    now_iso,
+                    batch_id,
+                    execution_mode,
+                    error_code,
+                    error_detail,
+                ),
+            )
+            row_id = int(cursor.lastrowid)
+            self._conn.commit()
+        return MoveRecord(
+            id=row_id,
+            filename=filename,
+            original_path=str(original_path),
+            dest_path=str(original_path),
+            source_root=root_str,
+            category=category or "Unclassified",
+            subcategory=None,
+            method=method or "error",
+            confidence=0.0,
+            reason=error_detail,
+            file_size=fsize,
+            file_hash="",
+            created_at=now_iso,
+            undone=False,
+            batch_id=batch_id,
+            execution_mode=execution_mode,
+            terminal_status="failed",
+            error_code=error_code,
+            error_detail=error_detail,
+            restore_status="error",
         )
 
     @staticmethod
@@ -403,6 +528,14 @@ class HistoryStore:
             restore_status=str(row["restore_status"]) if "restore_status" in keys else "",
             restore_error=str(row["restore_error"]) if "restore_error" in keys else "",
             previous_operation_id=row["previous_operation_id"] if "previous_operation_id" in keys else None,
+            execution_mode=str(row["execution_mode"]) if "execution_mode" in keys else "automatic",
+            rule_name=str(row["rule_name"]) if "rule_name" in keys else "",
+            ai_decision=str(row["ai_decision"]) if "ai_decision" in keys else "",
+            ai_response_ms=int(row["ai_response_ms"]) if "ai_response_ms" in keys else 0,
+            ocr_used=bool(row["ocr_used"]) if "ocr_used" in keys else False,
+            terminal_status=str(row["terminal_status"]) if "terminal_status" in keys else "success",
+            error_code=str(row["error_code"]) if "error_code" in keys else "",
+            error_detail=str(row["error_detail"]) if "error_detail" in keys else "",
         )
 
     def get_latest(
@@ -1124,10 +1257,8 @@ class HistoryStore:
 
     def get_analytics_summary(self, source_root: str = "", days: int = 14) -> Dict[str, object]:
         """Compute detailed category, storage, PDF topic, method, folder, and daily analytics."""
-        from datetime import timedelta
-
-        clauses = ["undone = 0"]
-        all_clauses: List[str] = []
+        clauses = ["undone = 0", "COALESCE(terminal_status, 'success') = 'success'"]
+        all_clauses: List[str] = ["COALESCE(terminal_status, 'success') = 'success'"]
         params: List[object] = []
         if source_root and source_root != "All":
             clauses.append("(source_root = ? OR original_path LIKE ?)")
@@ -1151,7 +1282,7 @@ class HistoryStore:
             ).fetchone()
 
             restored_row = self._conn.execute(
-                f"SELECT COUNT(*) AS cnt FROM move_history {where_all} {'AND' if where_all else 'WHERE'} undone = 1",
+                f"SELECT COUNT(*) AS cnt FROM move_history {where_all} {'AND' if where_all else 'WHERE'} undone = 1 AND COALESCE(restore_status, '') NOT IN ('superseded', 'trashed')",
                 tuple(params),
             ).fetchone()
 
@@ -1255,6 +1386,495 @@ class HistoryStore:
             ],
             "daily_series": daily_series,
         }
+
+    @staticmethod
+    def _to_local_dt(raw_iso: str) -> Optional[datetime]:
+        try:
+            dt = datetime.fromisoformat(raw_iso)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.astimezone()
+        except Exception:
+            return None
+
+    def get_module04_analytics(
+        self,
+        source_root: str = "",
+        days: int = 14,
+        start_date: Optional[str] = None,
+        end_date: Optional[str] = None,
+        category: str = "",
+        mode_filter: str = "",
+        method_filter: str = "",
+        watch_dirs: Optional[List[str]] = None,
+    ) -> Dict[str, object]:
+        """Accurate Module 04 metrics spanning Overview, Storage & Files, Automation, AI/OCR & Undo."""
+        clauses: List[str] = ["COALESCE(restore_status, '') != 'superseded'"]
+        params: List[object] = []
+        if source_root and source_root != "All":
+            clauses.append("(source_root = ? OR original_path LIKE ?)")
+            params.extend([source_root, f"{source_root}%"])
+        if category and category != "All":
+            clauses.append("category = ?")
+            params.append(category)
+        if mode_filter and mode_filter != "All":
+            clauses.append("execution_mode = ?")
+            params.append(mode_filter)
+        if method_filter and method_filter != "All":
+            clauses.append("method = ?")
+            params.append(method_filter)
+
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._lock:
+            if self._closed:
+                return {}
+            all_rows = self._conn.execute(
+                f"SELECT * FROM move_history {where_sql} ORDER BY id DESC",
+                tuple(params),
+            ).fetchall()
+            batch_rows = self._conn.execute(
+                "SELECT * FROM batch_operations ORDER BY created_at DESC"
+            ).fetchall()
+
+        records = [self._row_to_record(r) for r in all_rows]
+        local_tz = datetime.now().astimezone().tzinfo
+        today_local = datetime.now().astimezone().date()
+
+        if start_date and end_date:
+            try:
+                p_start = datetime.fromisoformat(start_date).date()
+                p_end = datetime.fromisoformat(end_date).date()
+            except ValueError:
+                p_end = today_local
+                p_start = p_end - timedelta(days=max(1, days) - 1)
+        elif days == 1:
+            p_start = today_local
+            p_end = today_local
+        elif days == -1:  # Yesterday
+            p_start = today_local - timedelta(days=1)
+            p_end = p_start
+        elif days > 0:
+            p_end = today_local
+            p_start = p_end - timedelta(days=days - 1)
+        else:
+            # All time
+            dates = [dt.date() for dt in (self._to_local_dt(r.created_at) for r in records) if dt is not None]
+            p_end = today_local
+            p_start = min(dates) if dates else (today_local - timedelta(days=13))
+
+        span_days = max(1, (p_end - p_start).days + 1)
+        prev_end = p_start - timedelta(days=1)
+        prev_start = prev_end - timedelta(days=span_days - 1)
+
+        def _period_stats(d_start, d_end):
+            period_recs = []
+            for rec in records:
+                dt = self._to_local_dt(rec.created_at)
+                if dt is not None and d_start <= dt.date() <= d_end:
+                    period_recs.append((rec, dt))
+            org_events = [
+                (rec, dt)
+                for rec, dt in period_recs
+                if rec.terminal_status == "success" and rec.operation_type not in ("rename", "trash")
+            ]
+            failed_events = [
+                rec for rec, _dt in period_recs if rec.terminal_status == "failed"
+            ]
+            files_org = len(org_events)
+            uniq_keys = {
+                f"{os.path.normcase(rec.original_path)}|{rec.file_hash or rec.file_size}"
+                for rec, _dt in org_events
+            }
+            data_moved = sum(max(0, rec.file_size) for rec, _dt in org_events if rec.operation_type != "rename")
+            auto_cnt = sum(1 for rec, _dt in org_events if rec.execution_mode == "automatic")
+            manual_cnt = files_org - auto_cnt
+            fail_cnt = len(failed_events)
+            denom = files_org + fail_cnt
+            auto_rate = (auto_cnt / float(files_org) * 100.0) if files_org > 0 else None
+            succ_rate = (files_org / float(denom) * 100.0) if denom > 0 else None
+            return {
+                "org_events": org_events,
+                "failed_events": failed_events,
+                "files_organized": files_org,
+                "unique_files": len(uniq_keys),
+                "data_moved_bytes": data_moved,
+                "automatic": auto_cnt,
+                "manual": manual_cnt,
+                "failed": fail_cnt,
+                "automation_rate": auto_rate,
+                "success_rate": succ_rate,
+            }
+
+        cur_stats = _period_stats(p_start, p_end)
+        prev_stats = _period_stats(prev_start, prev_end) if days != 0 else {
+            "files_organized": 0, "data_moved_bytes": 0, "automation_rate": None, "success_rate": None
+        }
+
+        # Stacked daily activity chart & heatmap
+        chart_days = min(span_days, 90)
+        c_start = p_end - timedelta(days=chart_days - 1)
+        stacked_map: Dict[str, List[int]] = {}
+        for i in range(chart_days):
+            d = c_start + timedelta(days=i)
+            stacked_map[d.isoformat()] = [0, 0, 0]  # auto, manual, bytes
+        for rec, dt in cur_stats["org_events"]:
+            key = dt.date().isoformat()
+            if key in stacked_map:
+                if rec.execution_mode == "automatic":
+                    stacked_map[key][0] += 1
+                else:
+                    stacked_map[key][1] += 1
+                stacked_map[key][2] += max(0, rec.file_size)
+
+        daily_stacked = []
+        daily_series = []
+        for i in range(chart_days):
+            d = c_start + timedelta(days=i)
+            a_c, m_c, b_s = stacked_map[d.isoformat()]
+            lbl = d.strftime("%b %d")
+            daily_stacked.append((lbl, d.isoformat(), a_c, m_c, b_s))
+            daily_series.append((lbl, a_c + m_c, b_s))
+
+        # 98-day (14x7) activity heatmap
+        hm_start = today_local - timedelta(days=97)
+        hm_counts: Dict[str, int] = {(hm_start + timedelta(days=i)).isoformat(): 0 for i in range(98)}
+        for rec in records:
+            if rec.terminal_status != "success" or rec.operation_type in ("rename", "trash"):
+                continue
+            dt = self._to_local_dt(rec.created_at)
+            if dt is not None:
+                k = dt.date().isoformat()
+                if k in hm_counts:
+                    hm_counts[k] += 1
+        heatmap_98d = [(k, hm_counts[k]) for k in sorted(hm_counts.keys())]
+
+        # Category, Method, PDF Topics, Rule & Failure breakdowns on period events
+        cat_agg: Dict[str, Tuple[int, int]] = {}
+        pdf_agg: Dict[str, Tuple[int, int]] = {}
+        meth_agg: Dict[str, Tuple[int, int]] = {}
+        rule_agg: Dict[str, Tuple[int, int, str]] = {}  # rule -> (matches, corrections, last_used)
+        fail_agg: Dict[str, int] = {}
+
+        ai_assisted = 0
+        ai_primary = 0
+        ai_accepted = 0
+        ai_corrected = 0
+        ai_rejected = 0
+        ai_pending = 0
+        ai_fallback = 0
+        ai_ms_list: List[int] = []
+        ocr_uses = 0
+        ocr_success = 0
+        conf_vals: List[float] = []
+
+        for rec, _dt in cur_stats["org_events"]:
+            c_cnt, c_b = cat_agg.get(rec.category, (0, 0))
+            cat_agg[rec.category] = (c_cnt + 1, c_b + max(0, rec.file_size))
+            if rec.category == "PDFs":
+                sub = rec.subcategory or "General"
+                p_cnt, p_b = pdf_agg.get(sub, (0, 0))
+                pdf_agg[sub] = (p_cnt + 1, p_b + max(0, rec.file_size))
+            m_cnt, m_b = meth_agg.get(rec.method, (0, 0))
+            meth_agg[rec.method] = (m_cnt + 1, m_b + max(0, rec.file_size))
+
+            rkey = rec.rule_name or rec.method
+            rm, rc, rts = rule_agg.get(rkey, (0, 0, rec.created_at))
+            corr_inc = 1 if rec.ai_decision == "corrected" else 0
+            rule_agg[rkey] = (rm + 1, rc + corr_inc, max(rts, rec.created_at))
+
+            if rec.confidence > 0:
+                conf_vals.append(rec.confidence)
+            if rec.method.startswith("ollama") or rec.ai_decision:
+                ai_assisted += 1
+                if rec.method.startswith("ollama"):
+                    ai_primary += 1
+                if rec.ai_response_ms > 0:
+                    ai_ms_list.append(rec.ai_response_ms)
+                if rec.ai_decision == "accepted":
+                    ai_accepted += 1
+                elif rec.ai_decision == "corrected":
+                    ai_corrected += 1
+                elif rec.ai_decision == "rejected":
+                    ai_rejected += 1
+                elif rec.ai_decision == "pending":
+                    ai_pending += 1
+            if rec.method == "fallback":
+                ai_fallback += 1
+            if rec.ocr_used or "ocr" in rec.method:
+                ocr_uses += 1
+                ocr_success += 1
+
+        for frec in cur_stats["failed_events"]:
+            ek = frec.error_code or "other"
+            fail_agg[ek] = fail_agg.get(ek, 0) + 1
+            if frec.ocr_used or "ocr" in frec.method:
+                ocr_uses += 1
+
+        decided_ai = ai_accepted + ai_corrected + ai_rejected
+        ai_acceptance_rate = (ai_accepted / float(decided_ai) * 100.0) if decided_ai > 0 else None
+
+        # Current verified inventory (deduplicated across overlapping watched folders + missing files excluded)
+        seen_dest_paths: set = set()
+        inv_records: List[MoveRecord] = []
+        for rec in records:
+            if rec.undone or rec.terminal_status != "success" or rec.operation_type == "trash":
+                continue
+            norm_dest = os.path.normcase(os.path.normpath(rec.dest_path))
+            if norm_dest in seen_dest_paths:
+                continue
+            seen_dest_paths.add(norm_dest)
+            p_dest = Path(rec.dest_path)
+            if not p_dest.exists():
+                continue
+            try:
+                actual_sz = int(p_dest.stat().st_size)
+                rec.file_size = actual_sz
+            except OSError:
+                pass
+            inv_records.append(rec)
+
+        inv_cat_agg: Dict[str, Tuple[int, int]] = {}
+        size_buckets_map = {
+            "< 1 MB": [0, 0],
+            "1 – <10 MB": [0, 0],
+            "10 – <100 MB": [0, 0],
+            "100 MB – <1 GB": [0, 0],
+            "1 GB+": [0, 0],
+        }
+        watched_list = [Path(w).expanduser() for w in (watch_dirs or [])]
+        # Prefer most specific (longest) watch_dir when watched folders overlap (ANV-26)
+        watched_sorted = sorted(watched_list, key=lambda p: len(p.parts), reverse=True)
+        inv_folder_agg: Dict[str, Tuple[int, int]] = {}
+
+        for rec in inv_records:
+            sz = max(0, rec.file_size)
+            c_cnt, c_b = inv_cat_agg.get(rec.category, (0, 0))
+            inv_cat_agg[rec.category] = (c_cnt + 1, c_b + sz)
+
+            if sz < 1024 * 1024:
+                bkey = "< 1 MB"
+            elif sz < 10 * 1024 * 1024:
+                bkey = "1 – <10 MB"
+            elif sz < 100 * 1024 * 1024:
+                bkey = "10 – <100 MB"
+            elif sz < 1024 * 1024 * 1024:
+                bkey = "100 MB – <1 GB"
+            else:
+                bkey = "1 GB+"
+            size_buckets_map[bkey][0] += 1
+            size_buckets_map[bkey][1] += sz
+
+            assigned_root = rec.source_root or str(Path(rec.dest_path).parent)
+            if watched_sorted:
+                dest_p = Path(rec.dest_path)
+                for w in watched_sorted:
+                    try:
+                        w_res = w.resolve(strict=False)
+                        d_res = dest_p.resolve(strict=False)
+                        if d_res == w_res or w_res in d_res.parents:
+                            assigned_root = str(w)
+                            break
+                    except OSError:
+                        pass
+            f_cnt, f_b = inv_folder_agg.get(assigned_root, (0, 0))
+            inv_folder_agg[assigned_root] = (f_cnt + 1, f_b + sz)
+
+        dup_groups = self.get_duplicate_groups(source_root=source_root)
+        dup_redundant = sum(max(0, len(g) - 1) for g in dup_groups)
+        dup_reclaim = sum(sum(max(0, r.file_size) for r in g[1:]) for g in dup_groups)
+
+        # Restoration & Undo statistics
+        restored_period = [
+            rec for rec in records
+            if rec.undone
+            and rec.operation_type != "trash"
+            and rec.restore_status != "trashed"
+            and (lambda dt: dt is not None and p_start <= dt.date() <= p_end)(self._to_local_dt(rec.restored_at or rec.created_at))
+        ]
+        restored_alt = sum(
+            1 for rec in restored_period
+            if rec.restored_path and os.path.normcase(rec.restored_path) != os.path.normcase(rec.original_path)
+        )
+        rest_failures = sum(
+            1 for rec in records
+            if rec.restore_status in ("conflict", "missing", "error", "blocked")
+        )
+        rest_req_total = len(restored_period) + rest_failures
+        rest_success_rate = (len(restored_period) / float(rest_req_total) * 100.0) if rest_req_total > 0 else None
+        undo_batches_cnt = sum(1 for b in batch_rows if int(b["restored_count"] or 0) > 0)
+
+        inv_sorted = sorted(inv_records, key=lambda r: (-max(0, r.file_size), -r.id))
+        by_cat_period = sorted(
+            [(k, v[0], v[1]) for k, v in cat_agg.items()],
+            key=lambda x: (-x[1], -x[2]),
+        )
+        by_cat_inv = sorted(
+            [(k, v[0], v[1]) for k, v in inv_cat_agg.items()],
+            key=lambda x: (-x[2], -x[1]),
+        )
+
+        # Evidence-based Smart Insights (no speculation or auto-delete)
+        insights: List[Dict[str, str]] = []
+        if by_cat_period:
+            top_data_cat = max(by_cat_period, key=lambda x: x[2])
+            if top_data_cat[2] > 0 and cur_stats["data_moved_bytes"] > 0:
+                insights.append({
+                    "tone": "amber",
+                    "title": f"{top_data_cat[0]} account for most data moved",
+                    "detail": f"{top_data_cat[1]} file(s) moved in selected period",
+                    "action": "storage",
+                })
+        if cur_stats["failed"] > 0:
+            insights.append({
+                "tone": "red",
+                "title": f"{cur_stats['failed']} file operation(s) failed",
+                "detail": "View terminal failures in History or Automation",
+                "action": "history_issues",
+            })
+        if len(restored_period) > 0:
+            insights.append({
+                "tone": "purple",
+                "title": f"{len(restored_period)} file restoration(s) completed",
+                "detail": f"{restored_alt} placed safely at renamed/alternate location" if restored_alt else "Restored to original locations",
+                "action": "history_restored",
+            })
+        if dup_redundant > 0:
+            insights.append({
+                "tone": "teal",
+                "title": f"{dup_redundant} duplicate copy group member(s) detected",
+                "detail": "Open Duplicate Radar to review before cleaning",
+                "action": "duplicates",
+            })
+
+        return {
+            # Legacy keys preserved seamlessly
+            "total_sorted": cur_stats["files_organized"],
+            "total_bytes": sum(max(0, r.file_size) for r in inv_records),
+            "avg_confidence": (sum(conf_vals) / len(conf_vals)) if conf_vals else 0.0,
+            "total_restored": len(restored_period),
+            "by_category": by_cat_period,
+            "by_pdf_subcategory": sorted([(k, v[0], v[1]) for k, v in pdf_agg.items()], key=lambda x: (-x[1], -x[2])),
+            "by_method": sorted([(k, v[0]) for k, v in meth_agg.items()], key=lambda x: -x[1]),
+            "by_folder": sorted([(k, v[0], v[1]) for k, v in inv_folder_agg.items()], key=lambda x: (-x[2], -x[1])),
+            "largest_files": [
+                (
+                    r.filename,
+                    f"{r.category} / {r.subcategory}" if r.subcategory else r.category,
+                    r.file_size,
+                    r.dest_path,
+                )
+                for r in inv_sorted[:15]
+            ],
+            "daily_series": daily_series,
+            # Rich Module 04 payload
+            "period_start": p_start.isoformat(),
+            "period_end": p_end.isoformat(),
+            "period_incomplete_today": (p_end == today_local),
+            "files_organized": cur_stats["files_organized"],
+            "unique_files_organized": cur_stats["unique_files"],
+            "data_moved_bytes": cur_stats["data_moved_bytes"],
+            "automatic_count": cur_stats["automatic"],
+            "manual_count": cur_stats["manual"],
+            "failed_count": cur_stats["failed"],
+            "automation_rate": cur_stats["automation_rate"],
+            "success_rate": cur_stats["success_rate"],
+            "prev_period": {
+                "files_organized": prev_stats["files_organized"],
+                "data_moved_bytes": prev_stats["data_moved_bytes"],
+                "automation_rate": prev_stats["automation_rate"],
+                "success_rate": prev_stats["success_rate"],
+            },
+            "daily_stacked": daily_stacked,
+            "heatmap_98d": heatmap_98d,
+            "inventory": {
+                "managed_files": len(inv_records),
+                "storage_footprint_bytes": sum(max(0, r.file_size) for r in inv_records),
+                "by_category": by_cat_inv,
+                "by_folder": sorted([(k, v[0], v[1]) for k, v in inv_folder_agg.items()], key=lambda x: (-x[2], -x[1])),
+                "size_buckets": [(lbl, size_buckets_map[lbl][0], size_buckets_map[lbl][1]) for lbl in size_buckets_map],
+                "duplicate_groups": len(dup_groups),
+                "duplicate_redundant": dup_redundant,
+                "duplicate_reclaim_bytes": dup_reclaim,
+                "last_verified_at": datetime.now().astimezone().strftime("%I:%M %p").lstrip("0"),
+            },
+            "rule_performance": sorted([(k, v[0], v[1], v[2]) for k, v in rule_agg.items()], key=lambda x: -x[1]),
+            "failure_reasons": sorted(fail_agg.items(), key=lambda x: -x[1]),
+            "undo_stats": {
+                "undo_batches": undo_batches_cnt,
+                "files_restored": len(restored_period),
+                "exact_restores": len(restored_period) - restored_alt,
+                "alt_restores": restored_alt,
+                "failures": rest_failures,
+                "requests": rest_req_total,
+                "restoration_success_rate": rest_success_rate,
+            },
+            "method_details": sorted([(k, v[0], v[1]) for k, v in meth_agg.items()], key=lambda x: -x[1]),
+            "ai_stats": {
+                "assisted_events": ai_assisted,
+                "primary_ai_events": ai_primary,
+                "accepted_unchanged": ai_accepted,
+                "corrected": ai_corrected,
+                "rejected": ai_rejected,
+                "pending_review": ai_pending,
+                "decided_count": decided_ai,
+                "acceptance_rate": ai_acceptance_rate,
+                "avg_response_ms": int(round(sum(ai_ms_list) / len(ai_ms_list))) if ai_ms_list else 0,
+                "fallback_events": ai_fallback,
+            },
+            "ocr_stats": {
+                "uses": ocr_uses,
+                "successes": ocr_success,
+                "failures": max(0, ocr_uses - ocr_success),
+            },
+            "smart_insights": insights,
+            "has_any_history": len(records) > 0,
+            "last_tz": str(local_tz or "Local"),
+        }
+
+    def record_report(
+        self,
+        template: str,
+        title: str,
+        period_label: str,
+        folder_scope: str,
+        fmt: str,
+        output_path: Path,
+        include_paths: bool = False,
+    ) -> int:
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                INSERT INTO report_history (
+                    template, title, period_label, folder_scope, fmt, output_path, include_paths, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (template, title, period_label, folder_scope, fmt, str(output_path), 1 if include_paths else 0, now_iso),
+            )
+            self._conn.commit()
+            return int(cur.lastrowid)
+
+    def list_reports(self, limit: int = 25) -> List[Dict[str, object]]:
+        with self._lock:
+            if self._closed:
+                return []
+            rows = self._conn.execute(
+                "SELECT * FROM report_history ORDER BY id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        out: List[Dict[str, object]] = []
+        for r in rows:
+            item = dict(r)
+            item["exists"] = Path(str(item["output_path"])).exists()
+            out.append(item)
+        return out
+
+    def remove_report_entry(self, report_id: int) -> bool:
+        """Delete report history entry without deleting the exported file on disk."""
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM report_history WHERE id = ?", (report_id,))
+            self._conn.commit()
+            return bool(cur.rowcount)
 
     def get_duplicate_groups(self, source_root: str = "") -> List[List[MoveRecord]]:
         """Return groups of active MoveRecords sharing identical non-empty SHA-256 hashes."""

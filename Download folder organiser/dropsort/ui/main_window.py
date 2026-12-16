@@ -595,7 +595,21 @@ class DropSortMainWindow(QMainWindow):
             on_reveal=reveal_in_file_manager,
             on_export_notice=lambda m: self._show_toast(m),
             on_open_duplicates=self._review_global_duplicates,
+            on_open_ai_settings=lambda: self._switch_page(5),
+            on_open_rules=lambda: self._switch_page(4),
+            on_organize_now=self._organize_now,
+            on_record_report=self._record_analytics_report,
+            on_remove_report=self._remove_analytics_report,
         )
+        saved_tab = int(getattr(self.config, "analytics_active_tab", 0))
+        self.analytics_page.set_active_tab(saved_tab, emit_signal=False)
+        saved_days = int(getattr(self.config, "analytics_period_days", 14))
+        p_idx = self.analytics_page.period_combo.findData(saved_days)
+        if p_idx >= 0:
+            self.analytics_page.period_combo.setCurrentIndex(p_idx)
+        self.analytics_page.tab_changed.connect(self._on_analytics_tab_changed)
+        self.analytics_page.filters_changed.connect(self._on_analytics_filters_changed)
+        self.analytics_page.drill_requested.connect(self._on_analytics_drill)
         self.pages.addWidget(self.analytics_page)
         self.pages.addWidget(build_rules_page(self))
         self.pages.addWidget(build_settings_page(self))
@@ -2251,6 +2265,12 @@ class DropSortMainWindow(QMainWindow):
             plan.dest_path = unique_destination_path(target_dir, chosen_name)
             plan.status = "ready"
             plan.approved = True
+            if plan.classification.method.startswith("ollama"):
+                changed = (
+                    dlg.selected_category != orig_cat
+                    or (dlg.selected_subcategory or "") != (orig_sub or "")
+                )
+                plan.ai_decision = "corrected" if changed else "accepted"
             plan.plan_signature = compute_plan_signature(plan)
             if dlg.create_rule and (dlg.selected_category != orig_cat or dlg.selected_subcategory != orig_sub):
                 kw = suggest_keyword_from_filename(plan.source_path.stem)
@@ -2277,6 +2297,12 @@ class DropSortMainWindow(QMainWindow):
         if dlg.choice == "keep_both":
             plan.status = "ready"
             plan.approved = True
+            if plan.classification.method.startswith("ollama"):
+                changed = (
+                    dlg.selected_category != orig_cat
+                    or (dlg.selected_subcategory or "") != (orig_sub or "")
+                )
+                plan.ai_decision = "corrected" if changed else "accepted"
             plan.plan_signature = compute_plan_signature(plan)
             self.preview_list_view.model_ref.refresh_row(row_idx, checked=True)
             return True
@@ -2619,7 +2645,51 @@ class DropSortMainWindow(QMainWindow):
             self.theme_combo.setCurrentIndex(idx)
         self._apply_theme()
 
+    def _on_analytics_tab_changed(self, idx: int) -> None:
+        self.config.analytics_active_tab = idx
+        self.config.save()
+
+    def _on_analytics_filters_changed(self) -> None:
+        days = int(self.analytics_page.period_combo.currentData() or 0)
+        self.config.analytics_period_days = days
+        self.config.save()
+        self._refresh_analytics()
+
+    def _on_analytics_drill(self, kind: str, value: str) -> None:
+        if kind == "category" and value:
+            self._select_category_filter(value)
+            self._switch_page(0)
+        elif kind == "history_issues":
+            self._select_history_status("issues")
+            self._switch_page(2)
+        elif kind == "history_restored":
+            self._select_history_status("restored")
+            self._switch_page(2)
+        elif kind == "date":
+            self._select_history_status("all")
+            self._switch_page(2)
+
+    def _record_analytics_report(self, rcfg, out_path: Path) -> None:
+        self.store.record_report(
+            template=rcfg.template,
+            title=rcfg.title,
+            period_label=rcfg.period_label,
+            folder_scope=rcfg.folder_scope,
+            fmt=rcfg.fmt,
+            output_path=out_path,
+            include_paths=rcfg.include_paths,
+        )
+        # Protect generated report file if saved inside a watched directory
+        self.store.add_restoration_protection(out_path, mode="until_manual")
+        self._refresh_analytics()
+
+    def _remove_analytics_report(self, report_id: int) -> None:
+        self.store.remove_report_entry(report_id)
+        self._refresh_analytics()
+
     def _refresh_analytics(self) -> None:
+        import shutil as _shutil
+
         self._analytics_dirty = False
         folder_filter = "" if self._active_folder == "All" else self._active_folder
         scope_name = (
@@ -2627,8 +2697,29 @@ class DropSortMainWindow(QMainWindow):
             if self._active_folder == "All"
             else (Path(self._active_folder).name or self._active_folder)
         )
-        summary = self.store.get_analytics_summary(source_root=folder_filter, days=14)
-        self.analytics_page.update_data(summary, scope_name=scope_name)
+        days_raw = self.analytics_page.period_combo.currentData()
+        days = int(days_raw) if days_raw is not None else 14
+        mode_filter = str(self.analytics_page.mode_filter_combo.currentData() or "All")
+        summary = self.store.get_module04_analytics(
+            source_root=folder_filter,
+            days=days,
+            mode_filter=mode_filter,
+            watch_dirs=self.config.watch_dirs,
+        )
+        records_snap = self.store.get_latest(limit=500, status="all", source_root=folder_filter)
+        reports_hist = self.store.list_reports()
+        ai_runtime = {
+            "ollama_enabled": bool(self.config.use_ollama_fallback),
+            "ollama_model": self.config.ollama_model,
+            "ocr_available": bool(_shutil.which("tesseract")),
+        }
+        self.analytics_page.update_data(
+            summary,
+            scope_name=scope_name,
+            records=records_snap,
+            report_history=reports_hist,
+            ai_runtime_state=ai_runtime,
+        )
 
     def _switch_page(self, index: int) -> None:
         if index == 0 and self._latest_dirty:

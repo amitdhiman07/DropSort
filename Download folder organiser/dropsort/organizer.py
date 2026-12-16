@@ -57,6 +57,7 @@ class MovePlan:
     plan_signature: str = ""
     conflict_existing_path: str = ""
     source_root: Optional[Path] = None
+    ai_decision: str = ""
 
 
 def compute_plan_signature(plan: MovePlan) -> str:
@@ -825,6 +826,7 @@ class Organizer:
         batch_id: str = "",
         created_dirs_out: Optional[List[str]] = None,
         clear_protection: bool = True,
+        execution_mode: str = "manual",
     ) -> Optional[MoveRecord]:
         """Execute a single MovePlan with pre-move validation, file-lock retry, and HistoryStore logging."""
         src = plan.source_path
@@ -872,6 +874,9 @@ class Organizer:
             target_name = unique_destination_path(dest_dir, target_name).name
         final_dest = retry_on_file_lock(lambda: safe_move_into(src, dest_dir, target_name))
 
+        ai_dec = plan.ai_decision
+        if not ai_dec and plan.classification.method.startswith("ollama"):
+            ai_dec = "accepted" if execution_mode == "automatic" or plan.approved else "pending"
         return self.store.record_move(
             filename=final_dest.name,
             original_path=src,
@@ -887,6 +892,10 @@ class Organizer:
             batch_id=batch_id,
             content_text=plan.classification.content_text,
             operation_type="ai_reorg" if plan.classification.method == "ollama-nested" else "move",
+            execution_mode=execution_mode,
+            rule_name=plan.classification.reason[:60] if plan.classification.reason else plan.classification.method,
+            ai_decision=ai_dec,
+            ocr_used=("ocr" in plan.classification.method.lower()),
         )
 
     def organize_file(
@@ -950,7 +959,11 @@ class Organizer:
             return None
         if stage_cb:
             stage_cb("organizing", f"{path.name} → {dest}")
-        rec = self.execute_plan(plan, check_stability=False)
+        rec = self.execute_plan(
+            plan,
+            check_stability=False,
+            execution_mode="automatic" if respect_mode else "manual",
+        )
         _status("moved" if rec else "missing")
         if stage_cb:
             if rec:
@@ -993,6 +1006,7 @@ class Organizer:
                     check_stability=False,
                     batch_id=batch_id,
                     created_dirs_out=created_dirs,
+                    execution_mode="automatic" if trigger_type == "auto" else "manual",
                 )
                 if rec:
                     records.append(rec)
@@ -1000,6 +1014,27 @@ class Organizer:
                     skipped += 1
             except (FileNotFoundError, PermissionError, OSError) as exc:
                 failed += 1
+                msg_low = str(exc).lower()
+                err_code = (
+                    "locked"
+                    if ("lock" in msg_low or "in use" in msg_low)
+                    else (
+                        "permission"
+                        if isinstance(exc, PermissionError) or "permission" in msg_low
+                        else ("missing" if isinstance(exc, FileNotFoundError) else "unavailable")
+                    )
+                )
+                self.store.record_failed_operation(
+                    filename=plan.source_path.name,
+                    original_path=plan.source_path,
+                    error_code=err_code,
+                    error_detail=str(exc),
+                    source_root=plan.source_root or plan.source_path.parent,
+                    batch_id=batch_id,
+                    execution_mode="automatic" if trigger_type == "auto" else "manual",
+                    category=plan.classification.category,
+                    method=plan.classification.method,
+                )
                 self.last_errors.append(f"{plan.source_path.name}: {exc}")
                 self.last_error_paths.append((plan.source_path, str(exc)))
                 continue

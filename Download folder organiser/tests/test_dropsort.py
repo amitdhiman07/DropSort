@@ -4152,3 +4152,165 @@ def test_module03_batch_undo_protection_conflicts_deps_journal_and_ui(tmp_path: 
     win._quitting = True
     win.close()
     app.processEvents()
+
+
+
+def test_module04_analytics_accuracy_storage_ai_reports_and_privacy(tmp_path: Path) -> None:
+    os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    import zipfile as _zf
+    from PySide6.QtWidgets import QApplication
+
+    from dropsort.reports import ReportConfig, generate_report, sanitize_spreadsheet_cell
+    from dropsort.ui.main_window import DropSortMainWindow
+
+    app = QApplication.instance() or QApplication([])
+
+    dl = tmp_path / "Downloads"
+    sub_watch = dl / "Images"  # overlapping watched folder (ANV-26)
+    dl.mkdir()
+    sub_watch.mkdir()
+
+    files = []
+    for i in range(20):
+        f = dl / f"asset_{i:02d}.png"
+        f.write_bytes(b"\x89PNG\r\n\x1a\n" + b"x" * 92)
+        files.append(f)
+
+    cfg = DropSortConfig(
+        watch_dirs=[str(dl), str(sub_watch)],
+        onboarding_completed=True,
+        auto_watch=False,
+        start_at_login=False,
+        stability_wait_seconds=0,
+    )
+    store = HistoryStore(db_path=tmp_path / "mod4.db")
+    org = Organizer(cfg, store)
+
+    # 1) Organize -> Undo -> Reorganize counts (ANV-01..03, ANV-07, ANV-26, ANV-27)
+    recs1 = org.organize_plans([p for p in [org.plan_file(f, dl) for f in files] if p], trigger_type="auto")
+    assert len(recs1) == 20
+    s1 = store.get_module04_analytics(days=7, watch_dirs=cfg.watch_dirs)
+    assert s1["files_organized"] == 20
+    assert s1["unique_files_organized"] == 20
+    assert s1["inventory"]["managed_files"] == 20
+    assert s1["data_moved_bytes"] == 20 * 100
+    assert s1["inventory"]["storage_footprint_bytes"] == 20 * 100  # overlapping folder not double-counted
+    assert s1["automation_rate"] == 100.0
+    assert s1["prev_period"]["files_organized"] == 0
+
+    bid = recs1[0].batch_id
+    r_cnt, fail_cnt, _ = org.undo_batch(bid)
+    assert r_cnt == 20 and fail_cnt == 0
+    s_after_undo = store.get_module04_analytics(days=7, watch_dirs=cfg.watch_dirs)
+    assert s_after_undo["files_organized"] == 20  # historical preserved
+    assert s_after_undo["inventory"]["managed_files"] == 0  # current inventory is 0 after Undo
+    assert s_after_undo["undo_stats"]["files_restored"] == 20
+
+    # Re-organize same 20 files -> 40 events, still 20 unique files, 20 managed footprint
+    store.clear_restoration_protections()
+    recs2 = org.organize_plans([p for p in [org.plan_file(f, dl) for f in files] if p], trigger_type="manual")
+    assert len(recs2) == 20
+    s2 = store.get_module04_analytics(days=7, watch_dirs=cfg.watch_dirs)
+    assert s2["files_organized"] == 40
+    assert s2["unique_files_organized"] == 20
+    assert s2["inventory"]["managed_files"] == 20
+    assert s2["inventory"]["storage_footprint_bytes"] == 20 * 100
+    assert s2["data_moved_bytes"] == 40 * 100  # repeated moves add moved data, not current footprint
+
+    # Delete 1 file externally -> removes from current inventory but keeps history (ANV-21)
+    Path(recs2[0].dest_path).unlink()
+    s_ext_del = store.get_module04_analytics(days=7, watch_dirs=cfg.watch_dirs)
+    assert s_ext_del["files_organized"] == 40
+    assert s_ext_del["inventory"]["managed_files"] == 19
+
+    # 2) Failed operations & success rate (ANV-04)
+    store.record_failed_operation(
+        filename="locked_item.pdf",
+        original_path=dl / "locked_item.pdf",
+        error_code="locked",
+        error_detail="File in use",
+        source_root=dl,
+        batch_id="bfail",
+    )
+    s_fail = store.get_module04_analytics(days=7, watch_dirs=cfg.watch_dirs)
+    assert s_fail["failed_count"] == 1
+    assert s_fail["files_organized"] == 40
+    assert abs(float(s_fail["success_rate"]) - (40.0 / 41.0 * 100.0)) < 0.05
+    assert ("locked", 1) in s_fail["failure_reasons"]
+
+    # 3) AI Acceptance Rate vs pending exclusion (ANV-29: 75 accepted, 5 corrected, 10 pending -> 93.8%)
+    ai_store = HistoryStore(db_path=tmp_path / "ai_acc.db")
+    for i in range(75):
+        ai_store.record_move(f"a_{i}.pdf", dl / f"a_{i}.pdf", dl / "PDFs" / f"a_{i}.pdf", "PDFs", "Tax", "ollama-nested", 0.88, "AI", 10, f"ah{i}", ai_decision="accepted")
+    for i in range(5):
+        ai_store.record_move(f"c_{i}.pdf", dl / f"c_{i}.pdf", dl / "PDFs" / f"c_{i}.pdf", "PDFs", "Tax", "ollama-nested", 0.88, "AI", 10, f"ch{i}", ai_decision="corrected")
+    for i in range(10):
+        ai_store.record_move(f"p_{i}.pdf", dl / f"p_{i}.pdf", dl / "PDFs" / f"p_{i}.pdf", "PDFs", "Tax", "ollama-nested", 0.88, "AI", 10, f"ph{i}", ai_decision="pending")
+    ai_summary = ai_store.get_module04_analytics(days=7)
+    assert ai_summary["ai_stats"]["decided_count"] == 80
+    assert ai_summary["ai_stats"]["accepted_unchanged"] == 75
+    assert abs(ai_summary["ai_stats"]["acceptance_rate"] - 93.75) < 0.01
+    ai_store.close()
+
+    # 4) Privacy & Formula Injection Sanitization across CSV, XLSX, and PDF (ANV-30, ANV-31, ANV-32)
+    formula_rec = store.record_move(
+        filename="=CMD('calc').pdf",
+        original_path=dl / "=CMD('calc').pdf",
+        dest_path=dl / "PDFs" / "=CMD('calc').pdf",
+        category="PDFs",
+        subcategory="General",
+        method="pdf-rules",
+        confidence=0.9,
+        reason="Test formula name",
+        file_size=42,
+        file_hash="fh1",
+        source_root=dl,
+    )
+    assert sanitize_spreadsheet_cell("=SUM(A1)") == "'=SUM(A1)"
+    assert sanitize_spreadsheet_cell("+1+1") == "'+1+1"
+
+    summary_full = store.get_module04_analytics(days=7, watch_dirs=cfg.watch_dirs)
+    all_recs = store.get_latest(limit=500, status="all")
+
+    csv_anon = tmp_path / "anon.csv"
+    generate_report(csv_anon, summary_full, ReportConfig(fmt="csv", include_paths=False), records=all_recs)
+    anon_txt = csv_anon.read_text(encoding="utf-8")
+    assert "=CMD" not in anon_txt and "asset_00.png" not in anon_txt  # ANV-30 privacy default
+
+    csv_det = tmp_path / "detailed.csv"
+    generate_report(csv_det, summary_full, ReportConfig(fmt="csv", include_paths=True), records=all_recs)
+    det_txt = csv_det.read_text(encoding="utf-8")
+    assert "'=CMD('calc').pdf" in det_txt  # ANV-31 sanitized!
+
+    xlsx_out = tmp_path / "report.xlsx"
+    generate_report(xlsx_out, summary_full, ReportConfig(fmt="xlsx", include_paths=True), records=all_recs)
+    assert xlsx_out.exists()
+    with _zf.ZipFile(xlsx_out, "r") as zf:
+        assert "xl/worksheets/sheet1.xml" in zf.namelist()
+        sheet4_xml = zf.read("xl/worksheets/sheet4.xml").decode("utf-8")
+        assert "'=CMD('calc').pdf" in sheet4_xml
+
+    pdf_out = tmp_path / "report.pdf"
+    generate_report(pdf_out, summary_full, ReportConfig(fmt="pdf", include_paths=False), records=all_recs)
+    assert pdf_out.exists() and pdf_out.read_bytes().startswith(b"%PDF-")
+
+    rep_id = store.record_report("workspace_summary", "Test Report", "Last 7 days", "All folders", "pdf", pdf_out)
+    assert rep_id > 0 and store.list_reports()[0]["exists"] is True
+    pdf_out.unlink()
+    assert store.list_reports()[0]["exists"] is False  # ANV-32 missing report state
+
+    # 5) 5-tab Analytics UI Light & Dark Modes (ANV-33)
+    win = DropSortMainWindow(cfg, store, skip_splash=True)
+    win._switch_page(3)
+    for tab_idx in range(5):
+        win.analytics_page.set_active_tab(tab_idx)
+        app.processEvents()
+        assert not win.analytics_page.grab().isNull()
+    win._toggle_theme_quick()
+    for tab_idx in range(5):
+        win.analytics_page.set_active_tab(tab_idx)
+        app.processEvents()
+        assert not win.analytics_page.grab().isNull()
+    win._quitting = True
+    win.close()
+    app.processEvents()
