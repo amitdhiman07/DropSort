@@ -8,9 +8,10 @@ import os
 import tempfile
 import time
 from dataclasses import asdict, dataclass, field
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
+from urllib.parse import urlparse
 
 from dropsort.platform_utils import get_app_data_dir, get_downloads_dir
 
@@ -295,6 +296,43 @@ class DropSortConfig:
     analytics_active_tab: int = 0
     analytics_period_days: int = 14
     rules_active_tab: int = 0
+    # Module 06 | Settings fields (authoritative single source of truth)
+    settings_active_section: int = 0
+    launch_in_tray: bool = False
+    minimize_to_tray: bool = True
+    remember_window_geometry: bool = True
+    window_geometry: str = ""
+    default_opening_page: int = 0  # 0..5 (Home..Settings)
+    text_scale_pct: int = 100  # 90, 100, 110, 120
+    display_density: str = "comfortable"  # "comfortable" | "compact"
+    reduce_animations: bool = False
+    confirm_large_file_mb: int = 1024  # 0 = Never ask for single huge files
+    local_only_ai: bool = True
+    authorized_remote_endpoints: List[str] = field(default_factory=list)
+    ocr_languages: str = "eng"
+    ocr_page_limit: int = 10
+    quiet_hours_enabled: bool = False
+    quiet_hours_start: str = "22:00"
+    quiet_hours_end: str = "07:00"
+    notification_events: Dict[str, bool] = field(
+        default_factory=lambda: {
+            "file_moved": True,
+            "batch_complete": True,
+            "errors": True,
+            "updates": True,
+        }
+    )
+    notification_group_batch: bool = True
+    notification_include_paths: bool = False
+    persistent_content_indexing: bool = True
+    performance_profile: str = "balanced"  # "low_resource" | "balanced" | "high_throughput"
+    worker_concurrency: int = 2
+    cache_limit_mb: int = 250
+    min_free_disk_mb: int = 512
+    auto_backup_enabled: bool = True
+    backup_retention: int = 7
+    release_channel: str = "stable"  # "stable" | "beta"
+    custom_shortcuts: Dict[str, str] = field(default_factory=dict)
     custom_rules: List[Dict[str, object]] = field(default_factory=list)
     rule_suggestions: List[Dict[str, object]] = field(default_factory=list)
     correction_counts: Dict[str, List[Dict[str, str]]] = field(default_factory=dict)
@@ -336,7 +374,76 @@ class DropSortConfig:
             fallback = self.watch_dir or str(get_downloads_dir())
             self.watch_dirs = [fallback]
         self.watch_dir = self.watch_dirs[0]
+        if not isinstance(self.notification_events, dict) or not self.notification_events:
+            self.notification_events = {
+                "file_moved": True,
+                "batch_complete": True,
+                "errors": True,
+                "updates": True,
+            }
         self.sync_daily_coffee()
+
+    @staticmethod
+    def is_loopback_url(url: str) -> bool:
+        """Return True if ``url`` points strictly to loopback (localhost / 127.0.0.1 / ::1)."""
+        raw = (url or "").strip()
+        if not raw:
+            return False
+        parsed = urlparse(raw if "://" in raw else f"http://{raw}")
+        host = (parsed.hostname or "").strip().lower()
+        return host in {"localhost", "127.0.0.1", "::1"}
+
+    def is_ai_endpoint_allowed(self, url: Optional[str] = None) -> Tuple[bool, str]:
+        """Enforce local-only AI boundary unless endpoint is explicitly authorized (SVAL-10, SVAL-11)."""
+        target = (url if url is not None else self.ollama_url).strip()
+        if not target:
+            return False, "No Ollama endpoint configured."
+        if self.is_loopback_url(target):
+            return True, "Local loopback endpoint verified."
+        normalized = target.rstrip("/").lower()
+        authorized = {str(u).strip().rstrip("/").lower() for u in self.authorized_remote_endpoints if str(u).strip()}
+        if not self.local_only_ai and normalized in authorized:
+            return True, "Explicitly authorized remote endpoint."
+        if self.local_only_ai:
+            return False, f"Blocked remote AI endpoint '{target}' while Local-Only AI mode is active."
+        return False, f"Remote AI endpoint '{target}' requires explicit authorization before use."
+
+    def is_in_quiet_hours(self, now_dt: Optional[datetime] = None) -> bool:
+        """Return True if quiet hours are active at ``now_dt`` (supports overnight ranges like 22:00-07:00)."""
+        if not self.quiet_hours_enabled:
+            return False
+        now_t = (now_dt or datetime.now()).time()
+        try:
+            sh, sm = [int(p) for p in str(self.quiet_hours_start or "22:00").split(":", 1)]
+            eh, em = [int(p) for p in str(self.quiet_hours_end or "07:00").split(":", 1)]
+            cur_m = now_t.hour * 60 + now_t.minute
+            start_m = (sh % 24) * 60 + (sm % 60)
+            end_m = (eh % 24) * 60 + (em % 60)
+        except Exception:
+            return False
+        if start_m == end_m:
+            return True
+        if start_m < end_m:
+            return start_m <= cur_m < end_m
+        # Overnight wrap (e.g. 22:00 -> 07:00)
+        return cur_m >= start_m or cur_m < end_m
+
+    def is_notification_allowed(self, event_type: str = "file_moved", now_dt: Optional[datetime] = None) -> bool:
+        """Check whether a non-critical notification should display given toggles & quiet hours."""
+        if not bool(self.notification_events.get(event_type, True)):
+            return False
+        if event_type != "errors" and self.is_in_quiet_hours(now_dt):
+            return False
+        return True
+
+    def safe_save(self, path: Path | None = None) -> Tuple[bool, str]:
+        """Atomically persist config and return (ok, error_message) without discarding on failure (SVAL-45)."""
+        try:
+            self.save(path=path)
+            return True, ""
+        except Exception as exc:
+            logger.error("Failed to save DropSort configuration: %s", exc)
+            return False, str(exc)
 
     def sync_daily_coffee(self, today_iso: Optional[str] = None) -> bool:
         """Reset daily coffee counter when the local calendar day changes. Returns True if changed."""

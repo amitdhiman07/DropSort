@@ -327,6 +327,19 @@ class HistoryStore:
             ).fetchone()
         return int(row["cnt"]) if row else 0
 
+    def clear_content_index(self) -> int:
+        """Delete all persistently indexed document text while keeping files and move history intact (SVAL-20)."""
+        with self._lock:
+            if self._closed:
+                return 0
+            cnt_row = self._conn.execute("SELECT COUNT(*) AS cnt FROM file_content_index").fetchone()
+            removed = int(cnt_row["cnt"]) if cnt_row else 0
+            self._conn.execute("DELETE FROM file_content_index")
+            if self._fts_enabled:
+                self._conn.execute("DELETE FROM file_content_fts")
+            self._conn.commit()
+            return removed
+
     def record_move(
         self,
         filename: str,

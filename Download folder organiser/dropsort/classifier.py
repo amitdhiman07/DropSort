@@ -581,6 +581,10 @@ def inspect_file_route(
             use_ollama_fallback=config.use_ollama_fallback,
             ollama_url=config.ollama_url,
             ollama_model=config.ollama_model,
+            local_only_ai=bool(getattr(config, "local_only_ai", True)),
+            authorized_endpoints=list(getattr(config, "authorized_remote_endpoints", [])),
+            ocr_max_pages=max(1, int(getattr(config, "ocr_page_limit", 10))),
+            ocr_languages=str(getattr(config, "ocr_languages", "eng") or "eng"),
         )
         subcat = pdf_res.subcategory
         method = pdf_res.method

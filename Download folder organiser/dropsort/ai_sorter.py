@@ -384,7 +384,10 @@ def classify_with_ollama_structured(
         f"Content excerpt:\n{excerpt[:1800]}"
     )
 
-    raw_resp = _post_ollama_generate(config.ollama_url, config.ollama_model, prompt, timeout=timeout)
+    raw_resp = None
+    allowed, _reason = config.is_ai_endpoint_allowed(config.ollama_url)
+    if allowed:
+        raw_resp = _post_ollama_generate(config.ollama_url, config.ollama_model, prompt, timeout=timeout)
     if not raw_resp:
         return None, excerpt
 
@@ -467,7 +470,8 @@ def propose_folder_taxonomy_with_ollama(
         'Return ONLY valid JSON: {"folders": ["Category/Subfolder", ...]}\n\n'
         f"Files:\n{json.dumps(compact_items, ensure_ascii=False)}"
     )
-    raw = _post_ollama_generate(config.ollama_url, config.ollama_model, prompt, timeout=timeout)
+    allowed, _reason = config.is_ai_endpoint_allowed(config.ollama_url)
+    raw = _post_ollama_generate(config.ollama_url, config.ollama_model, prompt, timeout=timeout) if allowed else None
     if not raw:
         return list(existing_folders or [])
     parsed = _parse_json_object(raw)

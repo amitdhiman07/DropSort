@@ -1,0 +1,208 @@
+"""Module 06 Settings & Preferences comprehensive validation tests."""
+
+from __future__ import annotations
+
+import json
+import os
+from datetime import datetime
+from pathlib import Path
+from unittest.mock import patch
+
+from dropsort import pdf_analyzer
+from dropsort.config import DropSortConfig
+from dropsort.organizer import Organizer
+from dropsort.settings_service import (
+    check_low_disk_guard,
+    collect_system_health_diagnostics,
+    create_verified_backup,
+    export_sanitized_diagnostics,
+    factory_reset_config,
+    inspect_ocr_status,
+    reset_settings_section,
+    restore_verified_backup,
+    sanitize_diagnostic_text,
+    verify_backup_bundle,
+)
+from dropsort.storage import HistoryStore
+from dropsort.ui.shortcuts import detect_shortcut_conflicts, shortcut_label
+
+
+def test_module06_settings_sections_privacy_ai_ocr_backups_health_and_shortcuts(tmp_path: Path) -> None:
+    """Module 06 end-to-end validation: local AI boundaries, OCR readiness, content indexing off/purge,
+    quiet hours, verified SQLite online backup/restore, section/factory reset, sanitized diagnostics,
+    OS shortcut conflict validation, Ctrl+Z text-edit guard, and 12-section Settings UI."""
+    os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    from PySide6.QtWidgets import QApplication
+    from dropsort.ui.main_window import DropSortMainWindow
+
+    dl = tmp_path / "Downloads"
+    dl.mkdir()
+    cfg_file = tmp_path / "cfg.json"
+    db_file = tmp_path / "mod6.db"
+    bk_dir = tmp_path / "backups"
+
+    cfg = DropSortConfig(
+        watch_dirs=[str(dl)],
+        onboarding_completed=True,
+        auto_watch=False,
+        start_at_login=False,
+        stability_wait_seconds=0,
+        local_only_ai=True,
+        ollama_url="https://remote-cloud.example.com:11434",
+        persistent_content_indexing=False,
+        quiet_hours_enabled=True,
+        quiet_hours_start="22:00",
+        quiet_hours_end="07:00",
+    )
+    assert cfg.safe_save(cfg_file) == (True, "")
+
+    # SVAL-45: atomic failure retains intact existing config file
+    with patch("dropsort.config.os.replace", side_effect=OSError("Disk full")):
+        ok_save, err_save = cfg.safe_save(cfg_file)
+        assert not ok_save and "Disk full" in err_save
+    assert json.loads(cfg_file.read_text(encoding="utf-8"))["local_only_ai"] is True
+
+    # SVAL-10 & SVAL-11: Local-only AI enforcement blocks remote endpoint unless disabled + allowlisted
+    allowed, _ = cfg.is_ai_endpoint_allowed()
+    assert not allowed
+    ok_probe, msg_probe = pdf_analyzer.test_ollama_connection(cfg.ollama_url, "llama3.2", local_only_ai=True)
+    assert not ok_probe and "Blocked" in msg_probe
+    cfg.local_only_ai = False
+    cfg.authorized_remote_endpoints = ["https://remote-cloud.example.com:11434"]
+    assert cfg.is_ai_endpoint_allowed()[0] is True
+    assert cfg.is_ai_endpoint_allowed("http://127.0.0.1:11434")[0] is True
+
+    # SVAL-15 & SVAL-16: Requested vs Available state for OCR
+    with patch("dropsort.settings_service.shutil.which", return_value=None):
+        ocr_missing = inspect_ocr_status(cfg)
+        assert ocr_missing["requested"] is True and ocr_missing["effective"] is False
+        assert ocr_missing["state"] == "Setup Required"
+        cfg.use_ocr_fallback = False
+        assert inspect_ocr_status(cfg)["state"] == "Disabled"
+
+    # SVAL-19 & SVAL-20: Persistent content indexing off + purge
+    store = HistoryStore(db_path=db_file)
+    org = Organizer(cfg, store)
+    doc = dl / "PrivateTax.pdf"
+    doc.write_bytes(b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n")
+    plan = org.plan_file(doc)
+    assert plan is not None
+    plan.classification.content_text = "Confidential salary tax details 998877"
+    rec = org.execute_plan(plan)
+    assert rec is not None
+    assert store.get_content_index_count() == 0  # not indexed while persistent_content_indexing=False!
+    store.index_record_content(rec.id, rec.filename, "Indexed temporarily")
+    assert store.get_content_index_count() == 1
+    assert store.clear_content_index() >= 1
+    assert store.get_content_index_count() == 0
+    assert Path(rec.dest_path).exists()  # original organized file preserved!
+
+    # SVAL-23: Overnight quiet hours schedule + error alerts vs moved alerts
+    assert cfg.is_in_quiet_hours(datetime(2026, 6, 1, 23, 30)) is True
+    assert cfg.is_in_quiet_hours(datetime(2026, 6, 2, 6, 45)) is True
+    assert cfg.is_in_quiet_hours(datetime(2026, 6, 2, 12, 0)) is False
+    assert cfg.is_notification_allowed("file_moved", datetime(2026, 6, 1, 23, 30)) is False
+    assert cfg.is_notification_allowed("errors", datetime(2026, 6, 1, 23, 30)) is True
+
+    # SVAL-28: Low disk guard
+    assert check_low_disk_guard([str(dl)], 1)[0] is True
+    assert check_low_disk_guard([str(dl)], 10**12)[0] is False
+
+    # SVAL-32, SVAL-33, SVAL-34: Verified SQLite online backup, corrupt rejection, & safe restore
+    cfg.theme = "dark"
+    cfg.safe_save(cfg_file)
+    bk_ok, bk_zip, _ = create_verified_backup(db_file, cfg_file, backup_dir=bk_dir, label="pre_change")
+    assert bk_ok and bk_zip is not None and bk_zip.exists()
+    assert verify_backup_bundle(bk_zip)[0] is True
+
+    corrupt_zip = bk_dir / "dropsort-corrupt.zip"
+    corrupt_zip.write_bytes(b"not a valid zip archive")
+    assert verify_backup_bundle(corrupt_zip)[0] is False
+    assert restore_verified_backup(corrupt_zip, db_file, cfg_file, backup_dir=bk_dir)[0] is False
+
+    cfg.theme = "light"
+    cfg.safe_save(cfg_file)
+    store.close()
+    paused_called = []
+    rest_ok, _msg, cp_path = restore_verified_backup(
+        bk_zip,
+        db_file,
+        cfg_file,
+        pause_watcher_cb=lambda: paused_called.append(True),
+        backup_dir=bk_dir,
+    )
+    assert rest_ok and paused_called and cp_path is not None and cp_path.exists()
+    assert DropSortConfig.load(cfg_file).theme == "dark"
+    assert Path(rec.dest_path).exists()  # Files on disk never deleted!
+
+    # SVAL-35 & SVAL-36: Scoped section reset & factory reset preserve watched folders & files
+    assert reset_settings_section(cfg, "appearance")[0] is True
+    assert cfg.theme == "light"
+    fresh = factory_reset_config(cfg, preserve_watch_dirs=True)
+    assert fresh.watch_dirs == [str(dl)]
+    assert fresh.local_only_ai is True
+
+    # SVAL-29: Sanitized diagnostic export redacts user paths & tokens
+    diag_file = tmp_path / "diag.json"
+    store2 = HistoryStore(db_path=db_file)
+    export_sanitized_diagnostics(diag_file, fresh, store2)
+    diag_txt = diag_file.read_text(encoding="utf-8")
+    assert str(Path.home()) not in diag_txt
+    assert "<REDACTED>" in sanitize_diagnostic_text("https://x?token=secret123")
+    assert len(collect_system_health_diagnostics(fresh, store2)["checks"]) == 12
+
+    # SVAL-41 & OS shortcut labels
+    assert shortcut_label("organize", "macos") == "⌘O"
+    assert shortcut_label("organize", "windows") == "Ctrl+O"
+    assert detect_shortcut_conflicts({"find": "Ctrl+O"}, os_name="windows") != []
+
+    # MainWindow: 12 Settings sections, search highlighting/jumping, Dark & Light themes, Ctrl+Z text guard
+    app = QApplication.instance() or QApplication([])
+    with patch.object(DropSortConfig, "config_path", return_value=cfg_file):
+        win = DropSortMainWindow(fresh, store2, skip_splash=True)
+        win._switch_page(5)
+        assert win.settings_stack.count() == 12
+        for sec_i in range(12):
+            win._switch_settings_section(sec_i)
+            app.processEvents()
+            assert not win.settings_stack.currentWidget().grab().isNull()
+
+        # Synonym search jumps to notifications on "dnd"
+        win.settings_search_input.setText("dnd")
+        app.processEvents()
+        assert win.settings_stack.currentIndex() == 5
+        win.settings_search_input.clear()
+
+        # Dark theme works across all 12 Settings sections
+        win.config.theme = "dark"
+        win._apply_theme()
+        win._switch_settings_section(10)
+        app.processEvents()
+        assert win.palette.name == "dark"
+
+        # SVAL-41 UI rejection for conflicting shortcut
+        idx_find = win.shortcut_action_combo.findData("find")
+        win.shortcut_action_combo.setCurrentIndex(idx_find)
+        win.shortcut_key_input.setText("Ctrl+O")
+        with patch("dropsort.ui.main_window.ConfirmDialog.notify") as mock_notify:
+            win._apply_custom_shortcut()
+            assert mock_notify.called
+            assert "find" not in win.config.custom_shortcuts
+
+        # SVAL-42 Ctrl+Z while editing text calls QLineEdit.undo() and NOT file undo!
+        win.show()
+        win._switch_settings_section(1)
+        app.processEvents()
+        win.user_name_input.setFocus()
+        app.processEvents()
+        win.user_name_input.setText("Alice")
+        win.user_name_input.insert(" Bob")
+        undo_calls = []
+        win._handle_undo_shortcut(lambda: undo_calls.append("FILE_UNDO"))
+        assert undo_calls == []
+        assert win.user_name_input.text() == "Alice"
+
+        win._quitting = True
+        win.close()
+        app.processEvents()
+    store2.close()

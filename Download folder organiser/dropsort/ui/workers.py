@@ -261,12 +261,16 @@ class ContentBackfillWorker(QThread):
 
     finished_index = Signal(int)
 
-    def __init__(self, store: HistoryStore, limit: int = 80) -> None:
+    def __init__(self, store: HistoryStore, limit: int = 80, enabled: bool = True) -> None:
         super().__init__()
         self.store = store
         self.limit = limit
+        self.enabled = enabled
 
     def run(self) -> None:
+        if not self.enabled:
+            self.finished_index.emit(0)
+            return
         indexed = 0
         for rec in self.store.get_unindexed_records(limit=self.limit):
             if self.isInterruptionRequested():

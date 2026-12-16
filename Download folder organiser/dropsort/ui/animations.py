@@ -34,6 +34,12 @@ class AnimatedStackedWidget(QStackedWidget):
         super().__init__(parent)
         self._anim: Optional[QPropertyAnimation] = None
         self._active_widget: Optional[QWidget] = None
+        self._animations_enabled: bool = True
+
+    def set_animations_enabled(self, enabled: bool) -> None:
+        self._animations_enabled = bool(enabled)
+        if not self._animations_enabled:
+            self._finish_active_transition()
 
     def set_transition_bg(self, hex_color: str) -> None:
         # Kept for API compatibility; widget inherits theme canvas cleanly
@@ -50,7 +56,7 @@ class AnimatedStackedWidget(QStackedWidget):
     def setCurrentIndexAnimated(self, index: int, duration_ms: int = 125) -> None:
         if index == self.currentIndex() or index < 0 or index >= self.count():
             return
-        if not self.isVisible() or self.width() <= 0 or self.height() <= 0:
+        if not self._animations_enabled or not self.isVisible() or self.width() <= 0 or self.height() <= 0:
             self.setCurrentIndex(index)
             return
 

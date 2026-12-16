@@ -112,7 +112,7 @@ def extract_pdf_text(path: Path, max_pages: int = 4, max_chars: int = 8000) -> s
     return text
 
 
-def extract_pdf_text_with_ocr(path: Path, max_pages: int = 2) -> str:
+def extract_pdf_text_with_ocr(path: Path, max_pages: int = 2, languages: str = "eng") -> str:
     """Optional open-source Tesseract OCR fallback for scanned PDFs."""
     if not shutil.which("tesseract") or not shutil.which("pdftoppm"):
         return ""
@@ -120,16 +120,17 @@ def extract_pdf_text_with_ocr(path: Path, max_pages: int = 2) -> str:
         with tempfile.TemporaryDirectory() as tmpdir:
             prefix = Path(tmpdir) / "page"
             subprocess.run(
-                ["pdftoppm", "-png", "-r", "150", "-f", "1", "-l", str(max_pages), str(path), str(prefix)],
+                ["pdftoppm", "-png", "-r", "150", "-f", "1", "-l", str(max(1, int(max_pages))), str(path), str(prefix)],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 timeout=15,
                 check=False,
             )
             texts: List[str] = []
+            cmd_lang = (languages or "eng").strip() or "eng"
             for img in sorted(Path(tmpdir).glob("page*.png")):
                 res = subprocess.run(
-                    ["tesseract", str(img), "stdout", "--psm", "6"],
+                    ["tesseract", str(img), "stdout", "-l", cmd_lang, "--psm", "6"],
                     capture_output=True,
                     text=True,
                     timeout=15,
@@ -214,6 +215,26 @@ def score_pdf_rules(
     return best_cat, best_score, confidence, best_signals[:6]
 
 
+def _is_endpoint_permitted(
+    ollama_url: str,
+    local_only_ai: bool = True,
+    authorized_endpoints: Optional[List[str]] = None,
+) -> Tuple[bool, str]:
+    from dropsort.config import DropSortConfig
+
+    raw = (ollama_url or "").strip()
+    if not raw:
+        return False, "No Ollama endpoint configured."
+    if DropSortConfig.is_loopback_url(raw):
+        return True, "Local loopback endpoint."
+    if not local_only_ai:
+        norm = raw.rstrip("/").lower()
+        allowed = {str(u).strip().rstrip("/").lower() for u in (authorized_endpoints or []) if str(u).strip()}
+        if norm in allowed:
+            return True, "Authorized remote endpoint."
+    return False, f"Blocked remote AI endpoint '{raw}' (local-only AI enforced)."
+
+
 def classify_with_ollama(
     filename: str,
     text: str,
@@ -222,8 +243,13 @@ def classify_with_ollama(
     ollama_url: str = "http://localhost:11434",
     model: str = "llama3.2",
     timeout: float = 12.0,
+    local_only_ai: bool = True,
+    authorized_endpoints: Optional[List[str]] = None,
 ) -> Optional[str]:
     """Classify ambiguous PDF text using a local open-source Ollama model."""
+    allowed, _reason = _is_endpoint_permitted(ollama_url, local_only_ai, authorized_endpoints)
+    if not allowed:
+        return None
     options = categories + [fallback_category]
     excerpt = (text or "").strip()[:1800]
     prompt = (
@@ -261,8 +287,16 @@ def classify_with_ollama(
     return None
 
 
-def test_ollama_connection(ollama_url: str = "http://localhost:11434", model: str = "llama3.2") -> Tuple[bool, str]:
+def test_ollama_connection(
+    ollama_url: str = "http://localhost:11434",
+    model: str = "llama3.2",
+    local_only_ai: bool = True,
+    authorized_endpoints: Optional[List[str]] = None,
+) -> Tuple[bool, str]:
     """Verify whether a local Ollama server is running and has models available."""
+    allowed, reason = _is_endpoint_permitted(ollama_url, local_only_ai, authorized_endpoints)
+    if not allowed:
+        return False, reason
     endpoint = ollama_url.rstrip("/") + "/api/tags"
     req = urllib.request.Request(endpoint, method="GET")
     try:
@@ -290,6 +324,10 @@ def classify_pdf(
     ollama_url: str = "http://localhost:11434",
     ollama_model: str = "llama3.2",
     max_pdf_bytes: int = DEFAULT_MAX_PDF_BYTES,
+    local_only_ai: bool = True,
+    authorized_endpoints: Optional[List[str]] = None,
+    ocr_max_pages: int = 2,
+    ocr_languages: str = "eng",
 ) -> PdfClassification:
     """Analyze a PDF safely and determine its content-based subfolder."""
     # Guard 1: Large PDFs (>50 MB) use instant filename matching to avoid UI/watcher stalls
@@ -325,7 +363,7 @@ def classify_pdf(
 
     method = "rules"
     if len(text.strip()) < 40 and use_ocr_fallback:
-        ocr_text = extract_pdf_text_with_ocr(path)
+        ocr_text = extract_pdf_text_with_ocr(path, max_pages=ocr_max_pages, languages=ocr_languages)
         if ocr_text.strip():
             text = ocr_text
             method = "ocr+rules"
@@ -354,6 +392,8 @@ def classify_pdf(
             fallback_category=fallback_folder,
             ollama_url=ollama_url,
             model=ollama_model,
+            local_only_ai=local_only_ai,
+            authorized_endpoints=authorized_endpoints,
         )
         if ai_cat:
             return PdfClassification(

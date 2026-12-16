@@ -890,7 +890,11 @@ class Organizer:
             file_hash=file_hash,
             source_root=plan.source_root or src.parent,
             batch_id=batch_id,
-            content_text=plan.classification.content_text,
+            content_text=(
+                plan.classification.content_text
+                if getattr(self.config, "persistent_content_indexing", True)
+                else ""
+            ),
             operation_type="ai_reorg" if plan.classification.method == "ollama-nested" else "move",
             execution_mode=execution_mode,
             rule_name=plan.classification.reason[:60] if plan.classification.reason else plan.classification.method,
@@ -988,6 +992,16 @@ class Organizer:
             return []
 
         batch_id = uuid.uuid4().hex[:12]
+        min_free_mb = int(getattr(self.config, "min_free_disk_mb", 0) or 0)
+        if min_free_mb > 0:
+            from dropsort.settings_service import check_low_disk_guard
+
+            roots_to_check = list({str(p.source_root or p.source_path.parent) for p in plans})
+            disk_ok, disk_msg = check_low_disk_guard(roots_to_check, min_free_mb)
+            if not disk_ok:
+                self.last_errors = [disk_msg]
+                self.last_batch_stats = {"processed": 0, "organized": 0, "skipped": held_cnt, "failed": 0}
+                return []
         total = len(plans)
         records: List[MoveRecord] = []
         created_dirs: List[str] = []

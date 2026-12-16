@@ -354,6 +354,7 @@ def test_pyside6_ui_offscreen_smoke(tmp_path: Path) -> None:
 
 
 
+
 def test_multi_folder_organizer(tmp_path: Path) -> None:
     dl_dir = tmp_path / "Downloads"
     desk_dir = tmp_path / "Desktop"
@@ -708,6 +709,7 @@ def test_phase1_to_3_ui_controls(tmp_path: Path) -> None:
     win._quitting = True
     win.close()
     app.processEvents()
+
 
 
 
@@ -1363,6 +1365,7 @@ def test_bottom_right_avatar_popup_happy_sad_and_autoclose(tmp_path: Path) -> No
 
 
 
+
 def test_auto_organize_live_stage_notifications(tmp_path: Path) -> None:
     os.environ["QT_QPA_PLATFORM"] = "offscreen"
     from PySide6.QtWidgets import QApplication
@@ -1415,6 +1418,7 @@ def test_auto_organize_live_stage_notifications(tmp_path: Path) -> None:
     win._quitting = True
     win.close()
     app.processEvents()
+
 
 
 
@@ -1614,6 +1618,7 @@ def test_preview_badge_and_drop_overlay_ui(tmp_path: Path) -> None:
 
 
 
+
 def test_local_content_memory_search_fts5_and_backfill(tmp_path: Path) -> None:
     from dropsort.ui.list_views import LatestModel
     from dropsort.ui.workers import ContentBackfillWorker
@@ -1771,6 +1776,7 @@ def test_developer_coffee_studio_animation_and_notification(tmp_path: Path) -> N
 
 
 
+
 def test_audit_polish_health_analytics_rules_tester_and_flow_chips(tmp_path: Path) -> None:
     os.environ["QT_QPA_PLATFORM"] = "offscreen"
     from PySide6.QtWidgets import QApplication
@@ -1849,6 +1855,7 @@ def test_audit_polish_health_analytics_rules_tester_and_flow_chips(tmp_path: Pat
     win._quitting = True
     win.close()
     app.processEvents()
+
 
 
 
@@ -1981,6 +1988,7 @@ def test_global_duplicate_radar_and_override_autolearn(tmp_path: Path) -> None:
     win._quitting = True
     win.close()
     app.processEvents()
+
 
 
 
@@ -2325,6 +2333,7 @@ def test_github_update_check_notification_and_inplace_apply(tmp_path: Path) -> N
     win._quitting = True
     win.close()
     app.processEvents()
+
 
 
 def test_interactive_installer_consent_ai_progress_and_config(tmp_path: Path) -> None:
@@ -3584,6 +3593,7 @@ def test_modern_dropdown_component_states_and_theme(tmp_path: Path) -> None:
     app.processEvents()
 
 
+
 def test_all_notifications_use_glossy_folder_design() -> None:
     os.environ["QT_QPA_PLATFORM"] = "offscreen"
     from PySide6.QtWidgets import QApplication
@@ -3940,6 +3950,7 @@ def test_module02_modes_review_revalidation_conflicts_ai_and_temp_ignore(tmp_pat
 
 
 
+
 def test_module03_batch_undo_protection_conflicts_deps_journal_and_ui(tmp_path: Path) -> None:
     os.environ["QT_QPA_PLATFORM"] = "offscreen"
     from PySide6.QtWidgets import QApplication
@@ -4155,6 +4166,7 @@ def test_module03_batch_undo_protection_conflicts_deps_journal_and_ui(tmp_path: 
 
 
 
+
 def test_module04_analytics_accuracy_storage_ai_reports_and_privacy(tmp_path: Path) -> None:
     os.environ["QT_QPA_PLATFORM"] = "offscreen"
     import zipfile as _zf
@@ -4314,6 +4326,7 @@ def test_module04_analytics_accuracy_storage_ai_reports_and_privacy(tmp_path: Pa
     win._quitting = True
     win.close()
     app.processEvents()
+
 
 
 
@@ -4532,3 +4545,4 @@ def test_module05_rules_engine_logic_conflicts_templates_learning_tester_and_ui(
     win._quitting = True
     win.close()
     app.processEvents()
+

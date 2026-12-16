@@ -19,7 +19,7 @@ from PySide6.QtCore import (
     QTimer,
     Signal,
 )
-from PySide6.QtGui import QAction, QCloseEvent, QColor, QIcon, QPalette
+from PySide6.QtGui import QAction, QCloseEvent, QColor, QIcon, QKeySequence, QPalette
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -40,6 +40,7 @@ from PySide6.QtWidgets import (
     QSizePolicy,
     QStackedWidget,
     QSystemTrayIcon,
+    QTextEdit,
     QVBoxLayout,
     QWidget,
 )
@@ -61,6 +62,21 @@ from dropsort.platform_utils import (
     preview_file,
     reveal_in_file_manager,
     set_autostart,
+)
+from dropsort.settings_service import (
+    check_low_disk_guard,
+    collect_system_health_diagnostics,
+    create_verified_backup,
+    default_backup_dir,
+    export_sanitized_diagnostics,
+    factory_reset_config,
+    inspect_ocr_status,
+    inspect_ollama_status,
+    list_verified_backups,
+    reset_settings_section,
+    resolve_effective_theme,
+    restore_verified_backup,
+    sanitize_diagnostic_text,
 )
 from dropsort.storage import HistoryStore, MoveRecord
 from dropsort.updater import CHECK_INTERVAL_SECONDS as UPDATE_CHECK_INTERVAL_SECONDS, UpdateInfo
@@ -104,7 +120,14 @@ from dropsort.ui.macos_native import (
     sync_macos_appearance,
 )
 from dropsort.ui.onboarding import AnimatedLogoWidget, OnboardingView
-from dropsort.ui.shortcuts import key_sequences, shortcut_label
+from dropsort.ui.shortcuts import (
+    detect_shortcut_conflicts,
+    effective_shortcut_specs,
+    key_sequences,
+    normalize_shortcut_spec,
+    shortcut_label,
+    shortcuts_summary,
+)
 from dropsort.ui.pages import build_rules_page, build_settings_page
 from dropsort.ui.popup_widget import AvatarNotificationWidget
 from dropsort.ui.theme import build_stylesheet, category_color, get_palette
@@ -159,10 +182,10 @@ class DropSortMainWindow(QMainWindow):
         super().__init__()
         self.config = config
         self.store = store
-        self._start_in_tray = start_in_tray
+        self._start_in_tray = bool(start_in_tray or getattr(config, "launch_in_tray", False))
         self._first_show = True
         self.organizer = Organizer(self.config, self.store)
-        self.palette = get_palette(self.config.theme)
+        self.palette = get_palette(resolve_effective_theme(self.config.theme))
         self._quitting = False
         self._tray_hint_shown = False
         self._active_category = "All"
@@ -1088,12 +1111,27 @@ class DropSortMainWindow(QMainWindow):
         if act is not None:
             return act
         act = QAction(text, self)
-        act.setShortcuts(key_sequences(action_id))
+        specs = effective_shortcut_specs(action_id, getattr(self.config, "custom_shortcuts", None))
+        act.setShortcuts([QKeySequence(s) for s in specs] if specs else key_sequences(action_id))
         act.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
-        act.triggered.connect(lambda _checked=False: slot())
+        if action_id == "undo":
+            act.triggered.connect(lambda _checked=False: self._handle_undo_shortcut(slot))
+        else:
+            act.triggered.connect(lambda _checked=False: slot())
         self.addAction(act)
         self._shortcut_actions[action_id] = act
         return act
+
+    def _handle_undo_shortcut(self, slot: Callable[[], object]) -> None:
+        """Let active text inputs handle Ctrl+Z / Cmd+Z while editing text (SVAL-42)."""
+        fw = QApplication.focusWidget()
+        if isinstance(fw, QLineEdit) and not fw.isReadOnly() and fw.isUndoAvailable():
+            fw.undo()
+            return
+        if isinstance(fw, (QTextEdit, QPlainTextEdit)) and not fw.isReadOnly():
+            fw.undo()
+            return
+        slot()
 
     def _setup_shortcuts(self) -> None:
         # On macOS the menu bar has already created most of these; Windows and Linux
@@ -1292,7 +1330,11 @@ class DropSortMainWindow(QMainWindow):
             worker.wait(25000)
 
     def closeEvent(self, event: QCloseEvent) -> None:
-        if not self._quitting and QSystemTrayIcon.isSystemTrayAvailable():
+        if (
+            not self._quitting
+            and getattr(self.config, "minimize_to_tray", True)
+            and QSystemTrayIcon.isSystemTrayAvailable()
+        ):
             event.ignore()
             self.hide()
             if not self._tray_hint_shown:
@@ -1304,6 +1346,9 @@ class DropSortMainWindow(QMainWindow):
                     2800,
                 )
             return
+        if getattr(self.config, "remember_window_geometry", True):
+            self.config.window_geometry = f"{self.width()}x{self.height()}"
+            self.config.safe_save()
         self._stop_workers()
         if hasattr(self, "tooltip_manager"):
             app_inst = QApplication.instance()
@@ -1910,9 +1955,11 @@ class DropSortMainWindow(QMainWindow):
     def _start_content_backfill(self) -> None:
         if self._quitting:
             return  # Deferred timers must not spawn workers during shutdown
+        if not getattr(self.config, "persistent_content_indexing", True):
+            return
         if self._backfill_worker and self._backfill_worker.isRunning():
             return
-        self._backfill_worker = ContentBackfillWorker(self.store, limit=80)
+        self._backfill_worker = ContentBackfillWorker(self.store, limit=80, enabled=True)
         self._backfill_worker.start()
 
     def _start_background_scan(self) -> None:
@@ -2000,13 +2047,26 @@ class DropSortMainWindow(QMainWindow):
         if self._org_worker and self._org_worker.isRunning():
             return
         pending = len(self._all_plans)
-        if pending >= self.config.confirm_large_batch_threshold:
+        large_mb = int(getattr(self.config, "confirm_large_file_mb", 0) or 0)
+        huge_files = []
+        if large_mb > 0:
+            limit_b = large_mb * 1024 * 1024
+            for p in self._all_plans:
+                try:
+                    if p.source_path.exists() and p.source_path.stat().st_size >= limit_b:
+                        huge_files.append(p.source_path.name)
+                except OSError:
+                    pass
+        if pending >= self.config.confirm_large_batch_threshold or huge_files:
             folders = ", ".join(Path(d).name or d for d in self.config.watch_dirs)
+            msg = "Files will be sorted into clean subfolders inside each watched folder. You can undo the entire batch anytime."
+            if huge_files:
+                msg = f"Includes large file(s) ≥ {large_mb} MB ({', '.join(huge_files[:3])}).\n\n" + msg
             ok = ConfirmDialog.ask(
                 parent=self,
                 palette=self.palette,
                 title=f"Organize {pending} pending files?",
-                message="Files will be sorted into clean subfolders inside each watched folder. You can undo the entire batch anytime.",
+                message=msg,
                 confirm_text=f"Organize {pending} files",
                 cancel_text="Cancel",
                 detail_pill=f"Folders: {folders}",
@@ -2566,7 +2626,13 @@ class DropSortMainWindow(QMainWindow):
 
     # ------------------------------------------------------------------ Theme & Views
     def _apply_theme(self) -> None:
-        self.palette = get_palette(self.config.theme)
+        effective = resolve_effective_theme(self.config.theme)
+        self.palette = get_palette(effective)
+        reduce_anim = bool(getattr(self.config, "reduce_animations", False))
+        if hasattr(self, "root_stack") and hasattr(self.root_stack, "set_animations_enabled"):
+            self.root_stack.set_animations_enabled(not reduce_anim)
+        if hasattr(self, "pages") and hasattr(self.pages, "set_animations_enabled"):
+            self.pages.set_animations_enabled(not reduce_anim)
         self.setUpdatesEnabled(False)
         try:
             app = QApplication.instance()
@@ -3381,6 +3447,11 @@ class DropSortMainWindow(QMainWindow):
         secondary_label: str = "",
         secondary_cb: Optional[Callable[[], None]] = None,
     ) -> None:
+        if not force:
+            ev_type = "errors" if mood == "sad" else "file_moved"
+            if not self.config.is_notification_allowed(ev_type):
+                return
+        safe_msg = message if getattr(self.config, "notification_include_paths", False) else sanitize_diagnostic_text(message)
         if not force and not self.config.show_popup_widget:
             if not persistent and hasattr(self, "tray") and self.tray.isVisible():
                 icon = (
@@ -3388,13 +3459,13 @@ class DropSortMainWindow(QMainWindow):
                     if mood == "sad"
                     else QSystemTrayIcon.MessageIcon.Information
                 )
-                self.tray.showMessage(title, message, icon, 3500)
+                self.tray.showMessage(title, safe_msg, icon, 3500)
             return
         self.popup_widget.show_notification(
             avatar_id=self.config.user_avatar,
             mood=mood,
             title=title,
-            message=message,
+            message=safe_msg,
             action_label=action_label,
             action_cb=action_cb,
             stage_badge=stage_badge,
@@ -4622,11 +4693,362 @@ class DropSortMainWindow(QMainWindow):
         ok, msg = test_ollama_connection(
             self.ollama_url_input.text().strip(),
             self.ollama_model_input.text().strip(),
+            local_only_ai=bool(getattr(self.config, "local_only_ai", True)),
+            authorized_endpoints=list(getattr(self.config, "authorized_remote_endpoints", [])),
         )
+        self._refresh_ai_ocr_readiness()
         if ok:
             ConfirmDialog.notify(self, self.palette, "Ollama Connected", msg, tone="success")
         else:
-            ConfirmDialog.notify(self, self.palette, "Ollama Unreachable", msg, tone="warning")
+            ConfirmDialog.notify(self, self.palette, "Ollama Blocked or Unreachable", msg, tone="warning")
+
+    def _switch_settings_section(self, idx: int) -> None:
+        if not hasattr(self, "settings_stack"):
+            return
+        safe_idx = max(0, min(self.settings_stack.count() - 1, int(idx)))
+        self.settings_stack.setCurrentIndex(safe_idx)
+        for i, btn in enumerate(getattr(self, "settings_nav_buttons", [])):
+            btn.setProperty("active", "true" if i == safe_idx else "false")
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+        if getattr(self.config, "settings_active_section", 0) != safe_idx:
+            self.config.settings_active_section = safe_idx
+            self.config.safe_save()
+        if safe_idx == 4:
+            self._refresh_ai_ocr_readiness()
+        elif safe_idx == 8:
+            self._refresh_backups_list_ui()
+        elif safe_idx == 9:
+            self._refresh_shortcuts_ui()
+        elif safe_idx == 10:
+            self._refresh_system_health()
+
+    def _filter_settings_search(self, query: str) -> None:
+        if not hasattr(self, "_settings_section_rows"):
+            return
+        q = (query or "").strip().lower()
+        matching_sections: List[int] = []
+        total_matches = 0
+        for sec_idx, items in self._settings_section_rows.items():
+            sec_hits = 0
+            for row, keywords in items:
+                hit = (not q) or (q in keywords)
+                row.setVisible(hit)
+                if hit:
+                    sec_hits += 1
+                    total_matches += 1
+            if not q or sec_hits > 0:
+                matching_sections.append(sec_idx)
+        for i, btn in enumerate(getattr(self, "settings_nav_buttons", [])):
+            if not q:
+                btn.setEnabled(True)
+                btn.setVisible(True)
+            else:
+                has_hit = i in matching_sections
+                btn.setEnabled(has_hit)
+                btn.setVisible(True)
+        if hasattr(self, "settings_search_count_lbl"):
+            if not q:
+                self.settings_search_count_lbl.setText("12 sections")
+            else:
+                self.settings_search_count_lbl.setText(f"{total_matches} matching setting(s)")
+        cur = self.settings_stack.currentIndex() if hasattr(self, "settings_stack") else 0
+        if q and matching_sections and cur not in matching_sections:
+            self._switch_settings_section(matching_sections[0])
+
+    def _refresh_ai_ocr_readiness(self) -> None:
+        if not hasattr(self, "ai_ocr_live_status_lbl"):
+            return
+        ol = inspect_ollama_status(self.config, timeout=0.6)
+        ocr = inspect_ocr_status(self.config)
+        self.ai_ocr_live_status_lbl.setText(
+            f"Ollama AI: {ol['state']} ({ol['detail']})   •   OCR Engine: {ocr['state']} ({ocr['detail']})"
+        )
+
+    def _purge_content_index(self) -> None:
+        ok = ConfirmDialog.ask(
+            parent=self,
+            palette=self.palette,
+            title="Purge local content search index?",
+            message="Clears all stored PDF/image text snippets from DropSort's local search database. Your files and undo history remain untouched.",
+            confirm_text="Purge Index",
+            cancel_text="Cancel",
+            tone="warning",
+        )
+        if not ok:
+            return
+        removed = self.store.clear_content_index()
+        self._refresh_system_health()
+        self._show_toast(f"Purged {removed} indexed content record(s)")
+
+    def _refresh_backups_list_ui(self) -> None:
+        if not hasattr(self, "backups_status_lbl"):
+            return
+        bk_dir = default_backup_dir(self.store.db_path.parent)
+        items = list_verified_backups(bk_dir)
+        if not items:
+            self.backups_status_lbl.setText("No verified backups yet. Click 'Create Verified Backup' before major changes.")
+            return
+        lines = [f"Latest verified backups ({len(items)} stored cleanly):"]
+        for it in items[:5]:
+            badge = "VERIFIED" if it["valid"] else "INVALID"
+            lines.append(f"• [{badge}] {it['name']}  ({format_bytes(int(it['size_bytes']))})")
+        self.backups_status_lbl.setText("\n".join(lines))
+
+    def _create_backup_now(self) -> None:
+        ok, out_path, msg = create_verified_backup(
+            db_path=self.store.db_path,
+            config_path=self.config.config_path(),
+            backup_dir=default_backup_dir(self.store.db_path.parent),
+            label="manual",
+            retention=max(1, int(getattr(self.config, "backup_retention", 7))),
+        )
+        self._refresh_backups_list_ui()
+        self._refresh_system_health()
+        if ok:
+            self._show_toast(msg)
+        else:
+            ConfirmDialog.notify(self, self.palette, "Backup Failed", msg, tone="warning")
+
+    def _restore_backup_dialog(self) -> None:
+        bk_dir = default_backup_dir(self.store.db_path.parent)
+        bk_dir.mkdir(parents=True, exist_ok=True)
+        chosen, _ = QFileDialog.getOpenFileName(
+            self,
+            "Select Verified DropSort Backup",
+            str(bk_dir),
+            "DropSort Backups (*.zip)",
+        )
+        if not chosen:
+            return
+        bundle = Path(chosen)
+        confirmed = ConfirmDialog.ask(
+            parent=self,
+            palette=self.palette,
+            title=f"Restore backup '{bundle.name}'?",
+            message=(
+                "DropSort will verify integrity first, pause background watching, take a pre-restore checkpoint, "
+                "and restore settings & history DB. Your organized files on disk are NEVER modified."
+            ),
+            confirm_text="Verify & Restore",
+            cancel_text="Cancel",
+            tone="warning",
+        )
+        if not confirmed:
+            return
+        self.store.close()
+        ok, msg, _cp = restore_verified_backup(
+            bundle_path=bundle,
+            target_db_path=self.store.db_path,
+            target_config_path=self.config.config_path(),
+            pause_watcher_cb=lambda: self.watcher.stop(),
+            backup_dir=bk_dir,
+        )
+        self.store = HistoryStore(self.store.db_path)
+        self.organizer.store = self.store
+        if ok:
+            self.config = DropSortConfig.load(self.config.config_path())
+            self.organizer.config = self.config
+            self._sync_settings_widgets_from_config()
+            self._apply_theme()
+            self._refresh_backups_list_ui()
+            self._refresh_system_health()
+            self._mark_views_dirty_and_refresh_active()
+            ConfirmDialog.notify(self, self.palette, "Backup Restored", msg, tone="success")
+        else:
+            ConfirmDialog.notify(self, self.palette, "Restore Rejected", msg, tone="warning")
+        self._apply_watch_state()
+
+    def _reset_active_settings_section(self) -> None:
+        sec_idx = self.settings_stack.currentIndex() if hasattr(self, "settings_stack") else 0
+        key_map = {0: "general", 1: "appearance", 3: "organization", 4: "ai_ocr", 5: "notifications", 6: "privacy", 7: "performance", 9: "shortcuts"}
+        sec_key = key_map.get(sec_idx)
+        if not sec_key:
+            self._show_toast("This section has no resettable preferences")
+            return
+        ok, changed = reset_settings_section(self.config, sec_key)
+        if not ok:
+            return
+        self.config.safe_save()
+        self._sync_settings_widgets_from_config()
+        self._apply_theme()
+        self._refresh_system_health()
+        self._show_toast(f"Reset {len(changed)} setting(s) in current section to defaults")
+
+    def _factory_reset_settings(self) -> None:
+        confirmed = ConfirmDialog.ask(
+            parent=self,
+            palette=self.palette,
+            title="Factory reset DropSort settings?",
+            message=(
+                "Creates a verified backup first, then resets preferences to clean defaults.\n"
+                "Your Downloads/watched files and Move History remain safely intact."
+            ),
+            confirm_text="Create Backup & Reset",
+            cancel_text="Cancel",
+            tone="warning",
+        )
+        if not confirmed:
+            return
+        create_verified_backup(
+            db_path=self.store.db_path,
+            config_path=self.config.config_path(),
+            backup_dir=default_backup_dir(self.store.db_path.parent),
+            label="pre_factory_reset",
+        )
+        self.config = factory_reset_config(self.config, preserve_watch_dirs=True)
+        self.config.safe_save()
+        self.organizer.config = self.config
+        self._sync_settings_widgets_from_config()
+        self._apply_theme()
+        self._refresh_backups_list_ui()
+        self._refresh_system_health()
+        self._show_toast("Settings reset to factory defaults (backup saved)")
+
+    def _sync_settings_widgets_from_config(self) -> None:
+        """Refresh Settings controls cleanly from self.config after reset/restore without firing redundant saves."""
+        pairs_sw = [
+            ("sw_auto_watch", self.config.auto_watch),
+            ("sw_startup_org", self.config.organize_on_startup),
+            ("sw_autostart", self.config.start_at_login),
+            ("sw_launch_tray", self.config.launch_in_tray),
+            ("sw_minimize_tray", self.config.minimize_to_tray),
+            ("sw_remember_geometry", self.config.remember_window_geometry),
+            ("sw_reduce_animations", self.config.reduce_animations),
+            ("sw_safe_mode", self.config.safe_desktop_documents_mode),
+            ("sw_nested_category_folders", self.config.nested_category_folders),
+            ("sw_smart_rename", self.config.smart_pdf_rename),
+            ("sw_ocr", self.config.use_ocr_fallback),
+            ("sw_ollama", self.config.use_ollama_fallback),
+            ("sw_ai_nesting", self.config.ai_smart_nesting),
+            ("sw_ai_rename", self.config.ai_smart_rename),
+            ("sw_popup_widget", self.config.show_popup_widget),
+            ("sw_quiet_hours", self.config.quiet_hours_enabled),
+            ("sw_local_only_ai", self.config.local_only_ai),
+            ("sw_persistent_indexing", self.config.persistent_content_indexing),
+            ("sw_notif_include_paths", self.config.notification_include_paths),
+            ("sw_auto_backup", self.config.auto_backup_enabled),
+            ("sw_auto_updates", self.config.auto_check_updates),
+        ]
+        for attr, val in pairs_sw:
+            w = getattr(self, attr, None)
+            if w is not None:
+                w.blockSignals(True)
+                w.setChecked(bool(val))
+                w.blockSignals(False)
+        combos = [
+            ("theme_combo", self.config.theme),
+            ("text_scale_combo", self.config.text_scale_pct),
+            ("density_combo", self.config.display_density),
+            ("default_page_combo", self.config.default_opening_page),
+            ("org_mode_combo", self.config.organization_mode),
+            ("dup_combo", self.config.duplicate_policy),
+            ("confirm_thresh_combo", self.config.confirm_large_batch_threshold),
+            ("confirm_large_file_combo", self.config.confirm_large_file_mb),
+            ("ai_depth_combo", self.config.ai_max_depth),
+            ("ocr_page_limit_combo", self.config.ocr_page_limit),
+            ("restore_prot_combo", self.config.restoration_protection_mode),
+            ("history_retention_combo", self.config.history_retention_limit),
+            ("installer_clean_combo", self.config.auto_clean_installers_days),
+            ("perf_profile_combo", self.config.performance_profile),
+            ("worker_conc_combo", self.config.worker_concurrency),
+            ("cache_limit_combo", self.config.cache_limit_mb),
+            ("min_disk_combo", self.config.min_free_disk_mb),
+            ("backup_retention_combo", self.config.backup_retention),
+            ("release_channel_combo", self.config.release_channel),
+        ]
+        for attr, val in combos:
+            c = getattr(self, attr, None)
+            if c is not None:
+                idx = c.findData(val)
+                if idx >= 0:
+                    c.setCurrentIndex(idx)
+        inputs = [
+            ("user_name_input", self.config.user_name),
+            ("ollama_url_input", self.config.ollama_url),
+            ("ollama_model_input", self.config.ollama_model),
+            ("ocr_lang_input", self.config.ocr_languages),
+            ("quiet_start_input", self.config.quiet_hours_start),
+            ("quiet_end_input", self.config.quiet_hours_end),
+            ("screenshots_dir_input", self.config.screenshots_folder),
+            ("pdfs_dir_input", self.config.pdfs_folder),
+            ("other_dir_input", self.config.other_folder),
+        ]
+        for attr, val in inputs:
+            le = getattr(self, attr, None)
+            if le is not None:
+                le.setText(str(val or ""))
+        self._refresh_shortcuts_ui()
+        self._refresh_ai_ocr_readiness()
+
+    def _apply_custom_shortcut(self) -> None:
+        action_id = str(self.shortcut_action_combo.currentData() or "")
+        raw_spec = self.shortcut_key_input.text().strip()
+        norm = normalize_shortcut_spec(raw_spec)
+        if not action_id or not norm:
+            ConfirmDialog.notify(self, self.palette, "Invalid Shortcut", "Enter a valid key combination like 'Ctrl+Shift+K'.", tone="warning")
+            return
+        candidate = dict(getattr(self.config, "custom_shortcuts", {}))
+        candidate[action_id] = norm
+        conflicts = detect_shortcut_conflicts(candidate)
+        if conflicts:
+            c0 = conflicts[0]
+            ConfirmDialog.notify(
+                self,
+                self.palette,
+                "Shortcut Conflict Rejected",
+                f"'{c0['spec']}' already conflicts with '{c0['conflict_with']}'. Choose another key sequence.",
+                tone="warning",
+            )
+            return
+        self.config.custom_shortcuts = candidate
+        self.config.safe_save()
+        if action_id in self._shortcut_actions:
+            self._shortcut_actions[action_id].setShortcuts([QKeySequence(norm)])
+        self.shortcut_key_input.clear()
+        self._refresh_shortcuts_ui()
+        self._show_toast(f"Bound {action_id} to {norm}")
+
+    def _reset_all_shortcuts(self) -> None:
+        self.config.custom_shortcuts = {}
+        self.config.safe_save()
+        for aid, act in self._shortcut_actions.items():
+            act.setShortcuts(key_sequences(aid))
+        self._refresh_shortcuts_ui()
+        self._show_toast("Restored default OS keyboard shortcuts")
+
+    def _refresh_shortcuts_ui(self) -> None:
+        if hasattr(self, "shortcuts_summary_lbl"):
+            self.shortcuts_summary_lbl.setText(shortcuts_summary())
+        if hasattr(self, "shortcuts_table_lbl"):
+            overrides = getattr(self.config, "custom_shortcuts", {})
+            lines = []
+            from dropsort.ui.shortcuts import SHORTCUT_DESCRIPTIONS, format_shortcut_for_os
+
+            for aid, desc in SHORTCUT_DESCRIPTIONS.items():
+                specs = effective_shortcut_specs(aid, overrides)
+                badge = format_shortcut_for_os(specs[0]) if specs else "Unassigned"
+                tag = " (Custom)" if aid in overrides else ""
+                lines.append(f"{badge:<14} —  {desc}{tag}")
+            self.shortcuts_table_lbl.setText("\n".join(lines))
+
+    def _export_sanitized_diagnostics_dialog(self) -> None:
+        default_out = str(Path.home() / f"DropSort_Diagnostics_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json")
+        out_path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Export Sanitized Diagnostics",
+            default_out,
+            "JSON Diagnostics (*.json)",
+        )
+        if not out_path:
+            return
+        written = export_sanitized_diagnostics(
+            Path(out_path),
+            self.config,
+            self.store,
+            watcher_running=self.watcher.is_running,
+        )
+        self._show_toast(f"Exported sanitized diagnostics to {written.name}")
 
     def _refresh_system_health(self) -> None:
         if not hasattr(self, "health_folders_lbl"):
@@ -4646,6 +5068,21 @@ class DropSortMainWindow(QMainWindow):
 
         ocr_ready = bool(shutil.which("tesseract") and shutil.which("pdftoppm"))
         self.health_ocr_lbl.setText("OCR: Ready" if ocr_ready else "OCR: Not installed")
+
+        if hasattr(self, "health_diagnostics_list_layout"):
+            while self.health_diagnostics_list_layout.count():
+                it = self.health_diagnostics_list_layout.takeAt(0)
+                w = it.widget()
+                if w is not None:
+                    w.hide()
+                    w.setParent(None)
+                    w.deleteLater()
+            diag = collect_system_health_diagnostics(self.config, self.store, watcher_running=self.watcher.is_running)
+            for chk in diag["checks"]:
+                row_lbl = QLabel(f"• {chk['component']}: [{chk['status']}]  {chk['detail']}")
+                row_lbl.setWordWrap(True)
+                row_lbl.setObjectName("SettingDesc")
+                self.health_diagnostics_list_layout.addWidget(row_lbl)
 
     def _refresh_autostart_status(self) -> None:
         if not self.config.start_at_login:
@@ -4721,6 +5158,8 @@ class DropSortMainWindow(QMainWindow):
                 self.store.prune_old_history(keep_last=new_limit)
         self.config.auto_clean_installers_days = int(self.installer_clean_combo.currentData() or 0)
         self.config.confirm_large_batch_threshold = int(self.confirm_thresh_combo.currentData() or 15)
+        if hasattr(self, "confirm_large_file_combo"):
+            self.config.confirm_large_file_mb = int(self.confirm_large_file_combo.currentData() or 0)
         self.config.user_name = self.user_name_input.text().strip()
         if hasattr(self, "coffee_url_input"):
             self.config.coffee_url = self.coffee_url_input.text().strip()
@@ -4739,7 +5178,76 @@ class DropSortMainWindow(QMainWindow):
         self.config.ollama_model = self.ollama_model_input.text().strip() or "llama3.2"
         if hasattr(self, "sw_auto_updates"):
             self.config.auto_check_updates = self.sw_auto_updates.isChecked()
-        self.config.save()
+
+        # Module 06 fields
+        if hasattr(self, "sw_launch_tray"):
+            self.config.launch_in_tray = self.sw_launch_tray.isChecked()
+        if hasattr(self, "sw_minimize_tray"):
+            self.config.minimize_to_tray = self.sw_minimize_tray.isChecked()
+        if hasattr(self, "sw_remember_geometry"):
+            self.config.remember_window_geometry = self.sw_remember_geometry.isChecked()
+        if hasattr(self, "default_page_combo"):
+            self.config.default_opening_page = int(self.default_page_combo.currentData() or 0)
+        if hasattr(self, "text_scale_combo"):
+            self.config.text_scale_pct = int(self.text_scale_combo.currentData() or 100)
+        if hasattr(self, "density_combo"):
+            self.config.display_density = str(self.density_combo.currentData() or "comfortable")
+        if hasattr(self, "sw_reduce_animations"):
+            self.config.reduce_animations = self.sw_reduce_animations.isChecked()
+        if hasattr(self, "ocr_lang_input"):
+            self.config.ocr_languages = self.ocr_lang_input.text().strip() or "eng"
+        if hasattr(self, "ocr_page_limit_combo"):
+            self.config.ocr_page_limit = int(self.ocr_page_limit_combo.currentData() or 10)
+        if hasattr(self, "sw_quiet_hours"):
+            self.config.quiet_hours_enabled = self.sw_quiet_hours.isChecked()
+        if hasattr(self, "quiet_start_input"):
+            self.config.quiet_hours_start = self.quiet_start_input.text().strip() or "22:00"
+        if hasattr(self, "quiet_end_input"):
+            self.config.quiet_hours_end = self.quiet_end_input.text().strip() or "07:00"
+        if hasattr(self, "sw_notif_moved"):
+            self.config.notification_events = {
+                "file_moved": self.sw_notif_moved.isChecked(),
+                "batch_complete": self.sw_notif_batch.isChecked(),
+                "errors": self.sw_notif_errors.isChecked(),
+                "updates": bool(self.config.notification_events.get("updates", True)),
+            }
+        if hasattr(self, "sw_notif_group"):
+            self.config.notification_group_batch = self.sw_notif_group.isChecked()
+        if hasattr(self, "sw_local_only_ai"):
+            self.config.local_only_ai = self.sw_local_only_ai.isChecked()
+        if hasattr(self, "authorized_endpoints_input"):
+            self.config.authorized_remote_endpoints = [
+                e.strip() for e in self.authorized_endpoints_input.text().split(",") if e.strip()
+            ]
+        if hasattr(self, "sw_persistent_indexing"):
+            self.config.persistent_content_indexing = self.sw_persistent_indexing.isChecked()
+        if hasattr(self, "sw_notif_include_paths"):
+            self.config.notification_include_paths = self.sw_notif_include_paths.isChecked()
+        if hasattr(self, "perf_profile_combo"):
+            self.config.performance_profile = str(self.perf_profile_combo.currentData() or "balanced")
+        if hasattr(self, "worker_conc_combo"):
+            self.config.worker_concurrency = int(self.worker_conc_combo.currentData() or 2)
+        if hasattr(self, "cache_limit_combo"):
+            self.config.cache_limit_mb = int(self.cache_limit_combo.currentData() or 250)
+        if hasattr(self, "min_disk_combo"):
+            self.config.min_free_disk_mb = int(self.min_disk_combo.currentData() or 0)
+        if hasattr(self, "sw_auto_backup"):
+            self.config.auto_backup_enabled = self.sw_auto_backup.isChecked()
+        if hasattr(self, "backup_retention_combo"):
+            self.config.backup_retention = int(self.backup_retention_combo.currentData() or 7)
+        if hasattr(self, "release_channel_combo"):
+            self.config.release_channel = str(self.release_channel_combo.currentData() or "stable")
+
+        saved_ok, save_err = self.config.safe_save()
+        if not saved_ok:
+            ConfirmDialog.notify(
+                self,
+                self.palette,
+                "Failed to Save Settings",
+                f"Could not write configuration atomically: {save_err}",
+                tone="warning",
+            )
+            return
 
         if self.config.start_at_login != old_autostart:
             ok, msg = set_autostart(self.config.start_at_login)

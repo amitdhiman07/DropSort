@@ -85,3 +85,96 @@ def shortcuts_summary(os_name: Optional[str] = None) -> str:
     ]
     text = "   •   ".join(f"{k}  {v}" for k, v in items)
     return f"{text}   •   {preview_key_label(os_name)}"
+
+
+SHORTCUT_DESCRIPTIONS: Dict[str, str] = {
+    "organize": "Organize all folders now",
+    "check_folders": "Check folders now",
+    "open_folder": "Open active folder",
+    "undo": "Undo last action",
+    "undo_file": "Undo last file only",
+    "undo_batch": "Undo last batch",
+    "find": "Focus global search",
+    "toggle_sidebar": "Toggle sidebar",
+    "toggle_theme": "Toggle Light / Dark theme",
+    "settings": "Open Settings",
+    "close_window": "Close window (keep running if tray active)",
+    "quit": "Quit DropSort",
+}
+for _pi in range(1, 7):
+    _page_names = ("Home", "Review & Organize", "History", "Analytics", "Rules", "Settings")
+    SHORTCUT_DESCRIPTIONS[f"page_{_pi}"] = f"Switch to {_page_names[_pi - 1]}"
+
+
+_OS_RESERVED_SPECS: Dict[int, set[str]] = {
+    0: {"Ctrl+Q", "Ctrl+W", "Ctrl+C", "Ctrl+V", "Ctrl+X", "Ctrl+A", "Ctrl+H"},
+    1: {"Alt+F4", "Ctrl+C", "Ctrl+V", "Ctrl+X", "Ctrl+A"},
+    2: {"Ctrl+Q", "Ctrl+C", "Ctrl+V", "Ctrl+X", "Ctrl+A"},
+}
+
+
+def normalize_shortcut_spec(spec: str) -> str:
+    """Normalize a key sequence string into canonical Qt portable form (e.g. 'Ctrl+O')."""
+    raw = str(spec or "").strip()
+    if not raw:
+        return ""
+    # Allow user to write 'Cmd+O' on macOS or 'Command+O' -> Qt 'Ctrl+O'
+    cleaned = raw.replace("Command+", "Ctrl+").replace("Cmd+", "Ctrl+")
+    seq = QKeySequence(cleaned)
+    return seq.toString(QKeySequence.SequenceFormat.PortableText).strip()
+
+
+def format_shortcut_for_os(spec: str, os_name: Optional[str] = None) -> str:
+    """Render a normalized shortcut spec in native OS notation ('⌘O' on macOS, 'Ctrl+O' elsewhere)."""
+    norm = normalize_shortcut_spec(spec)
+    if not norm:
+        return ""
+    if _os_index(os_name) != 0:
+        return norm
+    symbols = {"Ctrl": "⌘", "Shift": "⇧", "Alt": "⌥", "Meta": "⌃"}
+    parts = norm.split("+")
+    order = ["Meta", "Alt", "Shift", "Ctrl"]
+    mods = [p for p in parts[:-1] if p in symbols]
+    if len(mods) != len(parts) - 1:
+        return norm
+    mods_sorted = sorted(mods, key=order.index)
+    return "".join(symbols[m] for m in mods_sorted) + parts[-1]
+
+
+def effective_shortcut_specs(
+    action: str,
+    custom_shortcuts: Optional[Dict[str, str]] = None,
+    os_name: Optional[str] = None,
+) -> List[str]:
+    """Return active key specs for ``action`` taking validated custom overrides into account."""
+    custom_val = (custom_shortcuts or {}).get(action, "")
+    norm = normalize_shortcut_spec(custom_val)
+    if norm:
+        return [norm]
+    return list(_TABLE.get(action, ([], [], []))[ _os_index(os_name) ])
+
+
+def detect_shortcut_conflicts(
+    custom_shortcuts: Optional[Dict[str, str]] = None,
+    os_name: Optional[str] = None,
+) -> List[Dict[str, str]]:
+    """Detect collisions across DropSort actions and OS-reserved shortcuts (SVAL-41)."""
+    idx = _os_index(os_name)
+    reserved = _OS_RESERVED_SPECS.get(idx, set())
+    used: Dict[str, str] = {}
+    conflicts: List[Dict[str, str]] = []
+    overrides = custom_shortcuts or {}
+
+    for action in sorted(_TABLE.keys()):
+        specs = effective_shortcut_specs(action, custom_shortcuts=overrides, os_name=os_name)
+        for sp in specs:
+            norm = normalize_shortcut_spec(sp)
+            if not norm:
+                continue
+            if action in overrides and norm in reserved and action not in ("quit", "close_window"):
+                conflicts.append({"action": action, "spec": norm, "conflict_with": "OS Reserved Shortcut"})
+            if norm in used:
+                conflicts.append({"action": action, "spec": norm, "conflict_with": used[norm]})
+            else:
+                used[norm] = action
+    return conflicts
