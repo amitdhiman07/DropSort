@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import sys
-from typing import Callable, Dict, List, Optional
+from pathlib import Path
+from typing import Callable, Dict, List, Optional, Tuple
 
 from PySide6.QtCore import QEasingCurve, QPropertyAnimation, QRectF, Qt
 from PySide6.QtGui import QColor, QPainter
 from PySide6.QtWidgets import (
+    QCheckBox,
     QDialog,
     QFrame,
     QGraphicsDropShadowEffect,
@@ -21,10 +23,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from dropsort.organizer import MovePlan
 from dropsort.ui.icons import render_svg_pixmap
 from dropsort.ui.macos_native import configure_macos_frameless_dialog
 from dropsort.ui.theme import Palette
-from dropsort.ui.widgets import draw_glossy_folder_shell, folder_status_colors
+from dropsort.ui.widgets import ModernDropdown, draw_glossy_folder_shell, folder_status_colors
 
 
 class _FolderDialogCard(QFrame):
@@ -546,6 +549,321 @@ class NeedsAttentionDialog(QDialog):
         lay.addLayout(foot)
 
         outer.addWidget(self.card)
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        if not self._mac_dialog_configured and sys.platform == "darwin":
+            self._mac_dialog_configured = configure_macos_frameless_dialog(int(self.winId()))
+
+
+class PlanReviewDialog(QDialog):
+    """Editable destination & filename review dialog for a pending MovePlan."""
+
+    def __init__(
+        self,
+        palette: Palette,
+        plan: MovePlan,
+        target_options: List[Tuple[str, str]],
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setModal(True)
+        self.setWindowFlags(Qt.WindowType.Dialog | Qt.WindowType.FramelessWindowHint)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self._palette = palette
+        self._plan = plan
+        self._mac_dialog_configured = False
+        self.result_action: str = "cancel"  # "approve" | "reset" | "ignore_once" | "ignore_24h" | "ignore_always"
+        self.selected_category: str = plan.classification.category
+        self.selected_subcategory: str = plan.classification.subcategory
+        self.selected_filename: str = plan.dest_path.name
+        self.create_rule: bool = False
+
+        self._orig_category = plan.classification.category
+        self._orig_subcategory = plan.classification.subcategory
+        self._orig_filename = plan.dest_path.name
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(16, 16, 16, 16)
+
+        self.card = _FolderDialogCard(palette, "info")
+        self.card.setMinimumWidth(480)
+        self.card.setMaximumWidth(560)
+        shadow = QGraphicsDropShadowEffect(self.card)
+        shadow.setBlurRadius(34)
+        shadow.setOffset(0, 12)
+        shadow.setColor(QColor(0, 0, 0, 80 if palette.name == "light" else 155))
+        self.card.setGraphicsEffect(shadow)
+
+        lay = QVBoxLayout(self.card)
+        lay.setContentsMargins(24, 34, 24, 22)
+        lay.setSpacing(12)
+
+        hdr = QHBoxLayout()
+        hdr.setSpacing(10)
+        icon_lbl = QLabel()
+        icon_lbl.setFixedSize(36, 36)
+        icon_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        icon_lbl.setStyleSheet(
+            "background: rgba(255, 255, 255, 0.22); border-radius: 11px; border: 1px solid rgba(255, 255, 255, 0.36);"
+        )
+        icon_lbl.setPixmap(render_svg_pixmap("folder", color="#FFFFFF", size=18))
+        hdr.addWidget(icon_lbl)
+
+        title_col = QVBoxLayout()
+        title_col.setSpacing(2)
+        t_lbl = QLabel("Review Proposed Move")
+        t_lbl.setStyleSheet("color: #FFFFFF; font-size: 16px; font-weight: 700; background: transparent; border: none;")
+        s_lbl = QLabel(f"{plan.source_path.name}  •  {plan.classification.reason}")
+        s_lbl.setWordWrap(True)
+        s_lbl.setStyleSheet("color: rgba(255, 255, 255, 0.88); font-size: 12px; background: transparent; border: none;")
+        title_col.addWidget(t_lbl)
+        title_col.addWidget(s_lbl)
+        hdr.addLayout(title_col, stretch=1)
+        lay.addLayout(hdr)
+
+        form_frame = QFrame()
+        form_frame.setStyleSheet(
+            "background: rgba(255, 255, 255, 0.14); border: 1px solid rgba(255, 255, 255, 0.24); border-radius: 12px;"
+        )
+        form = QVBoxLayout(form_frame)
+        form.setContentsMargins(14, 12, 14, 12)
+        form.setSpacing(10)
+
+        dest_lbl = QLabel("Destination folder")
+        dest_lbl.setStyleSheet("color: rgba(255, 255, 255, 0.92); font-size: 11.5px; font-weight: 700; border: none; background: transparent;")
+        form.addWidget(dest_lbl)
+
+        self.dest_combo = ModernDropdown(palette, placeholder="Select destination", compact=True, parent=self)
+        current_key = (
+            f"{plan.classification.category}/{plan.classification.subcategory}"
+            if plan.classification.subcategory
+            else plan.classification.category
+        )
+        seen_keys = set()
+        for label, val in target_options:
+            if val in seen_keys:
+                continue
+            seen_keys.add(val)
+            self.dest_combo.addItem(label, val)
+        if current_key and current_key not in seen_keys:
+            self.dest_combo.addItem(current_key.replace("/", " / "), current_key)
+        idx = self.dest_combo.findData(current_key)
+        if idx >= 0:
+            self.dest_combo.setCurrentIndex(idx)
+        form.addWidget(self.dest_combo)
+
+        name_lbl = QLabel("Target filename")
+        name_lbl.setStyleSheet("color: rgba(255, 255, 255, 0.92); font-size: 11.5px; font-weight: 700; border: none; background: transparent;")
+        form.addWidget(name_lbl)
+
+        self.name_input = QLineEdit(plan.dest_path.name)
+        self.name_input.setStyleSheet(
+            f"QLineEdit {{ background: {palette.bg_surface}; color: {palette.text_primary}; "
+            f"border: 1px solid {palette.border}; border-radius: 10px; padding: 7px 10px; font-size: 12.5px; }}"
+        )
+        form.addWidget(self.name_input)
+
+        self.preview_path_lbl = QLabel("")
+        self.preview_path_lbl.setWordWrap(True)
+        self.preview_path_lbl.setStyleSheet("color: rgba(255, 255, 255, 0.9); font-size: 11.5px; border: none; background: transparent;")
+        form.addWidget(self.preview_path_lbl)
+
+        self.learn_rule_chk = QCheckBox("Create a rule for similar files (only when checked)")
+        self.learn_rule_chk.setChecked(False)
+        self.learn_rule_chk.setStyleSheet("QCheckBox { color: #FFFFFF; font-size: 12px; font-weight: 600; border: none; background: transparent; }")
+        form.addWidget(self.learn_rule_chk)
+        lay.addWidget(form_frame)
+
+        self.dest_combo.currentIndexChanged.connect(lambda _i: self._update_preview_path())
+        self.name_input.textChanged.connect(lambda _t: self._update_preview_path())
+        self._update_preview_path()
+
+        ignore_row = QHBoxLayout()
+        ignore_row.setSpacing(8)
+        self.ignore_once_btn = QPushButton("Ignore once")
+        self.ignore_24h_btn = QPushButton("Ignore 24h")
+        self.ignore_always_btn = QPushButton("Always ignore")
+        self.reset_btn = QPushButton("Reset proposal")
+        for b in (self.ignore_once_btn, self.ignore_24h_btn, self.ignore_always_btn, self.reset_btn):
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.setStyleSheet(
+                "QPushButton { background: rgba(255, 255, 255, 0.16); color: #FFFFFF; "
+                "border: 1px solid rgba(255, 255, 255, 0.30); border-radius: 10px; padding: 5px 10px; font-size: 11.5px; font-weight: 600; }"
+                "QPushButton:hover { background: rgba(255, 255, 255, 0.26); }"
+            )
+            ignore_row.addWidget(b)
+        lay.addLayout(ignore_row)
+
+        self.ignore_once_btn.clicked.connect(lambda: self._finish("ignore_once"))
+        self.ignore_24h_btn.clicked.connect(lambda: self._finish("ignore_24h"))
+        self.ignore_always_btn.clicked.connect(lambda: self._finish("ignore_always"))
+        self.reset_btn.clicked.connect(self._reset_proposal)
+
+        foot = QHBoxLayout()
+        foot.setSpacing(10)
+        foot.addStretch()
+        cancel_btn = QPushButton("Cancel")
+        cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        cancel_btn.setStyleSheet(
+            "QPushButton { background: rgba(255, 255, 255, 0.18); color: #FFFFFF; "
+            "border: 1px solid rgba(255, 255, 255, 0.32); border-radius: 15px; padding: 7px 16px; font-size: 12.5px; font-weight: 600; }"
+        )
+        cancel_btn.clicked.connect(self.reject)
+        self.approve_btn = QPushButton("Approve Move")
+        self.approve_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.approve_btn.setStyleSheet(
+            "QPushButton { background: rgba(255, 255, 255, 0.95); color: #0F172A; "
+            "border: 1px solid rgba(255, 255, 255, 0.72); border-radius: 15px; padding: 7px 18px; font-size: 12.5px; font-weight: 700; }"
+        )
+        self.approve_btn.clicked.connect(lambda: self._finish("approve"))
+        foot.addWidget(cancel_btn)
+        foot.addWidget(self.approve_btn)
+        lay.addLayout(foot)
+
+        outer.addWidget(self.card)
+
+    def _reset_proposal(self) -> None:
+        orig_key = (
+            f"{self._orig_category}/{self._orig_subcategory}"
+            if self._orig_subcategory
+            else self._orig_category
+        )
+        idx = self.dest_combo.findData(orig_key)
+        if idx >= 0:
+            self.dest_combo.setCurrentIndex(idx)
+        self.name_input.setText(self._orig_filename)
+        self.learn_rule_chk.setChecked(False)
+        self._update_preview_path()
+
+    def _update_preview_path(self) -> None:
+        raw = str(self.dest_combo.currentData() or self._orig_category)
+        if "/" in raw:
+            cat, sub = raw.split("/", 1)
+        else:
+            cat, sub = raw, ""
+        name = self.name_input.text().strip() or self._orig_filename
+        root_dir = self._plan.source_root or self._plan.source_path.parent
+        target_dir = root_dir / cat / sub if sub else root_dir / cat
+        self.preview_path_lbl.setText(f"Final path: {target_dir / name}")
+
+    def _finish(self, action: str) -> None:
+        self.result_action = action
+        raw = str(self.dest_combo.currentData() or self._orig_category)
+        if "/" in raw:
+            self.selected_category, self.selected_subcategory = [s.strip() for s in raw.split("/", 1)]
+        else:
+            self.selected_category, self.selected_subcategory = raw.strip(), ""
+        self.selected_filename = self.name_input.text().strip() or self._orig_filename
+        self.create_rule = self.learn_rule_chk.isChecked()
+        self.accept()
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        if not self._mac_dialog_configured and sys.platform == "darwin":
+            self._mac_dialog_configured = configure_macos_frameless_dialog(int(self.winId()))
+
+
+class ConflictResolutionDialog(QDialog):
+    """Conflict resolution dialog for destination collisions before moving."""
+
+    def __init__(
+        self,
+        palette: Palette,
+        plan: MovePlan,
+        on_open_duplicate_radar: Optional[Callable[[], None]] = None,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setModal(True)
+        self.setWindowFlags(Qt.WindowType.Dialog | Qt.WindowType.FramelessWindowHint)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self._palette = palette
+        self._plan = plan
+        self._mac_dialog_configured = False
+        self.choice: str = "cancel"  # "keep_both" | "choose_dest" | "skip" | "duplicate_radar"
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(16, 16, 16, 16)
+
+        self.card = _FolderDialogCard(palette, "warning")
+        self.card.setMinimumWidth(450)
+        self.card.setMaximumWidth(530)
+        shadow = QGraphicsDropShadowEffect(self.card)
+        shadow.setBlurRadius(34)
+        shadow.setOffset(0, 12)
+        shadow.setColor(QColor(0, 0, 0, 80 if palette.name == "light" else 155))
+        self.card.setGraphicsEffect(shadow)
+
+        lay = QVBoxLayout(self.card)
+        lay.setContentsMargins(24, 34, 24, 22)
+        lay.setSpacing(12)
+
+        t_lbl = QLabel("Destination Conflict Detected")
+        t_lbl.setStyleSheet("color: #FFFFFF; font-size: 16px; font-weight: 700; background: transparent; border: none;")
+        lay.addWidget(t_lbl)
+
+        existing = str(plan.conflict_existing_path or plan.dest_path)
+        detail = QLabel(
+            f"A file already exists at:\n{existing}\n\n"
+            f"Proposed safe rename: {plan.dest_path.name}\n"
+            "Existing files are never silently overwritten."
+        )
+        detail.setWordWrap(True)
+        detail.setStyleSheet("color: rgba(255, 255, 255, 0.9); font-size: 12.5px; background: transparent; border: none;")
+        lay.addWidget(detail)
+
+        btns = QVBoxLayout()
+        btns.setSpacing(8)
+        self.keep_both_btn = QPushButton(f"Keep both (rename to '{plan.dest_path.name}')")
+        self.choose_dest_btn = QPushButton("Choose different destination…")
+        self.skip_btn = QPushButton("Skip this file (uncheck)")
+        self.radar_btn = QPushButton("Open Duplicate Radar")
+
+        for btn, primary in (
+            (self.keep_both_btn, True),
+            (self.choose_dest_btn, False),
+            (self.skip_btn, False),
+            (self.radar_btn, False),
+        ):
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            if primary:
+                btn.setStyleSheet(
+                    "QPushButton { background: rgba(255, 255, 255, 0.95); color: #0F172A; "
+                    "border: 1px solid rgba(255, 255, 255, 0.72); border-radius: 12px; padding: 9px 14px; font-size: 12.5px; font-weight: 700; }"
+                )
+            else:
+                btn.setStyleSheet(
+                    "QPushButton { background: rgba(255, 255, 255, 0.16); color: #FFFFFF; "
+                    "border: 1px solid rgba(255, 255, 255, 0.30); border-radius: 12px; padding: 8px 14px; font-size: 12.5px; font-weight: 600; }"
+                    "QPushButton:hover { background: rgba(255, 255, 255, 0.26); }"
+                )
+            btns.addWidget(btn)
+
+        self.radar_btn.setVisible(on_open_duplicate_radar is not None)
+        self.keep_both_btn.clicked.connect(lambda: self._pick("keep_both"))
+        self.choose_dest_btn.clicked.connect(lambda: self._pick("choose_dest"))
+        self.skip_btn.clicked.connect(lambda: self._pick("skip"))
+        self.radar_btn.clicked.connect(lambda: (self._pick("duplicate_radar"), on_open_duplicate_radar() if on_open_duplicate_radar else None))
+        lay.addLayout(btns)
+
+        foot = QHBoxLayout()
+        foot.addStretch()
+        close_btn = QPushButton("Cancel")
+        close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        close_btn.setStyleSheet(
+            "QPushButton { background: rgba(255, 255, 255, 0.18); color: #FFFFFF; "
+            "border: 1px solid rgba(255, 255, 255, 0.32); border-radius: 14px; padding: 6px 14px; font-size: 12px; font-weight: 600; }"
+        )
+        close_btn.clicked.connect(self.reject)
+        foot.addWidget(close_btn)
+        lay.addLayout(foot)
+
+        outer.addWidget(self.card)
+
+    def _pick(self, choice: str) -> None:
+        self.choice = choice
+        self.accept()
 
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)

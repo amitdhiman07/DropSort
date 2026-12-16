@@ -3741,3 +3741,199 @@ def test_module01_accuracy_attention_details_rename_favorites_and_pause(tmp_path
         win._quitting = True
         win.close()
         app.processEvents()
+
+
+
+def test_module02_modes_review_revalidation_conflicts_ai_and_temp_ignore(tmp_path: Path) -> None:
+    os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    from PySide6.QtWidgets import QApplication
+
+    from dropsort.classifier import ClassificationResult
+    from dropsort.organizer import MovePlan, compute_plan_signature
+    from dropsort.ui.dialogs import ConflictResolutionDialog, PlanReviewDialog
+    from dropsort.ui.main_window import DropSortMainWindow
+    from dropsort.ui.widgets import ModernDropdown
+    from dropsort.watcher import DownloadsWatcher
+
+    app = QApplication.instance() or QApplication([])
+
+    dl = tmp_path / "Downloads"
+    desk = tmp_path / "Desktop"
+    dl.mkdir()
+    desk.mkdir()
+
+    cfg = DropSortConfig(
+        watch_dirs=[str(dl), str(desk)],
+        onboarding_completed=True,
+        auto_watch=False,
+        start_at_login=False,
+        organization_mode="smart_review",
+        other_folder="Other",
+    )
+    cfg.set_folder_mode(desk, "manual")
+    assert cfg.get_effective_mode(dl) == "smart_review"
+    assert cfg.get_effective_mode(desk) == "manual"
+    cfg.set_folder_mode(desk, "global")
+    assert cfg.get_effective_mode(desk) == "smart_review"
+
+    store = HistoryStore(db_path=tmp_path / "mod2.db")
+    org = Organizer(cfg, store)
+
+    # 1) Smart Review holds fallback/unknown files when respect_mode=True while Manual holds everything
+    img = dl / "photo.png"
+    img.write_bytes(b"\x89PNG\r\n\x1a\n")
+    weird = dl / "notes_random.customext999"
+    weird.write_text("hello", encoding="utf-8")
+
+    # Confident extension sorts automatically in smart_review; unknown extension routes to review_required
+    out_meta: Dict[str, str] = {}
+    rec_img = org.organize_file(img, check_stability=False, outcome=out_meta, respect_mode=True)
+    assert rec_img is not None
+    assert out_meta.get("status") == "moved"
+    fallback_cls = ClassificationResult(
+        category="Other",
+        subcategory=None,
+        relative_folder=Path("Other"),
+        method="fallback",
+        confidence=0.2,
+        reason="Fallback",
+    )
+    can_auto, _why = org.can_auto_organize(weird, fallback_cls)
+    assert can_auto is False
+    out_weird_meta: Dict[str, str] = {}
+    rec_weird = org.organize_file(weird, check_stability=False, outcome=out_weird_meta, respect_mode=True)
+    assert rec_weird is None
+    assert out_weird_meta.get("status") == "review_required"
+    assert weird.exists()  # untouched in Downloads
+
+    # Manual mode holds even confident extensions in DownloadsWatcher callback
+    cfg.organization_mode = "manual"
+    doc = dl / "invoice.pdf"
+    doc.write_bytes(b"%PDF-1.4\n%test\n")
+    reviewed_paths: list[str] = []
+    watcher = DownloadsWatcher(
+        organizer=org,
+        on_organized=lambda _rec: None,
+        on_review_needed=lambda p, _why: reviewed_paths.append(str(p)),
+    )
+    out_man_meta: Dict[str, str] = {}
+    rec_man = watcher.organizer.organize_file(doc, check_stability=False, outcome=out_man_meta, respect_mode=True)
+    assert rec_man is None
+    assert out_man_meta.get("status") == "review_required"
+
+    # 2) Pre-move revalidation checks: stale signature, outside-scope destination, missing source, symlink
+    cfg.organization_mode = "smart_review"
+    plan = org.plan_file(doc, dl)
+    assert plan is not None
+    plan.approved = True
+    plan.plan_signature = compute_plan_signature(plan)
+    ok, _msg = org.revalidate_plan(plan)
+    assert ok is True
+
+    # Mutate file after approval -> signature becomes stale and blocks move
+    doc.write_bytes(b"%PDF-1.4\n%modified-content-longer\n")
+    ok_stale, msg_stale = org.revalidate_plan(plan)
+    assert ok_stale is False
+    assert "modified" in msg_stale.lower()
+
+    # Invalid outside-scope destination blocked
+    bad_scope = MovePlan(
+        source_path=doc,
+        source_root=dl,
+        dest_path=tmp_path / "OutsideScope" / "invoice.pdf",
+        classification=plan.classification,
+        file_size=doc.stat().st_size,
+        mtime=doc.stat().st_mtime,
+        approved=True,
+    )
+    bad_scope.plan_signature = compute_plan_signature(bad_scope)
+    ok_scope, _ = org.revalidate_plan(bad_scope)
+    assert ok_scope is False
+
+    # Symlink blocked
+    sym = dl / "link.pdf"
+    sym.symlink_to(doc)
+    sym_plan = MovePlan(
+        source_path=sym,
+        source_root=dl,
+        dest_path=dl / "PDFs" / "link.pdf",
+        classification=plan.classification,
+        file_size=10,
+        mtime=sym.lstat().st_mtime,
+    )
+    ok_sym, _ = org.revalidate_plan(sym_plan)
+    assert ok_sym is False
+
+    # Missing source blocked
+    missing_plan = MovePlan(
+        source_path=dl / "does_not_exist.pdf",
+        source_root=dl,
+        dest_path=dl / "PDFs" / "does_not_exist.pdf",
+        classification=plan.classification,
+        file_size=10,
+        mtime=0.0,
+    )
+    ok_miss, _ = org.revalidate_plan(missing_plan)
+    assert ok_miss is False
+
+    # 3) Conflict detection when target already exists in destination
+    pdfs_dir = dl / "PDFs"
+    pdfs_dir.mkdir(parents=True, exist_ok=True)
+    rep = dl / "report.pdf"
+    rep.write_bytes(b"%PDF-1.4\n%new-report\n")
+    (pdfs_dir / "report.pdf").write_bytes(b"%PDF-1.4\n%existing-report\n")
+    conflict_plan = org.plan_file(rep, dl)
+    if conflict_plan and conflict_plan.dest_path.parent != pdfs_dir:
+        (conflict_plan.dest_path.parent).mkdir(parents=True, exist_ok=True)
+        (conflict_plan.dest_path.parent / conflict_plan.source_path.name).write_bytes(b"%PDF-1.4\n%existing\n")
+        conflict_plan = org.plan_file(rep, dl)
+    assert conflict_plan is not None
+    assert conflict_plan.status == "conflict"
+    assert conflict_plan.conflict_existing_path
+
+    # 4) Temporary 24h ignore + remove_ignore returns item on rescan without auto-moving
+    cfg.add_temporary_ignore("report.pdf", hours=24.0)
+    assert cfg.is_temporarily_ignored("report.pdf") is True
+    scanned_names = {p.source_path.name for p in org.scan_plans()}
+    assert "report.pdf" not in scanned_names
+
+    cfg.remove_ignore("report.pdf")
+    assert cfg.is_temporarily_ignored("report.pdf") is False
+    assert rep.exists()  # remained untouched until explicit action
+    rescanned_names = {p.source_path.name for p in org.scan_plans()}
+    assert "report.pdf" in rescanned_names
+
+    # 5) MainWindow + Settings Organization Mode + PlanReviewDialog + ConflictResolutionDialog UI
+    win = DropSortMainWindow(cfg, store, skip_splash=True)
+    assert isinstance(win.org_mode_combo, ModernDropdown)
+
+    rev_dlg = PlanReviewDialog(
+        win.palette,
+        conflict_plan,
+        win._destination_dropdown_options(),
+        parent=win,
+    )
+    assert rev_dlg.learn_rule_chk.isChecked() is False
+    rev_dlg.name_input.setText("Quarterly_Report.pdf")
+    rev_dlg._finish("approve")
+    assert rev_dlg.result_action == "approve"
+    assert rev_dlg.selected_filename == "Quarterly_Report.pdf"
+    assert rev_dlg.create_rule is False
+    rev_dlg.close()
+
+    conf_dlg = ConflictResolutionDialog(win.palette, conflict_plan, lambda: None, parent=win)
+    assert not conf_dlg.grab().isNull()
+    conf_dlg._pick("keep_both")
+    assert conf_dlg.choice == "keep_both"
+    conf_dlg.close()
+
+    # Grouped review notification debounces rapid watcher events into a single notification
+    win._on_watcher_review_needed(str(doc), "Manual approval required")
+    win._on_watcher_review_needed(str(weird), "Manual approval required")
+    assert len(win._pending_review_paths) == 2
+    win._flush_grouped_review_notification()
+    assert win._pending_review_paths == []
+
+    win._quitting = True
+    win.close()
+    app.processEvents()

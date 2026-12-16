@@ -51,6 +51,17 @@ class MovePlan:
     is_exact_duplicate: bool = False
     group_id: str = ""
     group_name: str = ""
+    status: str = "ready"  # "ready" | "needs_review" | "conflict" | "duplicate" | "blocked"
+    approved: bool = False
+    plan_signature: str = ""
+    conflict_existing_path: str = ""
+    source_root: Optional[Path] = None
+
+
+def compute_plan_signature(plan: MovePlan) -> str:
+    """Fingerprint source file stats and target path to detect stale approvals."""
+    payload = f"{plan.source_path}|{plan.mtime:.6f}|{plan.file_size}|{plan.dest_path}"
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
 
 @dataclass
@@ -300,7 +311,8 @@ class Organizer:
         target_name = classification.suggested_name or path.name
         raw_target = dest_dir / target_name
         is_dup = False
-        if raw_target.exists() and self.config.duplicate_policy == "skip_exact":
+        has_name_conflict = raw_target.exists()
+        if has_name_conflict and self.config.duplicate_policy == "skip_exact":
             try:
                 if compute_sha256(path) == compute_sha256(raw_target):
                     is_dup = True
@@ -316,14 +328,29 @@ class Organizer:
             file_size = 0
             mtime = 0.0
 
-        return MovePlan(
+        auto_ok, _why = self.can_auto_organize(path, classification)
+        if is_dup:
+            status = "duplicate"
+        elif has_name_conflict:
+            status = "conflict"
+        elif not auto_ok:
+            status = "needs_review"
+        else:
+            status = "ready"
+
+        plan = MovePlan(
             source_path=path,
             dest_path=dest_path,
             classification=classification,
             file_size=file_size,
             mtime=mtime,
             is_exact_duplicate=is_dup,
+            status=status,
+            approved=False,
+            conflict_existing_path=str(raw_target) if has_name_conflict else "",
         )
+        plan.plan_signature = compute_plan_signature(plan)
+        return plan
 
     def _build_plan_for_classification(
         self,
@@ -338,7 +365,8 @@ class Organizer:
         target_name = classification.suggested_name or path.name
         raw_target = dest_dir / target_name
         is_dup = False
-        if raw_target.exists() and self.config.duplicate_policy == "skip_exact":
+        has_name_conflict = raw_target.exists()
+        if has_name_conflict and self.config.duplicate_policy == "skip_exact":
             try:
                 if compute_sha256(path) == compute_sha256(raw_target):
                     is_dup = True
@@ -354,7 +382,17 @@ class Organizer:
             file_size = 0
             mtime = 0.0
 
-        return MovePlan(
+        auto_ok, _why = self.can_auto_organize(path, classification)
+        if is_dup:
+            status = "duplicate"
+        elif has_name_conflict:
+            status = "conflict"
+        elif not auto_ok:
+            status = "needs_review"
+        else:
+            status = "ready"
+
+        plan = MovePlan(
             source_path=path,
             dest_path=dest_path,
             classification=classification,
@@ -363,7 +401,12 @@ class Organizer:
             is_exact_duplicate=is_dup,
             group_id=group_id,
             group_name=group_name,
+            status=status,
+            approved=False,
+            conflict_existing_path=str(raw_target) if has_name_conflict else "",
         )
+        plan.plan_signature = compute_plan_signature(plan)
+        return plan
 
     def _plan_related_group(
         self,
@@ -666,11 +709,81 @@ class Organizer:
                     file_size=fsize,
                     mtime=fmtime,
                     is_exact_duplicate=False,
+                    source_root=target,
                 )
             )
 
         plans.sort(key=lambda p: p.mtime, reverse=True)
         return plans
+
+    def can_auto_organize(
+        self,
+        path: Path,
+        classification: ClassificationResult,
+    ) -> Tuple[bool, str]:
+        """Enforce Organization mode (automatic / smart_review / manual) before automatic execution."""
+        mode = self.config.get_effective_mode(path.parent)
+        if mode == "manual":
+            return False, "Manual Approval mode — waiting in Review"
+        if mode == "smart_review":
+            if classification.method == "ambiguity-review":
+                return False, "Ambiguous classification — needs review"
+            if classification.method == "fallback" and classification.category != self.config.pdfs_folder:
+                return False, "Fallback classification — needs review"
+            if (
+                classification.method.startswith("ollama")
+                and classification.confidence < float(self.config.ai_confidence_threshold)
+            ):
+                return False, f"AI confidence {int(classification.confidence * 100)}% below threshold"
+        return True, "Approved by mode policy"
+
+    def revalidate_plan(self, plan: MovePlan) -> Tuple[bool, str]:
+        """VAL-01..VAL-25: Revalidate source, filename safety, scope, and stale approvals right before moving."""
+        src = plan.source_path
+        if not src.exists():
+            return False, "Source file no longer exists"
+        if src.is_symlink():
+            return False, "Symbolic links are blocked from movement"
+        if self.config.is_temporarily_ignored(src.name) or src.name in self.config.ignore_filenames:
+            return False, "File is currently ignored"
+        if not plan.group_id and is_ignorable_file(src, self.config):
+            return False, "File is currently ignored or protected"
+        bad_name = plan.dest_path.name
+        if not bad_name or bad_name in (".", "..") or any(ch in bad_name for ch in ("/", "\\", "\x00")):
+            return False, f"Invalid destination filename '{bad_name}'"
+        try:
+            st = src.stat()
+            if plan.approved and (
+                abs(st.st_mtime - plan.mtime) > 1e-3
+                or st.st_size != plan.file_size
+                or (plan.plan_signature and plan.plan_signature != compute_plan_signature(plan))
+            ):
+                plan.approved = False
+                return False, "File modified after approval — review again"
+        except OSError as exc:
+            return False, str(exc)
+        try:
+            dest_parent_res = plan.dest_path.parent.resolve()
+            if self._is_internal_store_file(plan.dest_path):
+                return False, "Destination points to internal DropSort data"
+            allowed = False
+            for r in self.watch_dirs:
+                rr = r.resolve()
+                if dest_parent_res == rr or rr in dest_parent_res.parents:
+                    allowed = True
+                    break
+            if not allowed:
+                root_res = (plan.source_root or src.parent).resolve()
+                src_in_watch = any(r.resolve() == src.parent.resolve() for r in self.watch_dirs if r.exists())
+                if not src_in_watch and (dest_parent_res == root_res or root_res in dest_parent_res.parents):
+                    allowed = True
+            if not allowed:
+                return False, "Destination is outside authorized folder scope"
+            if plan.dest_path.resolve() == src.resolve():
+                return False, "Source and destination are identical"
+        except OSError:
+            return False, "Unable to validate destination scope"
+        return True, "Valid"
 
     def execute_plan(
         self,
@@ -678,7 +791,7 @@ class Organizer:
         check_stability: bool = False,
         batch_id: str = "",
     ) -> Optional[MoveRecord]:
-        """Execute a single MovePlan with file-lock retry and record it in HistoryStore."""
+        """Execute a single MovePlan with pre-move validation, file-lock retry, and HistoryStore logging."""
         src = plan.source_path
         if not src.exists():
             return None
@@ -689,11 +802,21 @@ class Organizer:
         if plan.is_exact_duplicate and self.config.duplicate_policy == "skip_exact":
             return None
 
+        ok, why = self.revalidate_plan(plan)
+        if not ok:
+            if why == "Source and destination are identical":
+                return None
+            raise PermissionError(why)
+
         dest_dir = plan.dest_path.parent
         file_size = retry_on_file_lock(lambda: src.stat().st_size)
         file_hash = retry_on_file_lock(lambda: compute_sha256(src))
 
-        final_dest = retry_on_file_lock(lambda: safe_move_into(src, dest_dir, plan.dest_path.name))
+        # Re-resolve destination right before moving so approved plans never silently overwrite
+        target_name = plan.dest_path.name
+        if (dest_dir / target_name).exists() and not plan.approved:
+            target_name = unique_destination_path(dest_dir, target_name).name
+        final_dest = retry_on_file_lock(lambda: safe_move_into(src, dest_dir, target_name))
 
         return self.store.record_move(
             filename=final_dest.name,
@@ -718,12 +841,13 @@ class Organizer:
         stage_cb: Optional[Callable[[str, str], None]] = None,
         outcome: Optional[Dict[str, str]] = None,
         should_continue: Optional[Callable[[], bool]] = None,
+        respect_mode: bool = False,
     ) -> Optional[MoveRecord]:
         """Plan and execute organization for a single newly arrived file.
 
         If ``outcome`` is given, ``outcome["status"]`` is set to one of: ``ignored``,
         ``unstable`` (still being written; worth retrying), ``unplanned``, ``duplicate``,
-        ``cancelled`` (``should_continue`` said stop, e.g. auto-sort was paused),
+        ``review_required``, ``cancelled`` (``should_continue`` said stop),
         ``missing`` or ``moved``.
         """
         def _status(value: str) -> None:
@@ -748,6 +872,13 @@ class Organizer:
             if stage_cb:
                 stage_cb("idle", path.name)
             return None
+        if respect_mode:
+            permitted, _why = self.can_auto_organize(path, plan.classification)
+            if not permitted:
+                _status("review_required")
+                if stage_cb:
+                    stage_cb("idle", path.name)
+                return None
         dest = (
             f"{plan.classification.category} / {plan.classification.subcategory}"
             if plan.classification.subcategory

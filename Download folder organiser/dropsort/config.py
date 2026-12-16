@@ -288,7 +288,10 @@ class DropSortConfig:
     smart_pdf_rename: bool = False
     auto_clean_installers_days: int = 0
     confirm_large_batch_threshold: int = 15
+    organization_mode: str = "smart_review"  # "automatic", "smart_review", "manual"
+    folder_organization_modes: Dict[str, str] = field(default_factory=dict)
     ignore_filenames: List[str] = field(default_factory=list)
+    temporary_ignores: Dict[str, float] = field(default_factory=dict)
     sidebar_collapsed: bool = False
     theme: str = "light"  # "light" or "dark"
     duplicate_policy: str = "rename"  # "rename" or "skip_exact"
@@ -389,6 +392,55 @@ class DropSortConfig:
         }
         self.custom_extensions = updated
         return True, f"Mapped '{norm}' -> {reg.categories_by_id[cid_or_err].name}"
+
+    def get_effective_mode(self, folder: Optional[Path] = None) -> str:
+        """Return effective organization mode ('automatic', 'smart_review', 'manual') for folder."""
+        valid = ("automatic", "smart_review", "manual")
+        if folder is not None:
+            raw_key = str(Path(folder).expanduser())
+            ov = self.folder_organization_modes.get(raw_key)
+            if ov in valid:
+                return ov
+        return self.organization_mode if self.organization_mode in valid else "smart_review"
+
+    def set_folder_mode(self, folder: str, mode: Optional[str]) -> None:
+        key = str(Path(folder).expanduser())
+        updated = dict(self.folder_organization_modes)
+        if not mode or mode in ("default", "global"):
+            updated.pop(key, None)
+        elif mode in ("automatic", "smart_review", "manual"):
+            updated[key] = mode
+        self.folder_organization_modes = updated
+
+    def is_temporarily_ignored(self, name: str, now: Optional[float] = None) -> bool:
+        cur = time.time() if now is None else now
+        low = (name or "").strip().lower()
+        for pat, expiry in list(self.temporary_ignores.items()):
+            if expiry <= cur:
+                continue
+            if pat.strip().lower() == low:
+                return True
+        return False
+
+    def add_temporary_ignore(self, name: str, hours: float = 24.0) -> None:
+        clean = (name or "").strip()
+        if not clean:
+            return
+        updated = dict(self.temporary_ignores)
+        updated[clean] = time.time() + max(0.1, float(hours)) * 3600.0
+        self.temporary_ignores = updated
+
+    def remove_ignore(self, name: str) -> bool:
+        changed = False
+        if name in self.ignore_filenames:
+            self.ignore_filenames = [x for x in self.ignore_filenames if x != name]
+            changed = True
+        if name in self.temporary_ignores:
+            updated = dict(self.temporary_ignores)
+            updated.pop(name, None)
+            self.temporary_ignores = updated
+            changed = True
+        return changed
 
     @classmethod
     def config_path(cls) -> Path:

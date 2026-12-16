@@ -19,6 +19,7 @@ from PySide6.QtCore import (
 )
 from PySide6.QtGui import (
     QColor,
+    QContextMenuEvent,
     QFont,
     QFontMetrics,
     QMouseEvent,
@@ -500,32 +501,48 @@ class PreviewModel(QAbstractListModel):
             return self.entries[index.row()]
         return None
 
+    @staticmethod
+    def _build_entry(plan: MovePlan, checked: Optional[bool] = None) -> PreviewEntry:
+        cat = plan.classification.category
+        sub = plan.classification.subcategory
+        src_name = plan.source_path.parent.name or "Folder"
+        dup_note = " • Exact duplicate (will skip)" if plan.is_exact_duplicate else ""
+        rename_note = (
+            f" • Renamed from {plan.source_path.name}"
+            if plan.dest_path.name != plan.source_path.name and not plan.is_exact_duplicate
+            else ""
+        )
+        status_note = ""
+        if plan.status == "conflict" and not plan.approved:
+            status_note = " · Conflict"
+        elif plan.status == "needs_review" and not plan.approved:
+            status_note = " · Needs review"
+        elif plan.approved:
+            status_note = " · Approved"
+        if checked is None:
+            checked = (not plan.is_exact_duplicate) and (plan.status != "conflict" or plan.approved)
+        return PreviewEntry(
+            plan=plan,
+            checked=checked,
+            title_text=plan.dest_path.name,
+            detail_text=f"{src_name} • {plan.classification.reason}{rename_note}{dup_note}{status_note}",
+            target_text=f"→ {cat} / {sub}" if sub else f"→ {cat}",
+            size_text=format_bytes(plan.file_size),
+        )
+
     def set_plans(self, plans: List[MovePlan]) -> None:
         self.beginResetModel()
-        entries: List[PreviewEntry] = []
-        for plan in plans:
-            cat = plan.classification.category
-            sub = plan.classification.subcategory
-            src_name = plan.source_path.parent.name or "Folder"
-            dup_note = " • Exact duplicate (will skip)" if plan.is_exact_duplicate else ""
-            rename_note = (
-                f" • Renamed from {plan.source_path.name}"
-                if plan.dest_path.name != plan.source_path.name and not plan.is_exact_duplicate
-                else ""
-            )
-            entries.append(
-                PreviewEntry(
-                    plan=plan,
-                    checked=(not plan.is_exact_duplicate),
-                    title_text=plan.dest_path.name,
-                    detail_text=f"{src_name} • {plan.classification.reason}{rename_note}{dup_note}",
-                    target_text=f"→ {cat} / {sub}" if sub else f"→ {cat}",
-                    size_text=format_bytes(plan.file_size),
-                )
-            )
-        self.entries = entries
+        self.entries = [self._build_entry(plan) for plan in plans]
         self.endResetModel()
         self.selection_changed.emit()
+
+    def refresh_row(self, row: int, checked: Optional[bool] = None) -> None:
+        if 0 <= row < len(self.entries):
+            keep_checked = self.entries[row].checked if checked is None else checked
+            self.entries[row] = self._build_entry(self.entries[row].plan, checked=keep_checked)
+            idx = self.index(row, 0)
+            self.dataChanged.emit(idx, idx)
+            self.selection_changed.emit()
 
     def set_checked(self, row: int, val: bool) -> None:
         if 0 <= row < len(self.entries) and self.entries[row].checked != val:
@@ -718,6 +735,8 @@ class PreviewListView(_InteractiveListView):
 
     ignore_requested = Signal(str)
     selection_changed = Signal()
+    edit_plan_requested = Signal(int)
+    context_menu_requested = Signal(int, QPoint)
 
     def __init__(self, palette: Palette, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -748,6 +767,23 @@ class PreviewListView(_InteractiveListView):
                 event.accept()
                 return
         super().mouseReleaseEvent(event)
+
+    def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            idx = self.indexAt(event.position().toPoint())
+            if idx.isValid():
+                self.edit_plan_requested.emit(idx.row())
+                event.accept()
+                return
+        super().mouseDoubleClickEvent(event)
+
+    def contextMenuEvent(self, event: QContextMenuEvent) -> None:  # noqa: N802
+        idx = self.indexAt(event.pos())
+        if idx.isValid():
+            self.context_menu_requested.emit(idx.row(), event.globalPos())
+            event.accept()
+            return
+        super().contextMenuEvent(event)
 
 
 # ==============================================================================

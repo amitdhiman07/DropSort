@@ -215,6 +215,21 @@ def build_settings_page(win: DropSortMainWindow) -> QWidget:
     win.sw_auto_watch = MaterialSwitch(win.config.auto_watch, win.palette)
     r2 = SettingRow("Auto-sort in background", "Watch for new files and organize them automatically.", win.sw_auto_watch, win.palette)
 
+    win.org_mode_combo = win._make_combo()
+    win.org_mode_combo.setFixedWidth(232)
+    win.org_mode_combo.addItem("Smart Review (Recommended)", "smart_review")
+    win.org_mode_combo.addItem("Fully Automatic", "automatic")
+    win.org_mode_combo.addItem("Manual Approval", "manual")
+    om_idx = win.org_mode_combo.findData(getattr(win.config, "organization_mode", "smart_review"))
+    if om_idx >= 0:
+        win.org_mode_combo.setCurrentIndex(om_idx)
+    r_org_mode = SettingRow(
+        "Organization mode",
+        "Choose whether files sort automatically, pause uncertain ones for review, or require approval.",
+        win.org_mode_combo,
+        win.palette,
+    )
+
     win.sw_safe_mode = MaterialSwitch(win.config.safe_desktop_documents_mode, win.palette)
     r_safe = SettingRow("Safe mode for Desktop & Documents", "Leave personal notes and code untouched on Desktop & Documents while sorting media, PDFs, and installers.", win.sw_safe_mode, win.palette)
 
@@ -311,7 +326,7 @@ def build_settings_page(win: DropSortMainWindow) -> QWidget:
         is_last=True,
     )
 
-    for row in (r1, r2, r_safe, r_nest_cat, r_ren, r3, r4, r5, r6, r_ign, r_upd):
+    for row in (r1, r2, r_org_mode, r_safe, r_nest_cat, r_ren, r3, r4, r5, r6, r_ign, r_upd):
         g_lay.addWidget(row)
         win._setting_rows.append(row)
     win._switches.extend([
@@ -612,6 +627,7 @@ def build_settings_page(win: DropSortMainWindow) -> QWidget:
 
     # Auto-save all settings immediately on interaction
     win.sw_auto_watch.toggled.connect(lambda _v: win._save_settings(toast_text="Auto-sort updated"))
+    win.org_mode_combo.activated.connect(lambda _i: win._save_settings(toast_text="Organization mode updated"))
     win.sw_safe_mode.toggled.connect(lambda _v: win._save_settings(toast_text="Safe mode updated"))
     win.sw_nested_category_folders.toggled.connect(
         lambda _v: win._save_settings(toast_text="Nested folder structure updated")

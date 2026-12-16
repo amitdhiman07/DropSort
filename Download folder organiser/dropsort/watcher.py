@@ -92,11 +92,13 @@ class DownloadsWatcher:
         on_organized: Optional[Callable[[MoveRecord], None]] = None,
         on_error: Optional[Callable[[str], None]] = None,
         on_stage: Optional[Callable[[str, str], None]] = None,
+        on_review_needed: Optional[Callable[[Path, str], None]] = None,
     ) -> None:
         self.organizer = organizer
         self.on_organized = on_organized
         self.on_error = on_error
         self.on_stage = on_stage
+        self.on_review_needed = on_review_needed
 
         self._queue: queue.Queue[Optional[Path]] = queue.Queue()
         self._pending: Set[str] = set()
@@ -164,12 +166,17 @@ class DownloadsWatcher:
                     stage_cb=self.on_stage,
                     outcome=outcome,
                     should_continue=lambda: self._running,
+                    respect_mode=True,
                 )
                 key = str(item)
                 if record:
                     self._retry_counts.pop(key, None)
                     if self.on_organized:
                         self.on_organized(record)
+                elif outcome.get("status") == "review_required":
+                    self._retry_counts.pop(key, None)
+                    if self.on_review_needed:
+                        self.on_review_needed(item, "Needs Review")
                 elif self._running and outcome.get("status") == "unstable" and item.exists():
                     # Browser/OS is still writing/flushing; schedule a bounded retry.
                     # Intentional skips (duplicates, ignored, unmatched) are never retried.

@@ -48,7 +48,7 @@ from dropsort import __app_name__, __version__
 from dropsort.classifier import preview_filename_route, suggest_keyword_from_filename
 from dropsort.config import DEFAULT_CATEGORY_EXTENSIONS, DropSortConfig
 from dropsort.extension_registry import evaluate_protection, get_extension_registry, resolve_extension
-from dropsort.organizer import MovePlan, Organizer
+from dropsort.organizer import MovePlan, Organizer, compute_plan_signature, unique_destination_path
 from dropsort.pdf_analyzer import classify_pdf, test_ollama_connection
 from dropsort.platform_utils import (
     create_latest_smart_folder,
@@ -69,7 +69,7 @@ from dropsort.ui.animations import AnimatedStackedWidget
 from dropsort.ui.avatars import AVATAR_SPECS, render_cartoon_avatar, render_cartoon_avatar_icon
 from dropsort.ui.coffee_studio import CoffeeSupportDialog
 from dropsort.ui.data_table import FilterableDataTable, TableColumn, TableRow
-from dropsort.ui.dialogs import ConfirmDialog, FileDetailsDialog, NeedsAttentionDialog
+from dropsort.ui.dialogs import ConfirmDialog, ConflictResolutionDialog, FileDetailsDialog, NeedsAttentionDialog, PlanReviewDialog
 from dropsort.ui.drop_overlay import DropOverlay
 from dropsort.ui.duplicate_radar import DuplicateRadarDialog
 from dropsort.ui.icons import render_svg_icon, render_svg_pixmap
@@ -128,6 +128,7 @@ class DropSortMainWindow(QMainWindow):
     file_organized_signal = Signal(object)
     watcher_error_signal = Signal(str)
     watcher_stage_signal = Signal(str, str)
+    review_needed_signal = Signal(str, str)
 
     def __init__(
         self,
@@ -193,15 +194,23 @@ class DropSortMainWindow(QMainWindow):
         self._search_timer.setInterval(120)
         self._search_timer.timeout.connect(self._refresh_active_data_view)
 
+        self._pending_review_paths: List[str] = []
+        self._review_notify_timer = QTimer(self)
+        self._review_notify_timer.setSingleShot(True)
+        self._review_notify_timer.setInterval(650)
+        self._review_notify_timer.timeout.connect(self._flush_grouped_review_notification)
+
         self.watcher = DownloadsWatcher(
             organizer=self.organizer,
             on_organized=lambda rec: self.file_organized_signal.emit(rec),
             on_error=lambda msg: self.watcher_error_signal.emit(msg),
             on_stage=lambda st, detail: self.watcher_stage_signal.emit(st, detail),
+            on_review_needed=lambda p, why: self.review_needed_signal.emit(str(p), why),
         )
         self.file_organized_signal.connect(self._on_file_organized)
         self.watcher_error_signal.connect(self._on_watcher_error)
         self.watcher_stage_signal.connect(self._on_organize_stage)
+        self.review_needed_signal.connect(self._on_watcher_review_needed)
 
         self.setWindowTitle(__app_name__)
         self._mac_chrome_applied = False
@@ -856,6 +865,8 @@ class DropSortMainWindow(QMainWindow):
         self.preview_list_view = PreviewListView(self.palette)
         self.preview_list_view.ignore_requested.connect(self._ignore_filename)
         self.preview_list_view.selection_changed.connect(self._update_preview_selection_count)
+        self.preview_list_view.edit_plan_requested.connect(self._open_plan_review_dialog)
+        self.preview_list_view.context_menu_requested.connect(self._open_preview_context_menu)
         self.preview_body_stack.addWidget(self.preview_list_view)
 
         preview_empty = QWidget()
@@ -1956,8 +1967,8 @@ class DropSortMainWindow(QMainWindow):
         self._run_organize_worker()
 
     def _organize_selected_preview(self) -> None:
-        selected = [row.plan for row in self._preview_rows if row.is_checked() and not row.plan.is_exact_duplicate]
-        if not selected:
+        selected_rows = [row for row in self._preview_rows if row.is_checked() and not row.plan.is_exact_duplicate]
+        if not selected_rows:
             ConfirmDialog.notify(
                 self,
                 self.palette,
@@ -1966,6 +1977,48 @@ class DropSortMainWindow(QMainWindow):
                 tone="info",
             )
             return
+        for row_idx, entry in enumerate(self.preview_list_view.model_ref.entries):
+            if entry.checked and entry.plan.status == "conflict" and not entry.plan.approved:
+                if not self._open_conflict_dialog(row_idx):
+                    return
+                selected_rows = [r for r in self._preview_rows if r.is_checked() and not r.plan.is_exact_duplicate]
+                break
+        selected = [row.plan for row in selected_rows if not (row.plan.status == "conflict" and not row.plan.approved)]
+        if not selected:
+            return
+        if self._ai_reorg_folder is not None:
+            new_folders = len({str(p.dest_path.parent) for p in selected if not p.dest_path.parent.exists()})
+            ok = ConfirmDialog.ask(
+                parent=self,
+                palette=self.palette,
+                title=f"Apply AI reorganization to {len(selected)} file(s)?",
+                message=(
+                    f"DropSort will move {len(selected)} file(s) inside '{self._ai_reorg_folder.name}' "
+                    f"and create {new_folders} new subfolder(s)."
+                ),
+                confirm_text=f"Apply {len(selected)} moves",
+                cancel_text="Review more",
+                detail_pill=f"{len(selected)} moves · {new_folders} new folders · 0 deletions",
+                tone="info",
+            )
+            if not ok:
+                return
+        elif len(selected) >= self.config.confirm_large_batch_threshold:
+            ok = ConfirmDialog.ask(
+                parent=self,
+                palette=self.palette,
+                title=f"Organize {len(selected)} selected files?",
+                message="Selected files will be moved safely into their reviewed folders.",
+                confirm_text=f"Organize {len(selected)} files",
+                cancel_text="Cancel",
+                detail_pill=f"{len(selected)} moves · 0 deletions",
+                tone="info",
+            )
+            if not ok:
+                return
+        for plan in selected:
+            plan.approved = True
+            plan.plan_signature = compute_plan_signature(plan)
         self._run_organize_worker(plans=selected)
 
     def _run_organize_worker(self, plans: Optional[List[MovePlan]] = None) -> None:
@@ -2091,6 +2144,136 @@ class DropSortMainWindow(QMainWindow):
         self.ignore_patterns_input.setText(", ".join(self.config.ignore_filenames))
         self._show_toast(f"Ignored '{filename}'", undo_cb=lambda: self._unignore_filename(filename))
         self._start_background_scan()
+
+    def _ignore_once_plan(self, row_idx: int) -> None:
+        entries = self.preview_list_view.model_ref.entries
+        if not (0 <= row_idx < len(entries)):
+            return
+        target_plan = entries[row_idx].plan
+        self._all_plans = [p for p in self._all_plans if p.source_path != target_plan.source_path]
+        self._render_dry_run_plans(self._all_plans)
+        self._update_summary_tiles()
+        self._update_preview_badge()
+        self._show_toast(f"Skipped '{target_plan.source_path.name}' once for this scan")
+
+    def _ignore_temporarily(self, filename: str, hours: float = 24.0) -> None:
+        self.config.add_temporary_ignore(filename, hours=hours)
+        self.config.save()
+        self._show_toast(
+            f"Ignored '{filename}' for {int(hours)}h",
+            undo_cb=lambda: self._remove_ignored_item(filename),
+        )
+        self._start_background_scan()
+
+    def _remove_ignored_item(self, filename: str) -> None:
+        self.config.remove_ignore(filename)
+        self.config.save()
+        self.ignored_lbl.setText(f"{len(self.config.ignore_filenames)} ignored")
+        self.ignore_patterns_input.setText(", ".join(self.config.ignore_filenames))
+        self._show_toast(f"Removed ignore for '{filename}' — scanning without auto-moving")
+        self._start_background_scan()
+
+    def _destination_dropdown_options(self) -> List[Tuple[str, str]]:
+        options: List[Tuple[str, str]] = []
+        for cat_name, sub_list in self._move_targets():
+            options.append((cat_name, cat_name))
+            for sub_name in sub_list:
+                options.append((f"{cat_name} / {sub_name}", f"{cat_name}/{sub_name}"))
+        return options
+
+    def _open_plan_review_dialog(self, row_idx: int) -> bool:
+        entries = self.preview_list_view.model_ref.entries
+        if not (0 <= row_idx < len(entries)):
+            return False
+        plan = entries[row_idx].plan
+        dlg = PlanReviewDialog(
+            palette=self.palette,
+            plan=plan,
+            target_options=self._destination_dropdown_options(),
+            parent=self,
+        )
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return False
+        if dlg.result_action == "ignore_once":
+            self._ignore_once_plan(row_idx)
+            return False
+        if dlg.result_action == "ignore_24h":
+            self._ignore_temporarily(plan.source_path.name, hours=24.0)
+            return False
+        if dlg.result_action == "ignore_always":
+            self._ignore_filename(plan.source_path.name)
+            return False
+        if dlg.result_action == "approve":
+            orig_cat = plan.classification.category
+            orig_sub = plan.classification.subcategory
+            plan.classification.category = dlg.selected_category
+            plan.classification.subcategory = dlg.selected_subcategory
+            root_dir = plan.source_root or self._ai_reorg_folder or plan.source_path.parent
+            target_dir = (
+                root_dir / dlg.selected_category / dlg.selected_subcategory
+                if dlg.selected_subcategory
+                else root_dir / dlg.selected_category
+            )
+            chosen_name = dlg.selected_filename or plan.dest_path.name
+            plan.dest_path = unique_destination_path(target_dir, chosen_name)
+            plan.status = "ready"
+            plan.approved = True
+            plan.plan_signature = compute_plan_signature(plan)
+            if dlg.create_rule and (dlg.selected_category != orig_cat or dlg.selected_subcategory != orig_sub):
+                kw = suggest_keyword_from_filename(plan.source_path.stem)
+                if kw:
+                    self._learn_rule_keyword(dlg.selected_category, dlg.selected_subcategory or None, kw)
+            self.preview_list_view.model_ref.refresh_row(row_idx, checked=True)
+            self._show_toast(f"Updated move for '{plan.source_path.name}'")
+            return True
+        return False
+
+    def _open_conflict_dialog(self, row_idx: int) -> bool:
+        entries = self.preview_list_view.model_ref.entries
+        if not (0 <= row_idx < len(entries)):
+            return False
+        plan = entries[row_idx].plan
+        dlg = ConflictResolutionDialog(
+            palette=self.palette,
+            plan=plan,
+            on_open_duplicate_radar=self._review_global_duplicates,
+            parent=self,
+        )
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return False
+        if dlg.choice == "keep_both":
+            plan.status = "ready"
+            plan.approved = True
+            plan.plan_signature = compute_plan_signature(plan)
+            self.preview_list_view.model_ref.refresh_row(row_idx, checked=True)
+            return True
+        if dlg.choice == "choose_dest":
+            return self._open_plan_review_dialog(row_idx)
+        if dlg.choice == "skip":
+            self.preview_list_view.model_ref.refresh_row(row_idx, checked=False)
+            return True
+        return False
+
+    def _open_preview_context_menu(self, row_idx: int, global_pos: QPoint) -> None:
+        entries = self.preview_list_view.model_ref.entries
+        if not (0 <= row_idx < len(entries)):
+            return
+        plan = entries[row_idx].plan
+        menu = QMenu(self)
+        self._style_popup_menu(menu)
+        review_act = menu.addAction("Review / Edit destination…")
+        review_act.triggered.connect(lambda _c=False: self._open_plan_review_dialog(row_idx))
+        if plan.status == "conflict":
+            conflict_act = menu.addAction("Resolve conflict…")
+            conflict_act.triggered.connect(lambda _c=False: self._open_conflict_dialog(row_idx))
+        menu.addSeparator()
+        ign_once_act = menu.addAction("Ignore once (skip this scan)")
+        ign_once_act.triggered.connect(lambda _c=False: self._ignore_once_plan(row_idx))
+        ign_24h_act = menu.addAction("Ignore for 24 hours")
+        ign_24h_act.triggered.connect(lambda _c=False: self._ignore_temporarily(plan.source_path.name, hours=24.0))
+        ign_always_act = menu.addAction("Always ignore")
+        ign_always_act.triggered.connect(lambda _c=False: self._ignore_filename(plan.source_path.name))
+        menu.exec(global_pos)
 
     def _unignore_filename(self, filename: str) -> None:
         self.config.ignore_filenames = [f for f in self.config.ignore_filenames if f != filename]
@@ -2957,6 +3140,37 @@ class DropSortMainWindow(QMainWindow):
             action_cb=undo_cb,
         )
         self._mark_views_dirty_and_refresh_active()
+        self._start_background_scan()
+
+    def _on_watcher_review_needed(self, path_str: str, _reason: str) -> None:
+        if path_str not in self._pending_review_paths:
+            self._pending_review_paths.append(path_str)
+        self._review_notify_timer.start()
+
+    def _flush_grouped_review_notification(self) -> None:
+        pending = list(self._pending_review_paths)
+        self._pending_review_paths.clear()
+        if not pending:
+            return
+        count = len(pending)
+        title = f"{count} file(s) need your attention" if count > 1 else "1 file needs your review"
+        detail = (
+            f"Held {count} file(s) in Preview for review."
+            if count > 1
+            else f"'{Path(pending[0]).name}' is awaiting your approval in Preview."
+        )
+        self._show_toast(
+            title,
+            action_label="Open Preview",
+            undo_cb=lambda: self._switch_page(1),
+        )
+        self._show_avatar_popup(
+            "thinking",
+            title,
+            detail,
+            action_label="Review",
+            action_cb=lambda: self._switch_page(1),
+        )
         self._start_background_scan()
 
     def _on_watcher_error(self, message: str) -> None:
@@ -3845,6 +4059,8 @@ class DropSortMainWindow(QMainWindow):
         old_auto_watch = self.config.auto_watch
 
         self.config.auto_watch = self.sw_auto_watch.isChecked()
+        if hasattr(self, "org_mode_combo"):
+            self.config.organization_mode = str(self.org_mode_combo.currentData() or "smart_review")
         if self.config.auto_watch and not old_auto_watch:
             self._paused = False  # switching auto-sort on is an explicit resume
             self.config.auto_sort_paused = False
@@ -3895,7 +4111,10 @@ class DropSortMainWindow(QMainWindow):
         self._refresh_system_health()
         self._mark_views_dirty_and_refresh_active()
         if toast_text in (
+            "Auto-sort updated",
+            "Organization mode updated",
             "Safe mode updated",
+            "Nested folder structure updated",
             "Smart PDF rename updated",
             "Duplicate policy updated",
             "OCR preference updated",

@@ -70,6 +70,8 @@ def _is_ignorable_name(path: Path, config: DropSortConfig, allow_disk_metadata: 
         return True
     if name_low.endswith(".savedsearch") or name_low.endswith(".search-ms"):
         return True
+    if config.is_temporarily_ignored(path.name):
+        return True
     if evaluate_protection(
         path,
         ignore_globs=config.ignore_filenames,
@@ -509,6 +511,8 @@ def inspect_file_route(
             return None, hit.action.lower(), hit.reason
         return None, "skip", "Directory or missing path"
 
+    if config.is_temporarily_ignored(path.name):
+        return None, "skip", "Temporarily ignored"
     hit = evaluate_protection(
         path,
         ignore_globs=config.ignore_filenames,
