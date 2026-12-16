@@ -9,6 +9,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 from PySide6.QtCore import (
     QEasingCurve,
+    QEvent,
     QPoint,
     QPropertyAnimation,
     QSize,
@@ -89,8 +90,10 @@ from dropsort.ui.widgets import (
     FlowLayout,
     GoogleSearchBar,
     MaterialSwitch,
+    PrimaryActionButton,
     ProgressStrip,
     SettingRow,
+    SidebarHoverPill,
     StatTile,
     StatusBadge,
     ToastBanner,
@@ -194,6 +197,7 @@ class DropSortMainWindow(QMainWindow):
 
         self.setWindowTitle(__app_name__)
         self._mac_chrome_applied = False
+        self.sidebar_hover_pill = SidebarHoverPill(self.palette, self)
         self.popup_widget = AvatarNotificationWidget(self.palette, host_window=self)
         self.popup_widget.open_app_requested.connect(self._show_window)
         icon_name = "dropsort_icon.ico" if get_os_name() == "windows" else "dropsort_icon.png"
@@ -284,9 +288,10 @@ class DropSortMainWindow(QMainWindow):
 
         self.brand_row = QHBoxLayout()
         self.brand_row.setContentsMargins(2, 0, 0, 8)
-        self.brand_row.setSpacing(8)
+        self.brand_row.setSpacing(9)
         self.logo_lbl = QLabel()
-        self.logo_lbl.setFixedSize(26, 26)
+        self.logo_lbl.setFixedSize(28, 28)
+        self.logo_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.brand_row.addWidget(self.logo_lbl)
 
         self.brand_title_lbl = QLabel(__app_name__)
@@ -300,22 +305,28 @@ class DropSortMainWindow(QMainWindow):
         self.sidebar_toggle_btn = QPushButton()
         self.sidebar_toggle_btn.setObjectName("SidebarToggleBtn")
         self.sidebar_toggle_btn.setFixedSize(30, 30)
-        self.sidebar_toggle_btn.setIconSize(QSize(16, 16))
+        self.sidebar_toggle_btn.setIconSize(QSize(14, 14))
+        self.sidebar_toggle_btn.setProperty("hover_label", "Expand sidebar")
+        self.sidebar_toggle_btn.installEventFilter(self)
         self.sidebar_toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.sidebar_toggle_btn.clicked.connect(self._toggle_sidebar)
         self.brand_row.addWidget(self.sidebar_toggle_btn)
         side.addLayout(self.brand_row)
 
-        self.fab_btn = QPushButton(" Organize now")
-        self.fab_btn.setObjectName("FabBtn")
-        self.fab_btn.setIconSize(QSize(16, 16))
+        self.fab_btn = PrimaryActionButton("Organize now", "organize", self.palette)
         self.fab_btn.setToolTip("Organize pending files across all watched folders")
-        self.fab_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.fab_btn.setProperty("hover_label", "Organize now")
+        self.fab_btn.installEventFilter(self)
         self.fab_btn.clicked.connect(self._organize_now)
         side.addWidget(self.fab_btn)
         side.addSpacing(10)
+        # Shown only when collapsed: separates the action button from the nav icons
+        self.div_fab = QFrame()
+        self.div_fab.setObjectName("SidebarDivider")
+        self.div_fab.setVisible(self._sidebar_collapsed)
+        side.addWidget(self.div_fab)
 
-        self.views_heading = QLabel("WORKSPACE")
+        self.views_heading = QLabel("MENU")
         self.views_heading.setObjectName("SidebarHeading")
         side.addWidget(self.views_heading)
 
@@ -334,6 +345,8 @@ class DropSortMainWindow(QMainWindow):
             btn.setIconSize(QSize(17, 17))
             btn.setProperty("icon_name", icon_name)
             btn.setProperty("full_label", label)
+            btn.setProperty("hover_label", label)
+            btn.installEventFilter(self)
             btn.setToolTip(tip)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.clicked.connect(lambda checked=False, i=idx: self._switch_page(i))
@@ -343,6 +356,7 @@ class DropSortMainWindow(QMainWindow):
                 badge_lay.addStretch()
                 self.preview_count_badge = QLabel("")
                 self.preview_count_badge.setObjectName("NavCountBadge")
+                self.preview_count_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
                 self.preview_count_badge.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
                 self.preview_count_badge.setVisible(False)
                 badge_lay.addWidget(self.preview_count_badge)
@@ -356,7 +370,7 @@ class DropSortMainWindow(QMainWindow):
         side.addSpacing(8)
 
         folders_hdr_row = QHBoxLayout()
-        folders_hdr_row.setContentsMargins(0, 0, 0, 2)
+        folders_hdr_row.setContentsMargins(0, 0, 0, 4)
         folders_hdr_row.setSpacing(4)
         self.folders_heading = QLabel("FOLDERS")
         self.folders_heading.setObjectName("SidebarHeading")
@@ -365,18 +379,33 @@ class DropSortMainWindow(QMainWindow):
         self.folders_spacer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         self.folders_spacer.setStyleSheet("background: transparent;")
         folders_hdr_row.addWidget(self.folders_spacer)
-        self.side_add_btn = QPushButton("+ Add")
-        self.side_add_btn.setObjectName("SidebarAddBtn")
-        self.side_add_btn.setToolTip("Add a new folder to watch and organize")
-        self.side_add_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.side_add_btn.clicked.connect(self._quick_add_folder)
-        folders_hdr_row.addWidget(self.side_add_btn)
         side.addLayout(folders_hdr_row)
+
+        self.folders_card = QWidget()
+        self.folders_card.setObjectName("SidebarFoldersCard")
+        self.folders_card.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.folders_card.setProperty("collapsed", "true" if self._sidebar_collapsed else "false")
+        self.folders_card_layout = QVBoxLayout(self.folders_card)
+        if self._sidebar_collapsed:
+            self.folders_card_layout.setContentsMargins(0, 6, 0, 6)
+        else:
+            self.folders_card_layout.setContentsMargins(6, 6, 6, 8)
+        self.folders_card_layout.setSpacing(6)
 
         self.sidebar_folders_layout = QVBoxLayout()
         self.sidebar_folders_layout.setContentsMargins(0, 0, 0, 0)
         self.sidebar_folders_layout.setSpacing(3)
-        side.addLayout(self.sidebar_folders_layout)
+        self.folders_card_layout.addLayout(self.sidebar_folders_layout)
+
+        self.side_add_btn = QPushButton("+ Add folder")
+        self.side_add_btn.setObjectName("SidebarAddBtn")
+        self.side_add_btn.setProperty("hover_label", "Add folder")
+        self.side_add_btn.installEventFilter(self)
+        self.side_add_btn.setToolTip("Add a new folder to watch and organize")
+        self.side_add_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.side_add_btn.clicked.connect(self._quick_add_folder)
+        self.folders_card_layout.addWidget(self.side_add_btn, alignment=Qt.AlignmentFlag.AlignCenter)
+        side.addWidget(self.folders_card)
         side.addStretch()
 
         self.div_footer = QFrame()
@@ -390,6 +419,8 @@ class DropSortMainWindow(QMainWindow):
             btn.setIconSize(QSize(17, 17))
             btn.setProperty("icon_name", icon_name)
             btn.setProperty("full_label", label)
+            btn.setProperty("hover_label", label)
+            btn.installEventFilter(self)
             btn.setToolTip(tip)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.clicked.connect(lambda checked=False, i=idx: self._switch_page(i))
@@ -400,6 +431,8 @@ class DropSortMainWindow(QMainWindow):
         self.coffee_btn = QPushButton(" Buy coffee")
         self.coffee_btn.setObjectName("NavBtn")
         self.coffee_btn.setIconSize(QSize(17, 17))
+        self.coffee_btn.setProperty("hover_label", "Buy coffee")
+        self.coffee_btn.installEventFilter(self)
         self.coffee_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.coffee_btn.clicked.connect(self._open_coffee_studio)
         coffee_badge_lay = QHBoxLayout(self.coffee_btn)
@@ -416,6 +449,8 @@ class DropSortMainWindow(QMainWindow):
         self.profile_btn = QPushButton()
         self.profile_btn.setObjectName("SidebarProfileBtn")
         self.profile_btn.setIconSize(QSize(24, 24))
+        self.profile_btn.setProperty("hover_label", "Profile & Settings")
+        self.profile_btn.installEventFilter(self)
         self.profile_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.profile_btn.clicked.connect(lambda: self._switch_page(5))
         side.addWidget(self.profile_btn)
@@ -1316,10 +1351,11 @@ class DropSortMainWindow(QMainWindow):
 
     def _refresh_profile_ui(self) -> None:
         display_name = self.config.user_name.strip() or "Personalize"
-        avatar_size = 24
+        avatar_size = 26
         self.profile_btn.setIcon(QIcon(render_cartoon_avatar(self.config.user_avatar, size=avatar_size)))
         self.profile_btn.setIconSize(QSize(avatar_size, avatar_size))
         self.profile_btn.setProperty("collapsed", "true" if self._sidebar_collapsed else "false")
+        self.profile_btn.setProperty("hover_label", display_name)
         self.profile_btn.setToolTip(f"{display_name} — Profile & Preferences")
         self.profile_btn.style().unpolish(self.profile_btn)
         self.profile_btn.style().polish(self.profile_btn)
@@ -1415,6 +1451,10 @@ class DropSortMainWindow(QMainWindow):
             self._apply_sidebar_collapsed_content(self._sidebar_collapsed)
         finally:
             self.setUpdatesEnabled(True)
+        if hasattr(self, "folders_card_layout"):
+            self.folders_card_layout.activate()
+        if self.sidebar.layout() is not None:
+            self.sidebar.layout().activate()
 
     @staticmethod
     def _folder_icon_name(key: str, label: str) -> str:
@@ -1431,42 +1471,66 @@ class DropSortMainWindow(QMainWindow):
             return "Images"
         return "folder"
 
+    def eventFilter(self, watched, event) -> bool:  # noqa: N802
+        if hasattr(self, "sidebar_hover_pill"):
+            ev_t = event.type()
+            if self._sidebar_collapsed and ev_t == QEvent.Type.Enter:
+                hover_label = watched.property("hover_label")
+                if hover_label and hasattr(watched, "isVisible") and watched.isVisible():
+                    self.sidebar_hover_pill.show_for_widget(watched, str(hover_label))
+            elif ev_t in (QEvent.Type.Leave, QEvent.Type.Hide, QEvent.Type.MouseButtonPress):
+                self.sidebar_hover_pill.hide()
+        return super().eventFilter(watched, event)
+
     def _apply_sidebar_collapsed_content(self, collapsed: bool) -> None:
+        if hasattr(self, "sidebar_hover_pill"):
+            self.sidebar_hover_pill.hide()
         self.brand_title_lbl.setVisible(not collapsed)
         self.logo_lbl.setVisible(not collapsed)
         self.brand_spacer.setVisible(not collapsed)
         self.views_heading.setVisible(not collapsed)
         self.folders_heading.setVisible(not collapsed)
         self.folders_spacer.setVisible(not collapsed)
+        self.div_fab.setVisible(collapsed)
         side_key = shortcut_label("toggle_sidebar")
         self.sidebar_toggle_btn.setToolTip(
             f"Expand sidebar ({side_key})" if collapsed else f"Collapse sidebar ({side_key})"
         )
+        self.sidebar_toggle_btn.setProperty("collapsed", "true" if collapsed else "false")
+        self.sidebar_toggle_btn.style().unpolish(self.sidebar_toggle_btn)
+        self.sidebar_toggle_btn.style().polish(self.sidebar_toggle_btn)
+        self.sidebar_toggle_btn.setIcon(
+            render_svg_icon(
+                "chevron_right" if collapsed else "chevron_left",
+                color=self.palette.text_primary,
+                size=14,
+            )
+        )
         self.brand_row.setContentsMargins(0 if collapsed else 2, 0, 0, 8)
         self.sidebar_toggle_btn.setFixedSize(40 if collapsed else 30, 34 if collapsed else 30)
 
-        self.fab_btn.setProperty("collapsed", "true" if collapsed else "false")
-        self.fab_btn.style().unpolish(self.fab_btn)
-        self.fab_btn.style().polish(self.fab_btn)
+        if hasattr(self, "folders_card"):
+            self.folders_card.setProperty("collapsed", "true" if collapsed else "false")
+            self.folders_card.style().unpolish(self.folders_card)
+            self.folders_card.style().polish(self.folders_card)
+            if collapsed:
+                self.folders_card_layout.setContentsMargins(0, 6, 0, 6)
+            else:
+                self.folders_card_layout.setContentsMargins(6, 6, 6, 8)
+
+        self.fab_btn.set_collapsed(collapsed)
         self.side_add_btn.setProperty("collapsed", "true" if collapsed else "false")
         self.side_add_btn.style().unpolish(self.side_add_btn)
         self.side_add_btn.style().polish(self.side_add_btn)
 
         if collapsed:
-            self.fab_btn.setText("")
-            self.fab_btn.setFixedSize(40, 40)
-            self.fab_btn.setIconSize(QSize(18, 18))
             self.side_add_btn.setText("")
-            self.side_add_btn.setIcon(render_svg_icon("plus", color=self.palette.text_secondary, size=15))
+            self.side_add_btn.setIcon(render_svg_icon("plus", color="#FFFFFF", size=15))
             self.side_add_btn.setFixedSize(40, 30)
         else:
-            self.fab_btn.setMinimumSize(0, 36)
-            self.fab_btn.setMaximumSize(16777215, 36)
-            self.fab_btn.setText(" Organize now")
-            self.fab_btn.setIconSize(QSize(16, 16))
             self.side_add_btn.setMinimumSize(0, 24)
             self.side_add_btn.setMaximumSize(16777215, 24)
-            self.side_add_btn.setText("+ Add")
+            self.side_add_btn.setText("+ Add folder")
             self.side_add_btn.setIcon(QIcon())
 
         for btn in self.nav_buttons:
@@ -1502,8 +1566,9 @@ class DropSortMainWindow(QMainWindow):
         cnt = max(0, int(self.config.coffee_count))
         noun = "coffee" if cnt == 1 else "coffees"
         self.coffee_btn.setToolTip(f"Support DropSort — {cnt} {noun} brewed today (resets daily)")
+        coffee_col = "#8A94A6" if self.palette.name == "light" else "#7D8597"
         self.coffee_btn.setIcon(
-            render_svg_icon("coffee", color=self.palette.text_secondary, size=17 if not self._sidebar_collapsed else 18)
+            render_svg_icon("coffee", color=coffee_col, size=17 if not self._sidebar_collapsed else 18)
         )
         self.coffee_btn.setProperty("collapsed", "true" if self._sidebar_collapsed else "false")
         self.coffee_btn.style().unpolish(self.coffee_btn)
@@ -1603,6 +1668,8 @@ class DropSortMainWindow(QMainWindow):
             s_btn.setObjectName("FolderNavBtn")
             s_btn.setProperty("active", "true" if active else "false")
             s_btn.setProperty("collapsed", "true" if self._sidebar_collapsed else "false")
+            s_btn.setProperty("hover_label", label)
+            s_btn.installEventFilter(self)
             s_btn.setToolTip(
                 f"{label} ({cnt} organized)" if key == "All" else f"{label} ({key}) — {cnt} organized"
             )
@@ -1617,14 +1684,22 @@ class DropSortMainWindow(QMainWindow):
                 s_btn.setMinimumSize(0, 34)
                 s_btn.setMaximumSize(16777215, 34)
                 row_lay = QHBoxLayout(s_btn)
-                row_lay.setContentsMargins(10, 0, 8, 0)
-                row_lay.setSpacing(9)
+                row_lay.setContentsMargins(6, 0, 8, 0)
+                row_lay.setSpacing(8)
 
+                avatar_bg = (
+                    ("#E8F1FF" if active else "#F1F5F9")
+                    if self.palette.name == "light"
+                    else ("#1E3A5F" if active else "#2A3244")
+                )
                 icon_lbl = QLabel()
-                icon_lbl.setFixedSize(16, 16)
-                icon_lbl.setPixmap(render_svg_pixmap(icon_name, color=icon_col, size=16))
+                icon_lbl.setFixedSize(22, 22)
+                icon_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                icon_lbl.setPixmap(render_svg_pixmap(icon_name, color=icon_col, size=13))
                 icon_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-                icon_lbl.setStyleSheet("background: transparent;")
+                icon_lbl.setStyleSheet(
+                    f"background-color: {avatar_bg}; border-radius: 11px; border: none;"
+                )
                 row_lay.addWidget(icon_lbl)
 
                 text_lbl = QLabel(label)
@@ -1636,11 +1711,13 @@ class DropSortMainWindow(QMainWindow):
                 if cnt > 0:
                     badge_lbl = QLabel(str(cnt))
                     badge_lbl.setObjectName("FolderCountBadge")
+                    badge_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
                     badge_lbl.setProperty("active", "true" if active else "false")
                     badge_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
                     row_lay.addWidget(badge_lbl)
 
             self.sidebar_folders_layout.addWidget(s_btn)
+            s_btn.show()
 
     # ------------------------------------------------------------------ Async Workers
     def _start_content_backfill(self) -> None:
@@ -1766,7 +1843,7 @@ class DropSortMainWindow(QMainWindow):
     def _run_organize_worker(self, plans: Optional[List[MovePlan]] = None) -> None:
         if self._org_worker and self._org_worker.isRunning():
             return
-        self.fab_btn.setEnabled(False)
+        self.fab_btn.set_loading(True)
         self.apply_selected_btn.setEnabled(False)
         self.progress_strip.update_progress("Organizing folders", 0, 0, "")
         self._org_worker = OrganizeWorker(self.organizer, plans=plans)
@@ -1780,7 +1857,7 @@ class DropSortMainWindow(QMainWindow):
         self._on_organize_stage("organizing", f"({c}/{t}) {fn}" if t else fn)
 
     def _on_organize_finished(self, records: List[MoveRecord]) -> None:
-        self.fab_btn.setEnabled(True)
+        self.fab_btn.set_loading(False)
         self.apply_selected_btn.setEnabled(True)
         self.progress_strip.finish()
         errors = list(getattr(self.organizer, "last_errors", []))
@@ -2090,12 +2167,16 @@ class DropSortMainWindow(QMainWindow):
                 app_pal.setColor(QPalette.ColorRole.ToolTipText, QColor("#FFFFFF"))
                 app.setPalette(app_pal)
             self.setStyleSheet(build_stylesheet(self.palette))
-            accent_badge = "#1680FB" if self.palette.name == "light" else self.palette.accent
-            self.logo_lbl.setPixmap(
-                render_svg_pixmap("logo", color=accent_badge, size=26, accent=accent_badge)
+            logo_bg = "#0F172A" if self.palette.name == "light" else self.palette.accent
+            self.logo_lbl.setStyleSheet(
+                f"background-color: {logo_bg}; border-radius: 14px; border: none;"
             )
-            self.fab_btn.setIcon(render_svg_icon("organize", color=self.palette.accent_text_on, size=18))
-            self.sidebar_toggle_btn.setIcon(render_svg_icon("sidebar", color=self.palette.text_secondary, size=16))
+            self.logo_lbl.setPixmap(
+                render_svg_pixmap("logo", color="#FFFFFF", size=17, accent="#FFFFFF")
+            )
+            self.fab_btn.set_palette(self.palette)
+            if hasattr(self, "sidebar_hover_pill"):
+                self.sidebar_hover_pill.apply_palette(self.palette)
             self._apply_sidebar_collapsed_content(self._sidebar_collapsed)
             theme_icon = "sun" if self.palette.name == "dark" else "moon"
             self.theme_toggle_btn.setIcon(render_svg_icon(theme_icon, color=self.palette.text_secondary, size=18))
@@ -2224,7 +2305,11 @@ class DropSortMainWindow(QMainWindow):
         for idx, btn in enumerate(self.nav_buttons):
             active = idx == current
             btn.setProperty("active", "true" if active else "false")
-            icon_color = self.palette.text_pill_active if active else self.palette.text_secondary
+            icon_color = (
+                self.palette.text_primary
+                if active
+                else ("#8A94A6" if self.palette.name == "light" else "#7D8597")
+            )
             btn.setIcon(render_svg_icon(btn.property("icon_name"), color=icon_color, size=18))
             btn.style().unpolish(btn)
             btn.style().polish(btn)
@@ -3167,7 +3252,7 @@ class DropSortMainWindow(QMainWindow):
     def _organize_dropped_paths(self, paths: List[Path]) -> None:
         if not paths or (self._drop_worker and self._drop_worker.isRunning()):
             return
-        self.fab_btn.setEnabled(False)
+        self.fab_btn.set_loading(True)
         self.progress_strip.update_progress("Sorting dropped files", 0, 0, "")
         self._drop_worker = DropOrganizeWorker(
             self.organizer,
@@ -3182,7 +3267,7 @@ class DropSortMainWindow(QMainWindow):
         self._drop_worker.start()
 
     def _on_drop_organize_finished(self, records: List[MoveRecord]) -> None:
-        self.fab_btn.setEnabled(True)
+        self.fab_btn.set_loading(False)
         self.progress_strip.finish()
         who = self.config.user_name.strip()
         if records:

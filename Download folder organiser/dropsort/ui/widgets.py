@@ -466,6 +466,44 @@ class StatTile(QFrame):
         super().mouseReleaseEvent(event)
 
 
+class SidebarHoverPill(QLabel):
+    """Floating Cobalt blue hover pill shown next to collapsed sidebar icons."""
+
+    def __init__(self, palette: Palette, host: Optional[QWidget] = None) -> None:
+        super().__init__(host)
+        self._palette = palette
+        self.setWindowFlags(
+            Qt.WindowType.ToolTip
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.NoDropShadowWindowHint
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        self.apply_palette(palette)
+        self.hide()
+
+    def apply_palette(self, palette: Palette) -> None:
+        self._palette = palette
+        bg = "#1680FB" if palette.name == "light" else "#2563EB"
+        border = "#3B95FF" if palette.name == "light" else "#60A5FA"
+        self.setStyleSheet(
+            f"QLabel {{ background-color: {bg}; color: #FFFFFF; border: 1px solid {border}; "
+            f"border-radius: 14px; padding: 6px 14px; font-size: 12.5px; font-weight: 600; }}"
+        )
+
+    def show_for_widget(self, target: QWidget, text: str) -> None:
+        clean = (text or "").strip()
+        if not clean:
+            self.hide()
+            return
+        self.setText(clean)
+        self.adjustSize()
+        top_left = target.mapToGlobal(QPoint(target.width() + 10, (target.height() - self.height()) // 2))
+        self.move(top_left)
+        self.show()
+        self.raise_()
+
+
 class UpdatePinnedBanner(QFrame):
     """Pinned top yellow glossy banner shown when user defers an update ('Later')."""
 
@@ -1186,3 +1224,249 @@ class FlowLayout(QLayout):
             x = next_x + self._spacing
             line_h = max(line_h, sz.height())
         return y + line_h - rect.y() + m.bottom()
+
+
+def _mix(a: QColor, b: QColor, t: float) -> QColor:
+    """Linear blend from a to b (t = 0..1), alpha included."""
+    t = max(0.0, min(1.0, t))
+    return QColor(
+        round(a.red() + (b.red() - a.red()) * t),
+        round(a.green() + (b.green() - a.green()) * t),
+        round(a.blue() + (b.blue() - a.blue()) * t),
+        round(a.alpha() + (b.alpha() - a.alpha()) * t),
+    )
+
+
+class PrimaryActionButton(QPushButton):
+    """The sidebar's primary call-to-action, painted by hand so every state is deliberate.
+
+    States: rest, hover, pressed, keyboard focus (focus-visible only), disabled, loading.
+    Expanded it is a 36px pill-cornered button with icon + label; collapsed it is a
+    40px circle, so it never reads as a selected navigation tile.
+    """
+
+    EXPANDED_HEIGHT = 36
+    COLLAPSED_SIZE = 40
+
+    def __init__(self, text: str, icon_name: str, palette, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._label = text
+        self._loading_label = "Organizing…"
+        self._icon_name = icon_name
+        self._palette = palette
+        self._collapsed = False
+        self._loading = False
+        self._focus_visible = False
+        self._hover_t = 0.0
+        self._press_t = 0.0
+        self._spin = 0.0
+
+        self.setObjectName("PrimaryActionBtn")
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setFixedHeight(self.EXPANDED_HEIGHT)
+        self.setAccessibleName(text)
+
+        self._hover_anim = QVariantAnimation(self, duration=140, easingCurve=QEasingCurve.Type.OutCubic)
+        self._hover_anim.valueChanged.connect(lambda v: self._set_t("_hover_t", v))
+        self._press_anim = QVariantAnimation(self, duration=90, easingCurve=QEasingCurve.Type.OutCubic)
+        self._press_anim.valueChanged.connect(lambda v: self._set_t("_press_t", v))
+        self._spin_anim = QVariantAnimation(self, startValue=0.0, endValue=360.0, duration=900, loopCount=-1)
+        self._spin_anim.valueChanged.connect(lambda v: self._set_t("_spin", v))
+
+    # ---- public API -------------------------------------------------
+    def set_palette(self, palette) -> None:
+        self._palette = palette
+        self.update()
+
+    def set_collapsed(self, collapsed: bool) -> None:
+        self._collapsed = collapsed
+        if collapsed:
+            self.setFixedSize(self.COLLAPSED_SIZE, self.COLLAPSED_SIZE)
+        else:
+            self.setMinimumSize(0, self.EXPANDED_HEIGHT)
+            self.setMaximumSize(16777215, self.EXPANDED_HEIGHT)
+        self.update()
+
+    def is_loading(self) -> bool:
+        return self._loading
+
+    def set_loading(self, loading: bool) -> None:
+        if loading == self._loading:
+            return
+        self._loading = loading
+        self.setAccessibleName(self._loading_label if loading else self._label)
+        self.setCursor(Qt.CursorShape.BusyCursor if loading else Qt.CursorShape.PointingHandCursor)
+        if loading:
+            self._spin_anim.start()
+        else:
+            self._spin_anim.stop()
+        self.update()
+
+    # ---- animation plumbing -----------------------------------------
+    def _set_t(self, attr: str, value) -> None:
+        setattr(self, attr, float(value))
+        self.update()
+
+    def _animate(self, anim: QVariantAnimation, current: float, target: float) -> None:
+        anim.stop()
+        anim.setStartValue(current)
+        anim.setEndValue(target)
+        anim.start()
+
+    # ---- events -----------------------------------------------------
+    def enterEvent(self, event) -> None:  # noqa: N802
+        self._animate(self._hover_anim, self._hover_t, 1.0)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        self._animate(self._hover_anim, self._hover_t, 0.0)
+        self._animate(self._press_anim, self._press_t, 0.0)
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if self._loading:
+            event.accept()
+            return
+        # Pointer interaction hides the keyboard focus ring (focus-visible semantics)
+        self._focus_visible = False
+        self._animate(self._press_anim, self._press_t, 1.0)
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        self._animate(self._press_anim, self._press_t, 0.0)
+        if self._loading:
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802
+        if self._loading and event.key() in (Qt.Key.Key_Space, Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            event.accept()
+            return
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            self.click()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def focusInEvent(self, event) -> None:  # noqa: N802
+        self._focus_visible = event.reason() in (
+            Qt.FocusReason.TabFocusReason,
+            Qt.FocusReason.BacktabFocusReason,
+            Qt.FocusReason.ShortcutFocusReason,
+        )
+        self.update()
+        super().focusInEvent(event)
+
+    def focusOutEvent(self, event) -> None:  # noqa: N802
+        self._focus_visible = False
+        self.update()
+        super().focusOutEvent(event)
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        self._spin_anim.stop()
+        super().hideEvent(event)
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        if self._loading:
+            self._spin_anim.start()
+        super().showEvent(event)
+
+    def sizeHint(self) -> QSize:  # noqa: N802
+        if self._collapsed:
+            return QSize(self.COLLAPSED_SIZE, self.COLLAPSED_SIZE)
+        return QSize(160, self.EXPANDED_HEIGHT)
+
+    # ---- painting ---------------------------------------------------
+    def _colors(self):
+        pal = self._palette
+        accent = QColor(pal.accent)
+        hover = QColor(pal.accent_hover)
+        fg = QColor(pal.accent_text_on)
+        # Pressed: coloured accents darken; near-black accents settle back between rest and
+        # hover. Together with the 2% squeeze, the press reads as "deeper" than hover.
+        pressed = accent.darker(118) if accent.lightnessF() > 0.25 else _mix(accent, hover, 0.3)
+
+        if not self.isEnabled():
+            surface = QColor(pal.bg_surface)
+            fill = _mix(surface, accent, 0.32)
+            fg = _mix(fill, fg, 0.55)
+            return fill, fg
+        fill = _mix(accent, hover, self._hover_t if not self._loading else 0.0)
+        fill = _mix(fill, pressed, self._press_t if not self._loading else 0.0)
+        return fill, fg
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        fill, fg = self._colors()
+
+        outer = QRectF(self.rect())
+        # Focus ring sits on the outer edge; the body insets to leave a clean gap.
+        inset = 3.0 if self._focus_visible and self.hasFocus() else 0.0
+        # Subtle press compression (≈2%), centred.
+        squeeze = 0.02 * self._press_t
+        body = outer.adjusted(inset, inset, -inset, -inset)
+        body = body.adjusted(
+            body.width() * squeeze / 2, body.height() * squeeze / 2,
+            -body.width() * squeeze / 2, -body.height() * squeeze / 2,
+        )
+        radius = body.height() / 2 if self._collapsed else 10.0
+
+        if inset:
+            # The app's selection blue: contrasts with both near-black and blue accents
+            ring = QColor(self._palette.text_pill_active)
+            p.setPen(QPen(ring, 2.0))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            r = outer.adjusted(1, 1, -1, -1)
+            p.drawRoundedRect(r, radius + inset - 1 if not self._collapsed else r.height() / 2,
+                              radius + inset - 1 if not self._collapsed else r.height() / 2)
+
+        # Body
+        path = QPainterPath()
+        path.addRoundedRect(body, radius, radius)
+        p.fillPath(path, fill)
+        # Hairline top highlight for depth (very faint, skipped when disabled)
+        if self.isEnabled():
+            p.save()
+            p.setClipPath(path)
+            p.setPen(QPen(QColor(255, 255, 255, 34), 1.0))
+            p.drawLine(QPoint(int(body.left() + radius), int(body.top()) + 1),
+                       QPoint(int(body.right() - radius), int(body.top()) + 1))
+            p.restore()
+
+        # Content: icon or spinner, then label
+        glyph = 18 if self._collapsed else 16
+        show_label = not self._collapsed
+        text = self._loading_label if self._loading else self._label
+        font = self.font()
+        font.setPixelSize(13)
+        font.setWeight(font.Weight.DemiBold)
+        p.setFont(font)
+        gap = 8
+        text_w = p.fontMetrics().horizontalAdvance(text) if show_label else 0
+        content_w = glyph + (gap + text_w if show_label else 0)
+        x0 = body.center().x() - content_w / 2
+        gy = body.center().y() - glyph / 2
+        glyph_rect = QRectF(x0, gy, glyph, glyph)
+
+        if self._loading:
+            track = QColor(fg)
+            track.setAlpha(60)
+            r = glyph_rect.adjusted(1.5, 1.5, -1.5, -1.5)
+            p.setPen(QPen(track, 2.0))
+            p.drawEllipse(r)
+            p.setPen(QPen(fg, 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            p.drawArc(r, int(-self._spin * 16), int(100 * 16))
+        else:
+            pm = render_svg_pixmap(self._icon_name, color=fg.name(), size=glyph)
+            p.drawPixmap(glyph_rect.toRect(), pm)
+
+        if show_label:
+            p.setPen(fg)
+            text_rect = QRectF(x0 + glyph + gap, body.top(), text_w + 2, body.height())
+            p.drawText(text_rect, int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft), text)
+        p.end()

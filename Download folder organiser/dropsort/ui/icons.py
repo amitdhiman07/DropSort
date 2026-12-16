@@ -116,6 +116,12 @@ _SVG_PATHS = {
         <rect x="3.5" y="4.5" width="17" height="15" rx="2.5" stroke="{color}" stroke-width="1.8"/>
         <path d="M9.5 4.5v15" stroke="{color}" stroke-width="1.8"/>
     """,
+    "chevron_left": """
+        <path d="M14.5 6.5L9 12l5.5 5.5" stroke="{color}" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+    """,
+    "chevron_right": """
+        <path d="M9.5 6.5L15 12l-5.5 5.5" stroke="{color}" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+    """,
     "plus": """
         <path d="M12 5.5v13M5.5 12h13" stroke="{color}" stroke-width="1.9" stroke-linecap="round"/>
     """,

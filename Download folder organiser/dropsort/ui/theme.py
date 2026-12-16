@@ -265,6 +265,48 @@ def build_stylesheet(p: Palette) -> str:
     chevron_name = "chevron_dark.png" if p.name == "dark" else "chevron_light.png"
     chevron_path = (ui_dir / chevron_name).as_posix()
     win_active_border = f"border-left: 3px solid {p.accent}; padding-left: 8px;" if p.os_style == "windows" else ""
+    # Editorial Frosted Sidebar Rail (Light & Dark adaptive)
+    if p.name == "light":
+        sidebar_bg = (
+            "qlineargradient(x1:0, y1:0, x2:0, y2:1, "
+            "stop:0 #F8FAFD, stop:0.55 #F1F5FB, stop:1 #EAF0F8)"
+        )
+        sidebar_border = "#E1E7F0"
+        toggle_bg = "#FFFFFF"
+        toggle_border = "#E2E8F0"
+        toggle_hover = "#F8FAFC"
+        nav_hover = "rgba(15, 23, 42, 0.045)"
+        nav_active_bg = "rgba(22, 128, 251, 0.09)"
+        nav_active_text = "#0F172A"
+        nav_inactive_text = "#64748B"
+        folders_card_bg = "#FFFFFF"
+        folders_card_border = "#E5EAF2"
+        folder_active_bg = "#F1F5FB"
+        folder_badge_bg = "#EFF2F7"
+        folder_badge_fg = "#64748B"
+        profile_bg = "rgba(255, 255, 255, 0.72)"
+        profile_border = "#E5EAF2"
+    else:
+        sidebar_bg = (
+            "qlineargradient(x1:0, y1:0, x2:0, y2:1, "
+            "stop:0 #1D212B, stop:0.55 #171B24, stop:1 #12151D)"
+        )
+        sidebar_border = "#282E3D"
+        toggle_bg = "#252B38"
+        toggle_border = "#353D4F"
+        toggle_hover = "#2E3646"
+        nav_hover = "rgba(248, 250, 252, 0.06)"
+        nav_active_bg = "rgba(96, 165, 250, 0.14)"
+        nav_active_text = "#F8FAFC"
+        nav_inactive_text = "#94A3B8"
+        folders_card_bg = "#202634"
+        folders_card_border = "#2D3446"
+        folder_active_bg = "#293142"
+        folder_badge_bg = "#2C3344"
+        folder_badge_fg = "#CBD5E1"
+        profile_bg = "rgba(32, 38, 52, 0.78)"
+        profile_border = "#2D3446"
+
     return f"""
     QMainWindow, QDialog, QWidget#CentralRoot {{
         background-color: {p.bg_canvas};
@@ -279,8 +321,8 @@ def build_stylesheet(p: Palette) -> str:
     }}
 
     QWidget#Sidebar {{
-        background-color: {p.bg_surface_alt};
-        border-right: 1px solid {p.border_subtle};
+        background: {sidebar_bg};
+        border-right: 1px solid {sidebar_border};
     }}
 
     QLabel#BrandTitle {{
@@ -304,10 +346,10 @@ def build_stylesheet(p: Palette) -> str:
 
     QLabel#SidebarHeading {{
         color: {p.text_muted};
-        font-size: 10.5px;
+        font-size: 10px;
         font-weight: 700;
-        letter-spacing: 0.7px;
-        padding: 0px 8px;
+        letter-spacing: 0.9px;
+        padding: 2px 10px;
     }}
 
     QLabel#SettingTitle {{
@@ -331,102 +373,80 @@ def build_stylesheet(p: Palette) -> str:
     }}
 
     QPushButton#SidebarToggleBtn {{
-        background-color: transparent;
-        border: 1px solid transparent;
-        border-radius: 8px;
+        background-color: {toggle_bg};
+        border: 1px solid {toggle_border};
+        border-radius: 15px;
         padding: 0px;
         text-align: center;
     }}
     QPushButton#SidebarToggleBtn:hover {{
-        background-color: {p.bg_hover};
-        border-color: {p.border_subtle};
+        background-color: {toggle_hover};
+        border-color: {p.accent};
     }}
     QPushButton#SidebarToggleBtn:pressed {{
         background-color: {p.bg_input};
     }}
+    QPushButton#SidebarToggleBtn[collapsed="true"] {{
+        border-radius: 17px;
+    }}
 
     QPushButton#SidebarAddBtn {{
-        background-color: transparent;
-        color: {p.text_muted};
-        border: 1px solid transparent;
-        border-radius: 7px;
-        min-height: 22px;
-        max-height: 22px;
-        padding: 0px 8px;
+        background-color: {p.accent};
+        color: #FFFFFF;
+        border: none;
+        border-radius: 12px;
+        min-height: 24px;
+        max-height: 24px;
+        padding: 0px 14px;
         font-size: 11.5px;
         font-weight: 600;
     }}
     QPushButton#SidebarAddBtn:hover {{
-        background-color: {p.bg_hover};
-        color: {p.text_primary};
+        background-color: {p.accent_hover};
+        color: #FFFFFF;
     }}
     QPushButton#SidebarAddBtn[collapsed="true"] {{
+        background-color: {p.accent};
+        color: #FFFFFF;
         border: none;
         min-width: 40px;
         max-width: 40px;
         min-height: 30px;
         max-height: 30px;
         padding: 0px;
-        border-radius: 9px;
+        border-radius: 15px;
         text-align: center;
     }}
-
-    /* Primary Sidebar Action */
-    QPushButton#FabBtn {{
-        background-color: {p.accent};
-        color: {p.accent_text_on};
-        border: none;
-        border-radius: 10px;
-        min-height: 36px;
-        max-height: 36px;
-        padding: 0px 14px;
-        font-size: 13px;
-        font-weight: 600;
-        text-align: center;
-    }}
-    QPushButton#FabBtn:hover {{
+    QPushButton#SidebarAddBtn[collapsed="true"]:hover {{
         background-color: {p.accent_hover};
     }}
-    QPushButton#FabBtn:pressed {{
-        background-color: #1680FB;
-    }}
-    QPushButton#FabBtn[collapsed="true"] {{
-        min-width: 40px;
-        max-width: 40px;
-        min-height: 40px;
-        max-height: 40px;
-        border-radius: 10px;
-        text-align: center;
-        padding: 0px;
-    }}
-    QPushButton#FabBtn:disabled {{
-        opacity: 0.65;
-    }}
 
-    /* OS-Adaptive Primary Navigation Items */
+    /* Primary sidebar action is custom-painted: see widgets.PrimaryActionButton */
+
+    /* OS-Adaptive Editorial Navigation Items */
     QPushButton#NavBtn {{
         text-align: left;
         padding: 0px 10px;
-        min-height: 34px;
-        max-height: 34px;
-        border-radius: {p.radius_nav}px;
-        border: 1px solid transparent;
+        min-height: 36px;
+        max-height: 36px;
+        border-radius: 11px;
+        border: none;
         background-color: transparent;
-        color: {p.text_secondary};
+        color: {nav_inactive_text};
         font-size: 13px;
         font-weight: 500;
     }}
     QPushButton#NavBtn:hover {{
-        background-color: {p.bg_hover};
-        color: {p.text_primary};
+        background-color: {nav_hover};
+        color: {nav_active_text};
     }}
     QPushButton#NavBtn:pressed {{
         background-color: {p.bg_input};
     }}
     QPushButton#NavBtn[active="true"] {{
-        background-color: {p.bg_pill_active};
-        color: {p.text_pill_active};
-        font-weight: 600;
+        background-color: {nav_active_bg};
+        color: {nav_active_text};
+        font-weight: 700;
         {win_active_border}
     }}
     QPushButton#NavBtn[collapsed="true"] {{
@@ -437,86 +457,101 @@ def build_stylesheet(p: Palette) -> str:
         max-height: 36px;
         text-align: center;
         padding: 0px;
-        border-radius: 10px;
+        border-radius: 12px;
     }}
     QPushButton#NavBtn[collapsed="true"][active="true"] {{
         border: none;
         padding: 0px;
     }}
 
-    /* Watched Folder Scope Rows */
+    /* Elevated Rounded Folders Card (Light white card / Dark slate card) */
+    QWidget#SidebarFoldersCard {{
+        background-color: {folders_card_bg};
+        border: 1px solid {folders_card_border};
+        border-radius: 16px;
+    }}
+    QWidget#SidebarFoldersCard[collapsed="true"] {{
+        border: 1px solid {folders_card_border};
+        border-radius: 20px;
+    }}
+
+    /* Watched Folder Scope Rows inside the elevated card */
     QPushButton#FolderNavBtn {{
         text-align: left;
         padding: 0px 8px;
-        min-height: 32px;
-        max-height: 32px;
-        border-radius: 8px;
+        min-height: 34px;
+        max-height: 34px;
+        border-radius: 10px;
         border: 1px solid transparent;
         background-color: transparent;
     }}
     QPushButton#FolderNavBtn:hover {{
-        background-color: {p.bg_hover};
+        background-color: {nav_hover};
     }}
     QPushButton#FolderNavBtn:pressed {{
         background-color: {p.bg_input};
     }}
     QPushButton#FolderNavBtn[active="true"] {{
-        background-color: {p.bg_surface};
-        border: 1px solid {p.border};
+        background-color: {folder_active_bg};
+        border: 1px solid {folders_card_border};
     }}
     QPushButton#FolderNavBtn[collapsed="true"] {{
-        min-width: 38px;
-        max-width: 38px;
-        min-height: 32px;
-        max-height: 32px;
+        border: none;
+        min-width: 40px;
+        max-width: 40px;
+        min-height: 34px;
+        max-height: 34px;
         padding: 0px;
-        border-radius: 10px;
+        border-radius: 12px;
         text-align: center;
     }}
     QLabel#FolderNavLabel {{
-        color: {p.text_secondary};
+        color: {nav_inactive_text};
         font-size: 12.5px;
         font-weight: 500;
         background: transparent;
     }}
     QLabel#FolderNavLabel[active="true"] {{
-        color: {p.text_primary};
+        color: {nav_active_text};
         font-weight: 600;
     }}
     QLabel#FolderCountBadge {{
-        background-color: {p.bg_hover};
-        color: {p.text_muted};
-        border-radius: 7px;
+        background-color: {folder_badge_bg};
+        color: {folder_badge_fg};
+        border-radius: 9px;
+        min-width: 18px;
         padding: 1px 6px;
         font-size: 11px;
         font-weight: 600;
     }}
     QLabel#FolderCountBadge[active="true"] {{
-        background-color: {p.bg_pill_active};
-        color: {p.text_pill_active};
+        background-color: {p.accent};
+        color: #FFFFFF;
     }}
     QLabel#NavCountBadge {{
-        background-color: {p.bg_hover};
-        color: {p.text_muted};
-        border-radius: 7px;
-        padding: 1px 6px;
+        background-color: {p.accent};
+        color: #FFFFFF;
+        border-radius: 10px;
+        min-width: 20px;
+        min-height: 20px;
+        padding: 0px 6px;
         font-size: 11px;
-        font-weight: 600;
+        font-weight: 700;
     }}
     QLabel#NavCountBadge[active="true"] {{
         background-color: {p.accent};
-        color: {p.accent_text_on};
+        color: #FFFFFF;
     }}
 
     /* Sidebar Profile Footer */
     QPushButton#SidebarProfileBtn {{
         text-align: left;
         padding: 0px 10px;
-        min-height: 38px;
-        max-height: 38px;
-        border-radius: 10px;
-        border: 1px solid {p.border_subtle};
-        background-color: {p.bg_surface};
+        min-height: 40px;
+        max-height: 40px;
+        border-radius: 12px;
+        border: 1px solid {profile_border};
+        background-color: {profile_bg};
         color: {p.text_primary};
         font-size: 13px;
         font-weight: 600;
@@ -526,12 +561,12 @@ def build_stylesheet(p: Palette) -> str:
         border-color: {p.border};
     }}
     QPushButton#SidebarProfileBtn[collapsed="true"] {{
-        min-width: 38px;
-        max-width: 38px;
-        min-height: 38px;
-        max-height: 38px;
+        min-width: 40px;
+        max-width: 40px;
+        min-height: 40px;
+        max-height: 40px;
         padding: 0px;
-        border-radius: 10px;
+        border-radius: 20px;
         text-align: center;
     }}
 

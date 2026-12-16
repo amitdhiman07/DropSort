@@ -636,6 +636,8 @@ def test_phase1_to_3_ui_controls(tmp_path: Path) -> None:
         app.processEvents()
         assert win.sidebar.width() == 236
         assert win.profile_btn.objectName() == "SidebarProfileBtn"
+        assert win.folders_card.objectName() == "SidebarFoldersCard"
+        assert win.views_heading.text() == "MENU"
         assert win.div_folders.objectName() == "SidebarDivider"
         assert win._folder_icon_name("All", "All folders") == "layers"
         assert win._folder_icon_name("/tmp/Downloads", "Downloads") == "downloads"
@@ -673,6 +675,25 @@ def test_phase1_to_3_ui_controls(tmp_path: Path) -> None:
         assert "QPushButton#FolderNavBtn[collapsed=\"true\"]" in win.styleSheet()
         folder_collapsed_rule = win.styleSheet().split('QPushButton#FolderNavBtn[collapsed="true"]')[1].split("}")[0]
         assert "text-align: center;" in folder_collapsed_rule
+
+        # Collapsed hover pill + Light/Dark theme adaptation
+        from PySide6.QtCore import QEvent
+
+        win.eventFilter(win.nav_buttons[0], QEvent(QEvent.Type.Enter))
+        assert win.sidebar_hover_pill.isVisible()
+        assert win.sidebar_hover_pill.text() == "Latest"
+        assert "#1680FB" in win.sidebar_hover_pill.styleSheet()
+
+        win._toggle_theme_quick()
+        assert win.palette.name == "dark"
+        assert "#202634" in win.styleSheet()
+        assert "#2563EB" in win.sidebar_hover_pill.styleSheet()
+        win._toggle_theme_quick()
+        assert win.palette.name == "light"
+        assert "#FFFFFF" in win.styleSheet()
+
+        win.eventFilter(win.nav_buttons[0], QEvent(QEvent.Type.Leave))
+        assert not win.sidebar_hover_pill.isVisible()
 
         win._toggle_sidebar()
         app.processEvents()
@@ -3077,3 +3098,68 @@ def test_resume_after_reset_folder_does_not_resort_restored_files(tmp_path: Path
             win.close()
             app.processEvents()
             store.close()
+
+
+def test_primary_action_button_states() -> None:
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtCore import QEvent, Qt
+    from PySide6.QtGui import QFocusEvent
+    from PySide6.QtWidgets import QApplication
+
+    from dropsort.ui.theme import MACOS_DARK, MACOS_LIGHT
+    from dropsort.ui.widgets import PrimaryActionButton
+
+    app = QApplication.instance() or QApplication([])
+    btn = PrimaryActionButton("Organize now", "organize", MACOS_LIGHT)
+    clicks = []
+    btn.clicked.connect(lambda: clicks.append(1))
+    btn.resize(200, 36)
+
+    # Collapsed: a 40px circle, expanded: fixed 36px height
+    btn.set_collapsed(True)
+    assert (btn.width(), btn.height()) == (40, 40)
+    btn.set_collapsed(False)
+    assert btn.height() == 36
+
+    # Loading swallows clicks, swaps the accessible name, and restores afterwards
+    btn.set_loading(True)
+    assert btn.is_loading() and btn.accessibleName() == "Organizing…"
+    btn.keyPressEvent(_key_event(Qt.Key.Key_Return))
+    assert clicks == []
+    btn.set_loading(False)
+    assert btn.accessibleName() == "Organize now"
+    btn.keyPressEvent(_key_event(Qt.Key.Key_Return))
+    assert clicks == [1]
+
+    # Focus ring only for keyboard focus (focus-visible semantics)
+    btn.focusInEvent(QFocusEvent(QEvent.Type.FocusIn, Qt.FocusReason.MouseFocusReason))
+    assert btn._focus_visible is False
+    btn.focusInEvent(QFocusEvent(QEvent.Type.FocusIn, Qt.FocusReason.TabFocusReason))
+    assert btn._focus_visible is True
+
+    # Disabled fill is clearly muted versus rest, hover/press differ from rest
+    rest, _ = btn._colors()
+    btn._hover_t = 1.0
+    hover, _ = btn._colors()
+    btn._press_t = 1.0
+    pressed, _ = btn._colors()
+    assert len({rest.name(), hover.name(), pressed.name()}) == 3
+    btn.setEnabled(False)
+    disabled, _ = btn._colors()
+    assert disabled.name() != rest.name()
+
+    # Paints in every state and theme without errors
+    for pal in (MACOS_LIGHT, MACOS_DARK):
+        btn.set_palette(pal)
+        for enabled, loading in ((True, False), (False, False), (True, True)):
+            btn.setEnabled(enabled)
+            btn.set_loading(loading)
+            assert not btn.grab().isNull()
+    app.processEvents()
+
+
+def _key_event(key):
+    from PySide6.QtCore import QEvent, Qt
+    from PySide6.QtGui import QKeyEvent
+
+    return QKeyEvent(QEvent.Type.KeyPress, key, Qt.KeyboardModifier.NoModifier)
