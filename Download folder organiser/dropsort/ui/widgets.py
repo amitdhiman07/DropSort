@@ -24,6 +24,7 @@ from PySide6.QtCore import (
 from PySide6.QtGui import (
     QColor,
     QCursor,
+    QIcon,
     QLinearGradient,
     QMouseEvent,
     QPainter,
@@ -417,6 +418,34 @@ def lerp_color(c0: QColor, c1: QColor, t: float) -> QColor:
         int(c0.blue() + (c1.blue() - c0.blue()) * clamped),
         int(c0.alpha() + (c1.alpha() - c0.alpha()) * clamped),
     )
+
+
+_FOLDER_STATUS_PALETTES = {
+    "success": (
+        ("#0A6C42", "#1FA96E", "#0B7D4D"),
+        ("#0A5434", "#168757", "#09613B"),
+    ),
+    "error": (
+        ("#B91C1C", "#F87171", "#DC2626"),
+        ("#991B1B", "#EF4444", "#B91C1C"),
+    ),
+    "amber": (
+        ("#B45309", "#FBBF24", "#D97706"),
+        ("#92400E", "#D97706", "#B45309"),
+    ),
+    "info": (
+        ("#1D4ED8", "#4F8CF8", "#2563EB"),
+        ("#1A42B5", "#356FE0", "#1E4EC2"),
+    ),
+}
+
+
+def folder_status_colors(tone: str, dark: bool = False) -> Tuple[QColor, QColor, QColor]:
+    """Return (back, flap_top, flap_bot) glossy folder colors for notification tone."""
+    norm = "error" if tone in ("error", "warning", "sad") else ("success" if tone in ("success", "happy") else ("amber" if tone in ("amber", "coffee", "update") else "info"))
+    light_cols, dark_cols = _FOLDER_STATUS_PALETTES[norm]
+    cols = dark_cols if dark else light_cols
+    return QColor(cols[0]), QColor(cols[1]), QColor(cols[2])
 
 
 def draw_glossy_folder_shell(
@@ -1120,7 +1149,7 @@ class RichTooltipManager(QObject):
 
 
 class UpdatePinnedBanner(QFrame):
-    """Pinned top yellow glossy banner shown when user defers an update ('Later')."""
+    """Pinned top 3D glossy amber folder banner shown when user defers an update ('Later')."""
 
     update_clicked = Signal()
     dismiss_clicked = Signal()
@@ -1129,9 +1158,10 @@ class UpdatePinnedBanner(QFrame):
         super().__init__()
         self._palette = palette
         self.setObjectName("UpdatePinnedBanner")
+        self.setFrameShape(QFrame.Shape.NoFrame)
 
         lay = QHBoxLayout(self)
-        lay.setContentsMargins(16, 9, 12, 9)
+        lay.setContentsMargins(18, 22, 14, 12)
         lay.setSpacing(12)
 
         self.badge_lbl = QLabel("UPDATE")
@@ -1162,6 +1192,30 @@ class UpdatePinnedBanner(QFrame):
         self.apply_palette(palette)
         self.hide()
 
+    def folder_palette_for(self) -> Tuple[QColor, QColor, QColor]:
+        return folder_status_colors("amber", dark=(self._palette.name == "dark"))
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        box = QRectF(self.rect()).adjusted(2.0, 2.0, -2.0, -3.0)
+        back_col, flap_top_col, flap_bot_col = self.folder_palette_for()
+        draw_glossy_folder_shell(
+            p,
+            box,
+            back_col=back_col,
+            flap_top_col=flap_top_col,
+            flap_bot_col=flap_bot_col,
+            doc_count=2,
+            color_t=1.0,
+            hover_t=0.1,
+            dark=(self._palette.name == "dark"),
+            tab_h=7.0,
+            pocket_gap=8.0,
+            radius=14.0,
+        )
+        p.end()
+
     def _on_dismiss(self) -> None:
         self.hide()
         self.dismiss_clicked.emit()
@@ -1180,46 +1234,16 @@ class UpdatePinnedBanner(QFrame):
 
     def apply_palette(self, palette: Palette) -> None:
         self._palette = palette
-        if palette.name == "light":
-            bg_grad = (
-                "qlineargradient(x1:0, y1:0, x2:0, y2:1, "
-                "stop:0 #FFFBEB, stop:0.55 #FEF3C7, stop:1 #FDE68A)"
-            )
-            border_col = "#F59E0B"
-            top_gloss = "#FEF9C3"
-            title_col = "#78350F"
-            sub_col = "#92400E"
-            badge_bg = "#F59E0B"
-            badge_fg = "#FFFFFF"
-            close_col = "#92400E"
-            close_hover = "rgba(146, 64, 14, 0.14)"
-        else:
-            bg_grad = (
-                "qlineargradient(x1:0, y1:0, x2:0, y2:1, "
-                "stop:0 #4A360B, stop:0.6 #382707, stop:1 #2A1D04)"
-            )
-            border_col = "#D97706"
-            top_gloss = "#FBBF24"
-            title_col = "#FEF3C7"
-            sub_col = "#FDE68A"
-            badge_bg = "#F59E0B"
-            badge_fg = "#271700"
-            close_col = "#FDE68A"
-            close_hover = "rgba(254, 243, 199, 0.15)"
-
-        self.setStyleSheet(
-            f"#UpdatePinnedBanner {{ background: {bg_grad}; border: 1.5px solid {border_col}; "
-            f"border-top: 1.5px solid {top_gloss}; border-radius: 14px; }}"
-        )
+        self.setStyleSheet("#UpdatePinnedBanner { background: transparent; border: none; }")
         self.badge_lbl.setStyleSheet(
-            f"background-color: {badge_bg}; color: {badge_fg}; border: none; "
+            "background-color: rgba(255, 255, 255, 0.92); color: #92400E; border: none; "
             "border-radius: 8px; padding: 3px 8px; font-size: 10px; font-weight: 800; letter-spacing: 0.6px;"
         )
         self.title_lbl.setStyleSheet(
-            f"color: {title_col}; font-size: 13px; font-weight: 700; background: transparent; border: none;"
+            "color: #FFFFFF; font-size: 13px; font-weight: 700; background: transparent; border: none;"
         )
         self.sub_lbl.setStyleSheet(
-            f"color: {sub_col}; font-size: 12px; font-weight: 500; background: transparent; border: none;"
+            "color: rgba(255, 255, 255, 0.90); font-size: 12px; font-weight: 500; background: transparent; border: none;"
         )
         self.update_now_btn.setStyleSheet(
             "QPushButton { "
@@ -1234,22 +1258,39 @@ class UpdatePinnedBanner(QFrame):
             "QPushButton:disabled { background: #E5E7EB; color: #6B7280; border-color: #D1D5DB; }"
         )
         self.dismiss_btn.setStyleSheet(
-            f"QPushButton {{ background: transparent; color: {close_col}; border: none; "
+            "QPushButton { background: rgba(255, 255, 255, 0.22); color: #FFFFFF; "
+            "border: 1px solid rgba(255, 255, 255, 0.34); "
             "border-radius: 12px; font-size: 15px; font-weight: 700; } "
-            f"QPushButton:hover {{ background-color: {close_hover}; }}"
+            "QPushButton:hover { background-color: rgba(255, 255, 255, 0.34); }"
         )
+        self.update()
+
+
+def _infer_toast_tone(text: str, tone: str = "auto") -> str:
+    low = (text or "").lower()
+    if tone in ("error", "warning"):
+        return "error"
+    if tone in ("success", "info"):
+        return tone
+    if any(k in low for k in ("fail", "error", "unable", "rejected", "could not", "not found", "blocked", "unreachable")):
+        return "error"
+    if any(k in low for k in ("paused", "already checking", "installing ")):
+        return "info"
+    return "success"
 
 
 class ToastBanner(QFrame):
-    """Floating bottom pill toast with optional Undo action and auto-dismiss."""
+    """Floating 3D glossy folder toast (green for success, red for error/failed) with optional Undo."""
 
     def __init__(self, palette: Palette) -> None:
         super().__init__()
         self._palette = palette
+        self._tone = "success"
         self._undo_cb: Optional[Callable[[], None]] = None
+        self.setFrameShape(QFrame.Shape.NoFrame)
 
         lay = QHBoxLayout(self)
-        lay.setContentsMargins(16, 8, 12, 8)
+        lay.setContentsMargins(16, 18, 12, 10)
         lay.setSpacing(10)
 
         self._msg = QLabel("")
@@ -1274,34 +1315,66 @@ class ToastBanner(QFrame):
         self.apply_palette(palette)
         self.hide()
 
+    @property
+    def folder_tone(self) -> str:
+        return self._tone
+
+    def folder_palette_for(self) -> Tuple[QColor, QColor, QColor]:
+        return folder_status_colors(self._tone, dark=(self._palette.name == "dark"))
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        box = QRectF(self.rect()).adjusted(2.0, 2.0, -2.0, -3.0)
+        back_col, flap_top_col, flap_bot_col = self.folder_palette_for()
+        draw_glossy_folder_shell(
+            p,
+            box,
+            back_col=back_col,
+            flap_top_col=flap_top_col,
+            flap_bot_col=flap_bot_col,
+            doc_count=1 if self._tone == "error" else 2,
+            color_t=1.0,
+            hover_t=0.12,
+            dark=(self._palette.name == "dark"),
+            tab_h=6.0,
+            pocket_gap=7.0,
+            radius=13.0,
+        )
+        p.end()
+
     def apply_palette(self, palette: Palette) -> None:
         self._palette = palette
         self.setObjectName("ToastBanner")
-        bg = "#1D1D1F" if palette.name == "light" else "#2A2F3B"
-        border_col = "#343438" if palette.name == "light" else "#3C4252"
-        self.setStyleSheet(
-            f"#ToastBanner {{ background-color: {bg}; border-radius: 18px; border: 1px solid {border_col}; }}"
-        )
-        self._msg.setStyleSheet("color: #FFFFFF; font-size: 12.5px; font-weight: 500; background: transparent; border: none;")
+        self.setStyleSheet("#ToastBanner { background: transparent; border: none; }")
+        self._msg.setStyleSheet("color: #FFFFFF; font-size: 12.5px; font-weight: 600; background: transparent; border: none;")
+        btn_fg = "#991B1B" if self._tone == "error" else ("#1E40AF" if self._tone == "info" else "#065F46")
         self._undo_btn.setStyleSheet(
-            "QPushButton { background: transparent; color: #6EB1FF; border: none; font-size: 12.5px; font-weight: 700; padding: 2px 6px; } "
-            "QPushButton:hover { color: #9ECAFF; }"
+            f"QPushButton {{ background: rgba(255, 255, 255, 0.92); color: {btn_fg}; "
+            "border: 1px solid rgba(255, 255, 255, 0.55); border-radius: 10px; "
+            "font-size: 12px; font-weight: 700; padding: 3px 10px; } "
+            "QPushButton:hover { background: #FFFFFF; }"
         )
         self._close_btn.setStyleSheet(
-            "QPushButton { background: transparent; color: #A1A1AA; border: none; font-size: 15px; } "
-            "QPushButton:hover { color: #FFFFFF; }"
+            "QPushButton { background: rgba(255, 255, 255, 0.22); color: #FFFFFF; "
+            "border: 1px solid rgba(255, 255, 255, 0.34); border-radius: 11px; font-size: 14px; font-weight: 600; } "
+            "QPushButton:hover { background: rgba(255, 255, 255, 0.36); color: #FFFFFF; }"
         )
+        self.update()
 
     def show_message(
         self,
         text: str,
         undo_cb: Optional[Callable[[], None]] = None,
         action_label: str = "Undo",
+        tone: str = "auto",
     ) -> None:
+        self._tone = _infer_toast_tone(text, tone)
         self._msg.setText(text)
         self._undo_cb = undo_cb
         self._undo_btn.setText(action_label.replace("&", "&&"))
         self._undo_btn.setVisible(undo_cb is not None)
+        self.apply_palette(self._palette)
         self.show()
         self.raise_()
         self._timer.start()
@@ -2128,6 +2201,7 @@ class FloatingDropdownPopup(QFrame):
         self.list_view.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.list_view.setMouseTracking(True)
         self.list_view.setSpacing(2)
+        self.list_view.setIconSize(QSize(16, 16))
         self.list_view.itemClicked.connect(self._on_item_clicked)
         self.list_view.itemActivated.connect(self._on_item_clicked)
         card_lay.addWidget(self.list_view)
@@ -2166,18 +2240,55 @@ class FloatingDropdownPopup(QFrame):
             f"QListWidget::item:selected {{ background-color: {sel_bg}; color: {sel_fg}; font-weight: 600; }}"
         )
 
-    def set_items(self, items: List[Tuple[str, Any]], selected_index: int = -1) -> None:
-        self._items = list(items)
+    def clear_items(self) -> None:
+        self._items.clear()
         self._row_to_item_idx.clear()
         self.list_view.clear()
-        for idx, (text, _data) in enumerate(self._items):
-            lvi = QListWidgetItem(text)
-            row_h = 30 if self._compact else 38
-            lvi.setSizeHint(QSize(0, row_h))
-            self._row_to_item_idx[self.list_view.count()] = idx
-            self.list_view.addItem(lvi)
-        if 0 <= selected_index < self.list_view.count():
-            self.list_view.setCurrentRow(selected_index)
+
+    def add_option(
+        self,
+        text: str,
+        userData: Any = None,  # noqa: N803
+        icon: Optional[QIcon] = None,
+        selected: bool = False,
+    ) -> None:
+        idx = len(self._items)
+        self._items.append((text, userData))
+        lvi = QListWidgetItem(text)
+        if icon is not None and not icon.isNull():
+            lvi.setIcon(icon)
+        row_h = 30 if self._compact else 38
+        lvi.setSizeHint(QSize(0, row_h))
+        row = self.list_view.count()
+        self._row_to_item_idx[row] = idx
+        self.list_view.addItem(lvi)
+        if selected:
+            self.list_view.setCurrentRow(row)
+
+    def add_separator(self) -> None:
+        sep_item = QListWidgetItem()
+        sep_item.setFlags(Qt.ItemFlag.NoItemFlags)
+        sep_item.setSizeHint(QSize(0, 9))
+        holder = QWidget()
+        holder.setStyleSheet("background: transparent;")
+        hlay = QVBoxLayout(holder)
+        hlay.setContentsMargins(8, 4, 8, 4)
+        hlay.setSpacing(0)
+        line = QFrame()
+        line.setFixedHeight(1)
+        col = self._palette.border if self._palette.name == "dark" else "#ECEAF6"
+        line.setStyleSheet(f"background-color: {col}; border: none;")
+        hlay.addWidget(line)
+        self.list_view.addItem(sep_item)
+        self.list_view.setItemWidget(sep_item, holder)
+
+    def option_values(self) -> List[Any]:
+        return [d for _t, d in self._items]
+
+    def set_items(self, items: List[Tuple[str, Any]], selected_index: int = -1) -> None:
+        self.clear_items()
+        for idx, (text, data) in enumerate(items):
+            self.add_option(text, userData=data, selected=(idx == selected_index))
 
     def _on_item_clicked(self, item: QListWidgetItem) -> None:
         row = self.list_view.row(item)
@@ -2205,14 +2316,21 @@ class FloatingDropdownPopup(QFrame):
 
     def popup_below(self, anchor: QWidget, min_width: int = 0) -> None:
         row_h = 30 if self._compact else 38
-        row_count = max(1, self.list_view.count())
-        list_h = min(row_count * (row_h + 2), 256)
+        total_h = 0
+        has_icons = False
+        for i in range(self.list_view.count()):
+            it = self.list_view.item(i)
+            total_h += (it.sizeHint().height() or row_h) + 2
+            if not it.icon().isNull():
+                has_icons = True
+        list_h = min(max(row_h, total_h), 280)
         self.list_view.setFixedHeight(list_h)
 
-        # Card width covers trigger or longest label comfortably
+        # Card width covers trigger or longest label (+ optional icon) comfortably
         fm = self.list_view.fontMetrics()
         max_txt = max((fm.horizontalAdvance(t) for t, _d in self._items), default=80)
-        card_w = max(anchor.width(), min_width, max_txt + 48)
+        pad_w = 72 if has_icons else 48
+        card_w = max(anchor.width(), min_width, max_txt + pad_w)
         outer_w = card_w + 20
         outer_h = list_h + 12 + 20
         self.setFixedSize(outer_w, outer_h)

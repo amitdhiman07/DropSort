@@ -82,6 +82,7 @@ class OrganizeWorker(QThread):
             records = self.organizer.organize_plans(
                 self.plans,
                 progress_cb=_interruptible_progress(self, self.progress),
+                should_continue=lambda: not self.isInterruptionRequested(),
             )
         else:
             self.stage.emit("analyzing", "files & PDF content")
@@ -93,6 +94,7 @@ class OrganizeWorker(QThread):
             records = self.organizer.organize_plans(
                 plans,
                 progress_cb=_interruptible_progress(self, self.progress),
+                should_continue=lambda: not self.isInterruptionRequested(),
             )
         self.stage.emit("cleaning", "Updating Latest index")
         self.finished_records.emit(records)

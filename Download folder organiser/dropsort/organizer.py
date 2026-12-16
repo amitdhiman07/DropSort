@@ -223,7 +223,9 @@ class Organizer:
         self.config = config
         self.store = store
         self.last_errors: List[str] = []
+        self.last_error_paths: List[Tuple[Path, str]] = []
         self.last_review_items: List[ReviewItem] = []
+        self.last_batch_stats: Dict[str, int] = {"processed": 0, "organized": 0, "skipped": 0, "failed": 0}
 
     @property
     def watch_dir(self) -> Path:
@@ -772,25 +774,45 @@ class Organizer:
         self,
         plans: List[MovePlan],
         progress_cb: Optional[Callable[[int, int, str], None]] = None,
+        should_continue: Optional[Callable[[], bool]] = None,
     ) -> List[MoveRecord]:
         """Organize a specific list of MovePlans as a single undoable batch."""
         self.last_errors = []
+        self.last_error_paths = []
+        held_cnt = len(getattr(self, "last_review_items", []))
         if not plans:
+            self.last_batch_stats = {"processed": 0, "organized": 0, "skipped": held_cnt, "failed": 0}
             return []
 
         batch_id = uuid.uuid4().hex[:12]
         total = len(plans)
         records: List[MoveRecord] = []
+        processed = 0
+        skipped = held_cnt
+        failed = 0
         for idx, plan in enumerate(reversed(plans), start=1):
+            if should_continue is not None and not should_continue():
+                break
+            processed += 1
             if progress_cb:
                 progress_cb(idx, total, plan.source_path.name)
             try:
                 rec = self.execute_plan(plan, check_stability=False, batch_id=batch_id)
                 if rec:
                     records.append(rec)
+                else:
+                    skipped += 1
             except (FileNotFoundError, PermissionError, OSError) as exc:
+                failed += 1
                 self.last_errors.append(f"{plan.source_path.name}: {exc}")
+                self.last_error_paths.append((plan.source_path, str(exc)))
                 continue
+        self.last_batch_stats = {
+            "processed": processed,
+            "organized": len(records),
+            "skipped": skipped,
+            "failed": failed,
+        }
         return records
 
     def organize_all(
@@ -884,6 +906,37 @@ class Organizer:
             new_reason=f"Moved manually to {dest_label}",
         )
         return True, f"Moved '{final_dest.name}' to {dest_label}"
+
+    def rename_organized_record(self, record_id: int, new_name: str) -> Tuple[bool, str]:
+        """Safely rename an organized file on disk (no overwriting) and update DB + search index."""
+        rec = self.store.get_record(record_id)
+        if not rec or rec.undone:
+            return False, "Move record is no longer active."
+        src = Path(rec.dest_path)
+        if not src.exists():
+            self.store.mark_file_missing(record_id, True)
+            return False, f"File no longer exists at {src}."
+        clean_name = Path((new_name or "").strip()).name
+        if not clean_name or clean_name in (".", ".."):
+            return False, "Please enter a valid filename."
+        if not Path(clean_name).suffix and src.suffix:
+            clean_name = f"{clean_name}{src.suffix}"
+        if clean_name == src.name:
+            return True, f"Kept '{clean_name}'"
+        target = unique_destination_path(src.parent, clean_name)
+        try:
+            retry_on_file_lock(lambda: src.rename(target))
+        except OSError as exc:
+            return False, f"Could not rename '{src.name}': {exc}"
+        self.store.update_record_destination(
+            record_id=record_id,
+            new_filename=target.name,
+            new_dest_path=target,
+            new_category=rec.category,
+            new_subcategory=rec.subcategory,
+            new_reason=f"Renamed to '{target.name}'",
+        )
+        return True, f"Renamed '{src.name}' → '{target.name}'"
 
     def undo_move(self, record_id: int) -> Tuple[bool, str]:
         """Restore a previously moved file back to its original folder."""

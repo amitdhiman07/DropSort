@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta
 from pathlib import Path
 import shutil
 import time
@@ -68,7 +69,7 @@ from dropsort.ui.animations import AnimatedStackedWidget
 from dropsort.ui.avatars import AVATAR_SPECS, render_cartoon_avatar, render_cartoon_avatar_icon
 from dropsort.ui.coffee_studio import CoffeeSupportDialog
 from dropsort.ui.data_table import FilterableDataTable, TableColumn, TableRow
-from dropsort.ui.dialogs import ConfirmDialog
+from dropsort.ui.dialogs import ConfirmDialog, FileDetailsDialog, NeedsAttentionDialog
 from dropsort.ui.drop_overlay import DropOverlay
 from dropsort.ui.duplicate_radar import DuplicateRadarDialog
 from dropsort.ui.icons import render_svg_icon, render_svg_pixmap
@@ -87,8 +88,9 @@ from dropsort.ui.onboarding import AnimatedLogoWidget, OnboardingView
 from dropsort.ui.shortcuts import key_sequences, shortcut_label
 from dropsort.ui.pages import build_rules_page, build_settings_page
 from dropsort.ui.popup_widget import AvatarNotificationWidget
-from dropsort.ui.theme import build_stylesheet, get_palette
+from dropsort.ui.theme import build_stylesheet, category_color, get_palette
 from dropsort.ui.widgets import (
+    FloatingDropdownPopup,
     GoogleSearchBar,
     HintBadgeButton,
     MaterialSwitch,
@@ -144,6 +146,7 @@ class DropSortMainWindow(QMainWindow):
         self._quitting = False
         self._tray_hint_shown = False
         self._active_category = "All"
+        self._favorites_only = False
         self._active_folder = "All"
         self._history_status = "all"
         self._switches: List[MaterialSwitch] = []
@@ -628,11 +631,12 @@ class DropSortMainWindow(QMainWindow):
             self.chip_buttons[cat] = btn
         chips_bar.addLayout(self.chips_row)
 
-        self.more_chips_menu = QMenu(self)
-        self.more_chips_menu.aboutToShow.connect(self._populate_more_chips_menu)
+        self.more_chips_popup = FloatingDropdownPopup(self.palette, parent=self)
+        self.more_chips_popup.item_selected.connect(self._on_more_chip_selected)
         self.more_chips_btn = QPushButton("More ›")
         self.more_chips_btn.setObjectName("ChipBtn")
         self.more_chips_btn.setProperty("active", "false")
+        self.more_chips_btn.setIconSize(QSize(14, 14))
         self.more_chips_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.more_chips_btn.setToolTip("Show more folders & create a new folder")
         self.more_chips_btn.clicked.connect(self._open_more_chips_menu)
@@ -696,6 +700,8 @@ class DropSortMainWindow(QMainWindow):
         self.latest_list_view.reveal_requested.connect(reveal_in_file_manager)
         self.latest_list_view.undo_requested.connect(self._undo_move)
         self.latest_list_view.move_menu_requested.connect(self._open_move_menu_for_record)
+        self.latest_list_view.context_menu_requested.connect(self._open_latest_context_menu)
+        self.latest_list_view.details_requested.connect(self._open_file_details)
         self.latest_body_stack.addWidget(self.latest_list_view)
 
         # Clean empty state
@@ -1075,8 +1081,10 @@ class DropSortMainWindow(QMainWindow):
         menu.addAction(self.tray_watch_act)
 
         snooze_menu = menu.addMenu("Pause for…")
+        snooze_menu.addAction("15 minutes").triggered.connect(lambda: self._snooze_watching(15 * 60))
         snooze_menu.addAction("30 minutes").triggered.connect(lambda: self._snooze_watching(30 * 60))
         snooze_menu.addAction("1 hour").triggered.connect(lambda: self._snooze_watching(60 * 60))
+        snooze_menu.addAction("Until tomorrow").triggered.connect(lambda: self._snooze_watching(self._seconds_until_tomorrow()))
 
         org_act = QAction("Organize All Folders Now", self)
         org_act.triggered.connect(self._organize_now)
@@ -1256,13 +1264,21 @@ class DropSortMainWindow(QMainWindow):
         QApplication.quit()
 
     # ------------------------------------------------------------------ Pause / Snooze
+    @staticmethod
+    def _seconds_until_tomorrow() -> int:
+        now = datetime.now().astimezone()
+        tomorrow = (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+        return max(60, int((tomorrow - now).total_seconds()))
+
     def _on_pause_btn_clicked(self) -> None:
         if not self.watcher.is_running:
             self._resume_watching()
             return
         menu = self._themed_menu()
+        menu.addAction("Pause for 15 minutes").triggered.connect(lambda: self._snooze_watching(15 * 60))
         menu.addAction("Pause for 30 minutes").triggered.connect(lambda: self._snooze_watching(30 * 60))
         menu.addAction("Pause for 1 hour").triggered.connect(lambda: self._snooze_watching(60 * 60))
+        menu.addAction("Pause until tomorrow").triggered.connect(lambda: self._snooze_watching(self._seconds_until_tomorrow()))
         menu.addAction("Pause until resumed").triggered.connect(lambda: self._snooze_watching(0))
         menu.exec(self.toggle_watch_btn.mapToGlobal(self.toggle_watch_btn.rect().bottomLeft()))
 
@@ -1975,24 +1991,34 @@ class DropSortMainWindow(QMainWindow):
         self.apply_selected_btn.setEnabled(True)
         self.progress_strip.finish()
         errors = list(getattr(self.organizer, "last_errors", []))
+        stats = dict(getattr(self.organizer, "last_batch_stats", {}))
+        skipped = int(stats.get("skipped", 0))
         who = self.config.user_name.strip()
         if errors:
-            self._show_toast(f"Failed to organize {len(errors)} file(s)")
+            self._show_toast(
+                f"Organized {len(records)} · Skipped {skipped} · Failed {len(errors)}",
+                action_label="Review issues",
+                undo_cb=self._open_needs_attention,
+                tone="error",
+            )
             self._show_avatar_popup(
                 "sad",
-                f"Heads up{', ' + who if who else ''} — {len(errors)} failed",
-                errors[0],
+                f"Completed with issues ({len(errors)} failed)",
+                f"Organized {len(records)} · Skipped {skipped} · {errors[0]}",
+                action_label="Review issues",
+                action_cb=self._open_needs_attention,
             )
         elif records:
             undo_cb = self._undo_last_batch_direct if len(records) > 1 else self._undo_last_direct
+            skip_note = f" · {skipped} skipped" if skipped else ""
             self._show_toast(
-                f"Organized {len(records)} file(s) • Latest shown first",
+                f"Organized {len(records)} file(s){skip_note} • Latest shown first",
                 undo_cb=undo_cb,
             )
             self._show_avatar_popup(
                 "happy",
                 f"All sorted{', ' + who if who else ''}!",
-                f"Organized {len(records)} file(s) — newest files shown first.",
+                f"Organized {len(records)} file(s){skip_note} — newest files shown first.",
                 action_label="Undo",
                 action_cb=undo_cb,
             )
@@ -2325,6 +2351,8 @@ class DropSortMainWindow(QMainWindow):
                 row.apply_palette(self.palette)
             for combo in self._combos:
                 combo.apply_palette(self.palette)
+            if hasattr(self, "more_chips_popup"):
+                self.more_chips_popup.apply_palette(self.palette)
             self.root_stack.set_transition_bg(self.palette.bg_canvas)
             self.pages.set_transition_bg(self.palette.bg_canvas)
             if self._mac_chrome_applied and get_os_name() == "macos":
@@ -2551,35 +2579,60 @@ class DropSortMainWindow(QMainWindow):
         return custom_folders, enabled_candidates, counts
 
     def _populate_more_chips_menu(self) -> None:
-        self.more_chips_menu.clear()
-        self._style_popup_menu(self.more_chips_menu)
+        self.more_chips_popup.clear_items()
+        self.more_chips_popup.apply_palette(self.palette)
         custom_list, category_list, counts = self._discover_overflow_categories()
 
-        def _add_item(cat_name: str) -> None:
+        def _add_folder_item(cat_name: str) -> None:
             cnt = counts.get(cat_name, 0)
             label = f"{cat_name}  ({cnt})" if cnt > 0 else cat_name
-            act = self.more_chips_menu.addAction(label.replace("&", "&&"))
-            act.setCheckable(True)
-            act.setChecked(cat_name == self._active_category)
-            act.setData(cat_name)
-            act.triggered.connect(lambda _c=False, c=cat_name: self._select_category_filter(c))
+            col = category_color(cat_name, self.palette)
+            icon = render_svg_icon("folder", color=col, size=16)
+            self.more_chips_popup.add_option(
+                label,
+                userData=cat_name,
+                icon=icon,
+                selected=(cat_name == self._active_category),
+            )
 
         if custom_list:
             for cname in custom_list:
-                _add_item(cname)
+                _add_folder_item(cname)
             if category_list:
-                self.more_chips_menu.addSeparator()
+                self.more_chips_popup.add_separator()
 
         for cname in category_list:
-            _add_item(cname)
+            _add_folder_item(cname)
 
-        self.more_chips_menu.addSeparator()
-        new_act = self.more_chips_menu.addAction("+ New Folder…")
-        new_act.triggered.connect(self._create_custom_folder_from_filter)
+        self.more_chips_popup.add_separator()
+        self.more_chips_popup.add_option(
+            "Pinned (Favorites)",
+            userData="__FAVORITES__",
+            icon=render_svg_icon("latest", color=self.palette.accent, size=15),
+            selected=self._favorites_only,
+        )
+        self.more_chips_popup.add_option(
+            "New Folder…",
+            userData="__NEW_FOLDER__",
+            icon=render_svg_icon("plus", color=self.palette.text_secondary, size=15),
+        )
+
+    def _on_more_chip_selected(self, _idx: int, data: object) -> None:
+        if data == "__NEW_FOLDER__":
+            self._create_custom_folder_from_filter()
+            return
+        if data == "__FAVORITES__":
+            self._favorites_only = True
+            self._active_category = "All"
+            self._refresh_chip_styles()
+            self._refresh_latest()
+            return
+        if data:
+            self._select_category_filter(str(data))
 
     def _open_more_chips_menu(self) -> None:
-        pos = self.more_chips_btn.mapToGlobal(QPoint(0, self.more_chips_btn.height() + 4))
-        self.more_chips_menu.exec(pos)
+        self._populate_more_chips_menu()
+        self.more_chips_popup.popup_below(self.more_chips_btn, min_width=220)
 
     def _create_custom_folder_from_filter(self) -> None:
         raw_name = ConfirmDialog.prompt_text(
@@ -2623,30 +2676,238 @@ class DropSortMainWindow(QMainWindow):
         self._show_toast(f"Created folder '{folder_name}'")
 
     def _select_category_filter(self, category: str) -> None:
+        self._favorites_only = False
         self._active_category = category
         self._refresh_chip_styles()
         self._refresh_latest()
 
     def _refresh_chip_styles(self) -> None:
         for cat, btn in self.chip_buttons.items():
-            active = cat == self._active_category
+            active = (not self._favorites_only) and (cat == self._active_category)
             btn.setProperty("active", "true" if active else "false")
             btn.style().unpolish(btn)
             btn.style().polish(btn)
         if hasattr(self, "more_chips_btn"):
-            overflow_active = self._active_category not in self.chip_buttons
-            if overflow_active:
+            overflow_active = self._favorites_only or (self._active_category not in self.chip_buttons)
+            if self._favorites_only:
+                self.more_chips_btn.setText("Pinned ›")
+                self.more_chips_btn.setToolTip("Showing pinned/favorite files")
+                self.more_chips_btn.setProperty("active", "true")
+                self.more_chips_btn.setIcon(render_svg_icon("latest", color=self.palette.text_pill_active, size=14))
+            elif overflow_active:
                 lbl = self._active_category
                 short = (lbl[:16] + "…") if len(lbl) > 17 else lbl
                 self.more_chips_btn.setText(f"{short.replace('&', '&&')} ›")
                 self.more_chips_btn.setToolTip(f"Filtering by folder: {lbl}")
                 self.more_chips_btn.setProperty("active", "true")
+                self.more_chips_btn.setIcon(render_svg_icon("folder", color=self.palette.text_pill_active, size=14))
             else:
                 self.more_chips_btn.setText("More ›")
                 self.more_chips_btn.setToolTip("Show more folders & create a new folder")
                 self.more_chips_btn.setProperty("active", "false")
+                self.more_chips_btn.setIcon(render_svg_icon("folder", color=self.palette.text_secondary, size=14))
             self.more_chips_btn.style().unpolish(self.more_chips_btn)
             self.more_chips_btn.style().polish(self.more_chips_btn)
+
+    # ------------------------------------------------------------------ File Details & Context Actions
+    def _copy_record_path(self, record_id: int) -> None:
+        rec = self.store.get_record(record_id)
+        if not rec:
+            return
+        target = rec.dest_path if not rec.undone else rec.original_path
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(target)
+        self._show_toast("Copied file path to clipboard")
+
+    def _toggle_favorite_record(self, record_id: int) -> None:
+        pinned = self.store.toggle_favorite(record_id)
+        self._show_toast("Pinned to Favorites" if pinned else "Removed from Favorites")
+        self._mark_views_dirty_and_refresh_active()
+
+    def _rename_organized_record(self, record_id: int) -> None:
+        rec = self.store.get_record(record_id)
+        if not rec:
+            return
+        new_name = ConfirmDialog.prompt_text(
+            parent=self,
+            palette=self.palette,
+            title=f"Rename '{rec.filename}'",
+            message="Enter a new filename. Colliding names are kept safe without overwriting.",
+            placeholder=rec.filename,
+            confirm_text="Rename",
+        )
+        if not new_name:
+            return
+        ok, msg = self.organizer.rename_organized_record(record_id, new_name)
+        if ok:
+            self._show_toast(msg)
+            self._mark_views_dirty_and_refresh_active()
+        else:
+            ConfirmDialog.notify(self, self.palette, "Rename Notice", msg, tone="warning")
+
+    def _create_rule_for_record(self, record_id: int) -> None:
+        rec = self.store.get_record(record_id)
+        if not rec:
+            return
+        suggested = suggest_keyword_from_filename(rec.filename) or Path(rec.filename).stem.lower()
+        kw = ConfirmDialog.prompt_text(
+            parent=self,
+            palette=self.palette,
+            title=f"Create Rule → {rec.category}",
+            message="Files whose name matches this keyword will automatically route to the same destination.",
+            placeholder=suggested,
+            confirm_text="Save Rule",
+        )
+        if kw:
+            self._learn_rule_keyword(rec.category, rec.subcategory, kw)
+
+    def _open_file_details(self, record_id: int) -> None:
+        rec = self.store.get_record(record_id)
+        if not rec:
+            return
+        exists = Path(rec.dest_path).exists() if not rec.undone else Path(rec.original_path).exists()
+        if not rec.undone and not exists:
+            self.store.mark_file_missing(record_id, True)
+        dlg = FileDetailsDialog(
+            parent=self,
+            palette=self.palette,
+            record=rec,
+            exists_on_disk=exists,
+            size_text=format_bytes(rec.file_size),
+            time_text=format_clock_time(rec.created_at),
+            actions={
+                "open": lambda rid=record_id: open_file(Path(rec.dest_path if not rec.undone else rec.original_path)),
+                "reveal": lambda rid=record_id: reveal_in_file_manager(Path(rec.dest_path if not rec.undone else rec.original_path)),
+                "copy": lambda rid=record_id: self._copy_record_path(rid),
+                "pin": lambda rid=record_id: self._toggle_favorite_record(rid),
+                "rename": lambda rid=record_id: self._rename_organized_record(rid),
+                "reclassify": lambda rid=record_id: self._open_move_menu_for_record(rid, self.mapToGlobal(self.rect().center())),
+                "rule": lambda rid=record_id: self._create_rule_for_record(rid),
+                "ignore": lambda fn=rec.filename: self._ignore_filename(fn),
+                "undo": lambda rid=record_id: self._undo_move(rid),
+                "trash": lambda rid=record_id: self._trash_organized_record(rid),
+            },
+        )
+        dlg.exec()
+
+    def _open_latest_context_menu(self, record_id: int, global_pos: QPoint) -> None:
+        rec = self.store.get_record(record_id)
+        if not rec:
+            return
+        target = Path(rec.dest_path if not rec.undone else rec.original_path)
+        exists = target.exists()
+        menu = self._themed_menu(self)
+        menu.addAction("File details…").triggered.connect(lambda: self._open_file_details(record_id))
+        menu.addSeparator()
+        open_act = menu.addAction("Open file")
+        open_act.setEnabled(exists)
+        open_act.triggered.connect(lambda: open_file(target))
+        rev_act = menu.addAction("Open folder")
+        rev_act.setEnabled(exists)
+        rev_act.triggered.connect(lambda: reveal_in_file_manager(target))
+        menu.addAction("Copy path").triggered.connect(lambda: self._copy_record_path(record_id))
+        pin_lbl = "Unpin favorite" if getattr(rec, "favorite", False) else "Pin favorite"
+        menu.addAction(pin_lbl).triggered.connect(lambda: self._toggle_favorite_record(record_id))
+        menu.addSeparator()
+        ren_act = menu.addAction("Rename…")
+        ren_act.setEnabled(exists and not rec.undone)
+        ren_act.triggered.connect(lambda: self._rename_organized_record(record_id))
+        chg_act = menu.addAction("Change destination…")
+        chg_act.setEnabled(exists and not rec.undone)
+        chg_act.triggered.connect(lambda: self._open_move_menu_for_record(record_id, global_pos))
+        menu.addAction("Create rule…").triggered.connect(lambda: self._create_rule_for_record(record_id))
+        menu.addAction("Exclude filename").triggered.connect(lambda: self._ignore_filename(rec.filename))
+        undo_act = menu.addAction("Undo movement")
+        undo_act.setEnabled(exists and not rec.undone)
+        undo_act.triggered.connect(lambda: self._undo_move(record_id))
+        if exists and not rec.undone:
+            menu.addSeparator()
+            menu.addAction("Move to Trash…").triggered.connect(lambda: self._trash_organized_record(record_id))
+        menu.exec(global_pos)
+
+    # ------------------------------------------------------------------ Needs Attention
+    def _collect_attention_issues(self) -> List[Dict[str, object]]:
+        issues: List[Dict[str, object]] = []
+        for d in self.config.watch_dirs:
+            p = Path(d).expanduser()
+            if not p.exists() or not p.is_dir():
+                issues.append(
+                    {
+                        "kind": "folder",
+                        "title": f"Folder unavailable: {p.name or d}",
+                        "detail": f"Monitored path '{p}' is missing or inaccessible.",
+                        "path": str(p),
+                        "action_label": "Check folder",
+                    }
+                )
+        for src_path, err in getattr(self.organizer, "last_error_paths", []):
+            issues.append(
+                {
+                    "kind": "error",
+                    "title": f"Move failed: {src_path.name}",
+                    "detail": err,
+                    "path": str(src_path),
+                    "action_label": "Retry",
+                }
+            )
+        for rev in getattr(self.organizer, "last_review_items", []):
+            issues.append(
+                {
+                    "kind": "review",
+                    "title": f"Held for review: {rev.source_path.name}",
+                    "detail": rev.reason,
+                    "path": str(rev.source_path),
+                    "action_label": "Review",
+                }
+            )
+        if self.config.use_ocr_fallback and not (shutil.which("tesseract") and shutil.which("pdftoppm")):
+            issues.append(
+                {
+                    "kind": "ocr",
+                    "title": "OCR not installed",
+                    "detail": "Tesseract OCR or Poppler (pdftoppm) is missing; scanned PDFs fall back to filename rules.",
+                    "path": "",
+                    "action_label": "Set up",
+                }
+            )
+        return issues
+
+    def _open_needs_attention(self) -> None:
+        issues = self._collect_attention_issues()
+        dlg = NeedsAttentionDialog(
+            parent=self,
+            palette=self.palette,
+            issues=issues,
+            on_action=self._resolve_attention_issue,
+        )
+        dlg.exec()
+
+    def _resolve_attention_issue(self, issue: Dict[str, object]) -> None:
+        kind = str(issue.get("kind", ""))
+        raw_path = str(issue.get("path", ""))
+        if kind == "folder":
+            self._reopen_folder_picker()
+        elif kind == "ocr":
+            self._switch_page(5)
+        elif kind == "review":
+            self._switch_page(1)
+        elif kind == "error" and raw_path:
+            p = Path(raw_path)
+            if p.exists():
+                outcome: Dict[str, str] = {}
+                rec = self.organizer.organize_file(p, check_stability=False, outcome=outcome)
+                if rec:
+                    self.organizer.last_error_paths = [
+                        pair for pair in self.organizer.last_error_paths if str(pair[0]) != raw_path
+                    ]
+                    self.organizer.last_errors = [
+                        e for e in self.organizer.last_errors if not e.startswith(f"{p.name}:")
+                    ]
+                    self._show_toast(f"Retried and sorted '{p.name}'")
+                    self._mark_views_dirty_and_refresh_active()
+                    return
+            self._show_toast(f"Could not sort '{p.name}' yet", tone="error")
 
     def _select_history_status(self, status: str) -> None:
         self._history_status = status
@@ -2667,6 +2928,14 @@ class DropSortMainWindow(QMainWindow):
             mins = max(1, (self._snooze_remaining_secs + 59) // 60)
             snooze_note = f"{mins}m left"
         self.status_badge.set_watching(running, self.palette, snooze_note=snooze_note)
+        last_ts = self.store.get_last_sorted_timestamp()
+        last_txt = f"Last sorted: {format_clock_time(last_ts)}" if last_ts else "No sorted files yet"
+        missing_dirs = [d for d in self.config.watch_dirs if not Path(d).expanduser().exists()]
+        if missing_dirs:
+            self.status_badge.setToolTip(f"Watched folder unavailable ({missing_dirs[0]}) • {last_txt}")
+        else:
+            state_lbl = "Auto-sorting active" if running else "Auto-sorting paused"
+            self.status_badge.setToolTip(f"{state_lbl} • {last_txt}")
         icon_name = "pause" if running else "play"
         self.toggle_watch_btn.setIcon(render_svg_icon(icon_name, color=self.palette.text_secondary, size=18))
         if hasattr(self, "tray_watch_act"):
@@ -2691,7 +2960,7 @@ class DropSortMainWindow(QMainWindow):
         self._start_background_scan()
 
     def _on_watcher_error(self, message: str) -> None:
-        self._show_toast(f"Watcher notice: {message}")
+        self._show_toast(f"Watcher notice: {message}", tone="error")
         self._show_avatar_popup(
             "sad",
             "Organize failed",
@@ -3005,31 +3274,44 @@ class DropSortMainWindow(QMainWindow):
 
     def _update_summary_tiles(self) -> None:
         folder_filter = "" if self._active_folder == "All" else self._active_folder
+        self.store.reconcile_missing_files(limit=250)
+        analytics = self.store.get_analytics_summary(source_root=folder_filter)
         cat_counts = self.store.get_category_counts(source_root=folder_filter)
         total_sorted = sum(cat_counts.values())
+        total_bytes = int(analytics.get("total_bytes", 0) or 0)
+        storage_str = format_bytes(total_bytes) if total_bytes > 0 else "0 B"
         top_cats = ", ".join(list(cat_counts.keys())[:2]) if cat_counts else "Ready to sort"
         self.tile_organized.set_data(
             total_sorted,
-            top_cats,
-            delta_text=f"▲ {total_sorted}" if total_sorted > 0 else "Live",
+            f"{storage_str} · {top_cats}" if total_sorted > 0 else top_cats,
+            delta_text=storage_str if total_sorted > 0 else "Live",
             delta_tone="up" if total_sorted > 0 else "neutral",
         )
 
         pending = len(self._filtered_plans(self._all_plans))
+        issues = self._collect_attention_issues()
+        issue_cnt = sum(1 for i in issues if i.get("kind") in ("error", "review", "folder"))
+        pending_sub = (
+            f"{issue_cnt} need attention"
+            if issue_cnt > 0
+            else ("Ready to review" if pending > 0 else "All tidy")
+        )
         self.tile_pending.set_data(
             pending,
-            "Ready to review" if pending > 0 else "All tidy",
-            delta_text=f"▼ {pending} queued" if pending > 0 else "✓ Clear",
-            delta_tone="down" if pending > 0 else "up",
+            pending_sub,
+            delta_text=f"! {issue_cnt} issues" if issue_cnt > 0 else (f"▼ {pending} queued" if pending > 0 else "✓ Clear"),
+            delta_tone="down" if (pending > 0 or issue_cnt > 0) else "up",
         )
 
         folder_names = [Path(d).name or d for d in self.config.watch_dirs]
+        missing_dirs = [d for d in self.config.watch_dirs if not Path(d).expanduser().exists()]
         self.tile_folders.set_data(
             len(folder_names),
             ", ".join(folder_names[:3]) + ("…" if len(folder_names) > 3 else ""),
-            delta_text="Watching" if self.watcher.is_running else "Paused",
-            delta_tone="up" if self.watcher.is_running else "neutral",
+            delta_text="Check folder" if missing_dirs else ("Watching" if self.watcher.is_running else "Paused"),
+            delta_tone="down" if missing_dirs else ("up" if self.watcher.is_running else "neutral"),
         )
+        self._sync_watch_state()
 
     def _refresh_latest(self) -> None:
         self._latest_dirty = False
@@ -3041,6 +3323,7 @@ class DropSortMainWindow(QMainWindow):
             category=self._active_category,
             source_root=folder_filter,
             status="sorted",
+            favorites_only=self._favorites_only,
         )
         self._latest_records = list(records)
 
@@ -3092,15 +3375,26 @@ class DropSortMainWindow(QMainWindow):
             category=self._active_category,
             source_root=folder_filter,
             status="all",
+            favorites_only=self._favorites_only,
         )
         rows: List[TableRow] = []
         for rec in all_recs:
             cat_label = f"{rec.category} / {rec.subcategory}" if rec.subcategory else rec.category
             is_sorted = not rec.undone
-            status_txt = "Sorted" if is_sorted else "Restored"
-            tone = "success" if is_sorted else "danger"
             folder_name = Path(rec.source_root).name or rec.source_root
-            actions = ("Open", "Undo") if is_sorted else ("Reveal",)
+            exists_on_disk = Path(rec.dest_path if is_sorted else rec.original_path).exists()
+            if not exists_on_disk and is_sorted:
+                status_txt = "Missing"
+                tone = "warning"
+                actions = ("Details",)
+            elif is_sorted:
+                status_txt = "Sorted"
+                tone = "success"
+                actions = ("Open", "Undo")
+            else:
+                status_txt = "Restored"
+                tone = "danger"
+                actions = ("Reveal",)
             rows.append(
                 TableRow(
                     row_id=str(rec.id),
@@ -3142,6 +3436,8 @@ class DropSortMainWindow(QMainWindow):
             reveal_in_file_manager(target)
         elif action == "Undo":
             self._undo_move_direct(rid)
+        elif action == "Details":
+            self._open_file_details(rid)
 
     def _on_latest_table_bulk_undo(self, row_ids: List[str]) -> None:
         restored = 0
@@ -3711,8 +4007,9 @@ class DropSortMainWindow(QMainWindow):
         text: str,
         undo_cb: Optional[Callable[[], None]] = None,
         action_label: str = "Undo",
+        tone: str = "auto",
     ) -> None:
-        self.toast.show_message(text, undo_cb=undo_cb, action_label=action_label)
+        self.toast.show_message(text, undo_cb=undo_cb, action_label=action_label, tone=tone)
 
     # ------------------------------------------------------------------ Drag & Drop Sorting
     def _default_drop_root(self) -> Path:
@@ -3829,7 +4126,7 @@ class DropSortMainWindow(QMainWindow):
             if hasattr(self, "update_status_lbl"):
                 self.update_status_lbl.setText("Could not reach GitHub right now")
             if manual:
-                self._show_toast("Unable to reach GitHub — check internet connection")
+                self._show_toast("Unable to reach GitHub — check internet connection", tone="error")
             return
         info: UpdateInfo = info_obj  # type: ignore[assignment]
         if info.available:

@@ -40,7 +40,7 @@ from dropsort.platform_utils import get_os_name
 from dropsort.ui.avatars import render_cartoon_avatar
 from dropsort.ui.macos_native import configure_macos_floating_popup
 from dropsort.ui.theme import Palette
-from dropsort.ui.widgets import draw_glossy_folder_shell
+from dropsort.ui.widgets import draw_glossy_folder_shell, folder_status_colors
 
 
 class AnimatedMoodAvatar(QWidget):
@@ -274,15 +274,12 @@ class _GlassNotificationCard(QFrame):
         """Return (back_col, flap_top_col, flap_bot_col) for current notification state."""
         dark = self.palette.name == "dark"
         if self._is_live_stage:
-            cols = ("#1A42B5", "#356FE0", "#1E4EC2") if dark else ("#1D4ED8", "#4F8CF8", "#2563EB")
-        elif self._mood == "coffee":
-            cols = ("#92400E", "#D97706", "#B45309") if dark else ("#B45309", "#FBBF24", "#D97706")
-        elif self._mood == "sad":
-            cols = ("#991B1B", "#EF4444", "#B91C1C") if dark else ("#B91C1C", "#F87171", "#DC2626")
-        else:
-            # Green 3D glossy folder for success / organized
-            cols = ("#0A5434", "#168757", "#09613B") if dark else ("#0A6C42", "#1FA96E", "#0B7D4D")
-        return QColor(cols[0]), QColor(cols[1]), QColor(cols[2])
+            return folder_status_colors("info", dark=dark)
+        if self._mood == "coffee":
+            return folder_status_colors("amber", dark=dark)
+        if self._mood == "sad":
+            return folder_status_colors("error", dark=dark)
+        return folder_status_colors("success", dark=dark)
 
     def paintEvent(self, event) -> None:  # noqa: N802
         p = QPainter(self)

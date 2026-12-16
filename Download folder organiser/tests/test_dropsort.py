@@ -1812,11 +1812,22 @@ def test_audit_polish_health_analytics_rules_tester_and_flow_chips(tmp_path: Pat
     ]
     (dl / "Tax 2026").mkdir()
     win._populate_more_chips_menu()
-    menu_data = [act.data() for act in win.more_chips_menu.actions() if act.data()]
+    from dropsort.ui.widgets import FloatingDropdownPopup
+
+    assert isinstance(win.more_chips_popup, FloatingDropdownPopup)
+    menu_data = [v for v in win.more_chips_popup.option_values() if v and v != "__NEW_FOLDER__"]
     assert "Code & Data" in menu_data
     assert "Tax 2026" in menu_data
     assert "Music" not in menu_data
     assert "Tax 2026" in [t[0] for t in win._move_targets()]
+    # Every folder row in the More dropdown renders with a folder icon
+    lv = win.more_chips_popup.list_view
+    folder_rows = [
+        lv.item(i) for i in range(lv.count())
+        if lv.item(i).text() and lv.item(i).text() != "New Folder…"
+    ]
+    assert folder_rows and all(not it.icon().isNull() for it in folder_rows)
+    assert not win.more_chips_btn.icon().isNull()
     win._select_category_filter("Tax 2026")
     assert win.more_chips_btn.property("active") == "true"
     assert "Tax 2026" in win.more_chips_btn.text()
@@ -3571,3 +3582,162 @@ def test_modern_dropdown_component_states_and_theme(tmp_path: Path) -> None:
     win._quitting = True
     win.close()
     app.processEvents()
+
+
+def test_all_notifications_use_glossy_folder_design() -> None:
+    os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    from PySide6.QtWidgets import QApplication
+
+    from dropsort.ui.dialogs import ConfirmDialog
+    from dropsort.ui.theme import MACOS_DARK, MACOS_LIGHT
+    from dropsort.ui.widgets import ToastBanner, UpdatePinnedBanner
+
+    app = QApplication.instance() or QApplication([])
+
+    for pal in (MACOS_LIGHT, MACOS_DARK):
+        toast = ToastBanner(pal)
+        toast.resize(340, 48)
+        toast.show_message("Sorted 4 files", undo_cb=lambda: None)
+        assert toast.folder_tone == "success"
+        _bk, top_ok, _ = toast.folder_palette_for()
+        assert top_ok.green() > top_ok.red()
+        assert not toast.grab().isNull()
+
+        toast.show_message("Failed to organize 2 file(s)")
+        assert toast.folder_tone == "error"
+        _bk2, top_err, _ = toast.folder_palette_for()
+        assert top_err.red() > top_err.green()
+        assert not toast.grab().isNull()
+
+        toast.show_message("Auto-sort paused")
+        assert toast.folder_tone == "info"
+        _bk3, top_info, _ = toast.folder_palette_for()
+        assert top_info.blue() > top_info.red()
+        toast.close()
+
+        banner = UpdatePinnedBanner(pal)
+        banner.resize(620, 64)
+        banner.show_update("v0.2.0", "Folder notifications")
+        _bk4, top_amb, _ = banner.folder_palette_for()
+        assert top_amb.red() > top_amb.blue()
+        assert not banner.grab().isNull()
+        banner.close()
+
+        ok_dlg = ConfirmDialog(None, pal, "Connected", "Ollama ready.", tone="success", show_cancel=False)
+        _bk5, d_ok, _ = ok_dlg.card.folder_palette_for()
+        assert d_ok.green() > d_ok.red()
+        assert not ok_dlg.grab().isNull()
+        ok_dlg.close()
+
+        err_dlg = ConfirmDialog(None, pal, "Failed", "Permission denied.", tone="warning", show_cancel=False)
+        _bk6, d_err, _ = err_dlg.card.folder_palette_for()
+        assert d_err.red() > d_err.green()
+        assert not err_dlg.grab().isNull()
+        err_dlg.close()
+
+
+def test_module01_accuracy_attention_details_rename_favorites_and_pause(tmp_path: Path) -> None:
+    os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    from PySide6.QtWidgets import QApplication
+
+    from dropsort.ui.dialogs import FileDetailsDialog, NeedsAttentionDialog
+    from dropsort.ui.main_window import DropSortMainWindow
+
+    dl = tmp_path / "Downloads"
+    dl.mkdir()
+    missing_dir = tmp_path / "MissingDrive"  # intentionally absent -> Needs Attention
+
+    cfg = DropSortConfig(
+        watch_dirs=[str(dl), str(missing_dir)],
+        onboarding_completed=True,
+        auto_watch=False,
+        start_at_login=False,
+        stability_wait_seconds=0,
+        use_ocr_fallback=False,
+    )
+    store = HistoryStore(tmp_path / "m01.db")
+    app = QApplication.instance() or QApplication([])
+
+    f1 = dl / "report.txt"
+    f1.write_text("Quarterly summary", encoding="utf-8")
+    amb = dl / "mystery.ts"
+    amb.write_text("ambiguous ts", encoding="utf-8")
+
+    with patch.object(DropSortConfig, "config_path", return_value=tmp_path / "m01_cfg.json"):
+        win = DropSortMainWindow(cfg, store, skip_splash=True)
+        recs = win.organizer.organize_all()
+        assert len(recs) == 1
+        rec = recs[0]
+        stats = win.organizer.last_batch_stats
+        assert stats["organized"] == 1 and stats["skipped"] >= 1 and stats["failed"] == 0
+
+        # Repeated move to identical dest_path supersedes old row & never double-counts
+        rec2 = store.record_move(
+            filename=rec.filename,
+            original_path=Path(rec.original_path),
+            dest_path=Path(rec.dest_path),
+            category=rec.category,
+            subcategory=rec.subcategory,
+            method=rec.method,
+            confidence=rec.confidence,
+            reason=rec.reason,
+            file_size=rec.file_size,
+            file_hash=rec.file_hash,
+            source_root=Path(rec.source_root),
+        )
+        assert store.get_record(rec.id).undone is True
+        assert store.get_analytics_summary()["total_sorted"] == 1
+        assert store.get_analytics_summary()["total_bytes"] == rec.file_size
+
+        # Rename safely on disk & update DB + search index
+        ok, _ = win.organizer.rename_organized_record(rec2.id, "Q4_Report")
+        assert ok
+        updated = store.get_record(rec2.id)
+        assert updated is not None and updated.filename == "Q4_Report.txt"
+        assert Path(updated.dest_path).exists()
+
+        # Favorites / Pinned filter
+        assert store.toggle_favorite(rec2.id) is True
+        assert len(store.get_latest(favorites_only=True)) == 1
+        win._on_more_chip_selected(0, "__FAVORITES__")
+        assert win._favorites_only is True
+        assert "Pinned" in win.more_chips_btn.text()
+        win._select_category_filter("All")
+
+        # FileDetailsDialog renders cleanly for present file and disables disk actions when missing
+        dlg_ok = FileDetailsDialog(
+            win,
+            win.palette,
+            updated,
+            True,
+            "17 B",
+            "Just now",
+            {"open": lambda: None, "copy": lambda: None, "pin": lambda: None},
+        )
+        assert not dlg_ok.grab().isNull()
+        dlg_ok.close()
+
+        # Simulate external deletion -> reconcile flags missing & table disables Open/Undo
+        Path(updated.dest_path).unlink()
+        _checked, missing_cnt = store.reconcile_missing_files()
+        assert missing_cnt == 1
+        assert store.get_analytics_summary()["total_bytes"] == 0
+        win._sync_latest_table()
+        assert any(r.cells["status"] == "Missing" and r.actions == ("Details",) for r in win.latest_table._all_rows)
+
+        # Needs Attention detects inaccessible watched dir & held ambiguous review item
+        issues = win._collect_attention_issues()
+        kinds = {i["kind"] for i in issues}
+        assert "folder" in kinds and "review" in kinds
+        na_dlg = NeedsAttentionDialog(win, win.palette, issues, lambda _iss: None)
+        assert not na_dlg.grab().isNull()
+        na_dlg.close()
+
+        # Pause until tomorrow computes a valid future duration and status tooltip shows last sorted
+        assert 60 <= win._seconds_until_tomorrow() <= 86400
+        win._sync_watch_state()
+        assert "Last sorted" in win.status_badge.toolTip()
+
+        win._quitting = True
+        win.close()
+        app.processEvents()

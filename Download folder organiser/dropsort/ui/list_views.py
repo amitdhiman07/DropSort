@@ -380,6 +380,8 @@ class LatestListView(_InteractiveListView):
     reveal_requested = Signal(Path)
     undo_requested = Signal(int)
     move_menu_requested = Signal(int, QPoint)
+    context_menu_requested = Signal(int, QPoint)
+    details_requested = Signal(int)
 
     def __init__(self, palette: Palette, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -434,9 +436,20 @@ class LatestListView(_InteractiveListView):
                 entry = self.model_ref.entries[idx.row()]
                 if entry.exists:
                     self.open_requested.emit(Path(entry.record.dest_path))
-                    event.accept()
-                    return
+                else:
+                    self.details_requested.emit(entry.record.id)
+                event.accept()
+                return
         super().mouseDoubleClickEvent(event)
+
+    def contextMenuEvent(self, event) -> None:  # noqa: N802
+        idx = self.indexAt(event.pos())
+        if idx.isValid() and 0 <= idx.row() < len(self.model_ref.entries):
+            entry = self.model_ref.entries[idx.row()]
+            self.context_menu_requested.emit(entry.record.id, event.globalPos())
+            event.accept()
+            return
+        super().contextMenuEvent(event)
 
 
 # ==============================================================================

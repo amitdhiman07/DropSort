@@ -72,6 +72,8 @@ class MoveRecord:
     undone: bool
     batch_id: str = ""
     content_snippet: str = ""
+    favorite: bool = False
+    file_missing: bool = False
 
 
 class HistoryStore:
@@ -121,6 +123,14 @@ class HistoryStore:
             if "batch_id" not in cols:
                 self._conn.execute(
                     "ALTER TABLE move_history ADD COLUMN batch_id TEXT NOT NULL DEFAULT ''"
+                )
+            if "favorite" not in cols:
+                self._conn.execute(
+                    "ALTER TABLE move_history ADD COLUMN favorite INTEGER NOT NULL DEFAULT 0"
+                )
+            if "file_missing" not in cols:
+                self._conn.execute(
+                    "ALTER TABLE move_history ADD COLUMN file_missing INTEGER NOT NULL DEFAULT 0"
                 )
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_history_created ON move_history(id DESC)"
@@ -236,6 +246,11 @@ class HistoryStore:
         now_iso = datetime.now(timezone.utc).isoformat()
         root_str = str(source_root or original_path.parent)
         with self._lock:
+            # Repeated move to identical dest_path supersedes stale active record so counts/storage never double-count
+            self._conn.execute(
+                "UPDATE move_history SET undone = 1 WHERE undone = 0 AND dest_path = ?",
+                (str(dest_path),),
+            )
             cursor = self._conn.execute(
                 """
                 INSERT INTO move_history (
@@ -304,6 +319,8 @@ class HistoryStore:
             created_at=str(row["created_at"]),
             undone=bool(row["undone"]),
             batch_id=batch_id,
+            favorite=bool(row["favorite"]) if "favorite" in keys else False,
+            file_missing=bool(row["file_missing"]) if "file_missing" in keys else False,
         )
 
     def get_latest(
@@ -314,6 +331,8 @@ class HistoryStore:
         include_undone: bool = False,
         source_root: str = "",
         status: str = "",
+        method: str = "",
+        favorites_only: bool = False,
     ) -> List[MoveRecord]:
         """Return most recently organized items first."""
         clauses = []
@@ -331,6 +350,13 @@ class HistoryStore:
         if category and category != "All":
             clauses.append("category = ?")
             params.append(category)
+
+        if method and method != "All":
+            clauses.append("method = ?")
+            params.append(method)
+
+        if favorites_only:
+            clauses.append("favorite = 1")
 
         if source_root and source_root != "All":
             clauses.append("(source_root = ? OR original_path LIKE ?)")
@@ -449,6 +475,71 @@ class HistoryStore:
             )
             self._conn.commit()
 
+    def toggle_favorite(self, record_id: int) -> bool:
+        """Toggle pinned/favorite state for a history record and return new state."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT favorite FROM move_history WHERE id = ?", (record_id,)
+            ).fetchone()
+            if not row:
+                return False
+            new_val = 0 if int(row["favorite"]) else 1
+            self._conn.execute(
+                "UPDATE move_history SET favorite = ? WHERE id = ?", (new_val, record_id)
+            )
+            self._conn.commit()
+            return bool(new_val)
+
+    def mark_file_missing(self, record_id: int, missing: bool = True) -> None:
+        with self._lock:
+            self._conn.execute(
+                "UPDATE move_history SET file_missing = ? WHERE id = ?",
+                (1 if missing else 0, record_id),
+            )
+            self._conn.commit()
+
+    def reconcile_missing_files(self, limit: int = 250) -> Tuple[int, int]:
+        """Verify active moved files on disk and flag missing/externally moved records."""
+        with self._lock:
+            if self._closed:
+                return 0, 0
+            rows = self._conn.execute(
+                "SELECT id, dest_path, file_missing FROM move_history WHERE undone = 0 ORDER BY id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+            missing_cnt = 0
+            changed = False
+            for r in rows:
+                exists = Path(str(r["dest_path"])).exists()
+                new_flag = 0 if exists else 1
+                if new_flag:
+                    missing_cnt += 1
+                if int(r["file_missing"]) != new_flag:
+                    self._conn.execute(
+                        "UPDATE move_history SET file_missing = ? WHERE id = ?",
+                        (new_flag, int(r["id"])),
+                    )
+                    changed = True
+            if changed:
+                self._conn.commit()
+            return len(rows), missing_cnt
+
+    def get_last_sorted_timestamp(self, source_root: str = "") -> Optional[str]:
+        """Return ISO timestamp of most recent non-undone move."""
+        with self._lock:
+            if self._closed:
+                return None
+            if source_root and source_root != "All":
+                row = self._conn.execute(
+                    "SELECT created_at FROM move_history WHERE undone = 0 AND (source_root = ? OR original_path LIKE ?) ORDER BY id DESC LIMIT 1",
+                    (source_root, f"{source_root}%"),
+                ).fetchone()
+            else:
+                row = self._conn.execute(
+                    "SELECT created_at FROM move_history WHERE undone = 0 ORDER BY id DESC LIMIT 1"
+                ).fetchone()
+            return str(row["created_at"]) if row else None
+
     def update_record_destination(
         self,
         record_id: int,
@@ -530,7 +621,7 @@ class HistoryStore:
                 f"""
                 SELECT
                     COUNT(*) AS total_sorted,
-                    COALESCE(SUM(file_size), 0) AS total_bytes,
+                    COALESCE(SUM(CASE WHEN COALESCE(file_missing, 0) = 0 THEN file_size ELSE 0 END), 0) AS total_bytes,
                     COALESCE(AVG(confidence), 0.0) AS avg_conf
                 FROM move_history
                 {where_active}
