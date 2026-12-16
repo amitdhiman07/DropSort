@@ -132,8 +132,10 @@ from dropsort.ui.pages import build_rules_page, build_settings_page
 from dropsort.ui.popup_widget import AvatarNotificationWidget
 from dropsort.ui.theme import build_stylesheet, category_color, get_palette
 from dropsort.ui import responsive
-from dropsort.ui.responsive import Breakpoint, ElidedLabel, ResizeWatcher
+from dropsort.ui.responsive import Breakpoint, ElidedLabel, FittingLabel, ResizeWatcher
 from dropsort.ui.widgets import (
+    ChipBar,
+    ChipButton,
     populate_move_destinations,
     FloatingDropdownPopup,
     GoogleSearchBar,
@@ -731,9 +733,7 @@ class DropSortMainWindow(QMainWindow):
         self.chips_row.setSpacing(7)
         self.chip_buttons: Dict[str, QPushButton] = {}
         for cat in self._primary_chip_categories():
-            btn = QPushButton(cat.replace("&", "&&"))
-            btn.setObjectName("ChipBtn")
-            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn = ChipButton(cat)
             btn.clicked.connect(lambda checked=False, c=cat: self._select_category_filter(c))
             self.chips_row.addWidget(btn)
             self.chip_buttons[cat] = btn
@@ -741,8 +741,7 @@ class DropSortMainWindow(QMainWindow):
 
         self.more_chips_popup = FloatingDropdownPopup(self.palette, parent=self)
         self.more_chips_popup.item_selected.connect(self._on_more_chip_selected)
-        self.more_chips_btn = QPushButton("More ›")
-        self.more_chips_btn.setObjectName("ChipBtn")
+        self.more_chips_btn = ChipButton("More ›")
         self.more_chips_btn.setProperty("active", "false")
         self.more_chips_btn.setIconSize(QSize(14, 14))
         self.more_chips_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -751,15 +750,13 @@ class DropSortMainWindow(QMainWindow):
         chips_bar.addWidget(self.more_chips_btn)
         chips_bar.addStretch(1)
 
-        self.latest_view_feed_btn = QPushButton("Feed")
-        self.latest_view_feed_btn.setObjectName("ChipBtn")
+        self.latest_view_feed_btn = ChipButton("Feed")
         self.latest_view_feed_btn.setProperty("active", "true")
         self.latest_view_feed_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.latest_view_feed_btn.clicked.connect(lambda: self._set_latest_view_mode("feed"))
         chips_bar.addWidget(self.latest_view_feed_btn, alignment=Qt.AlignmentFlag.AlignVCenter)
 
-        self.latest_view_table_btn = QPushButton("Table")
-        self.latest_view_table_btn.setObjectName("ChipBtn")
+        self.latest_view_table_btn = ChipButton("Table")
         self.latest_view_table_btn.setProperty("active", "false")
         self.latest_view_table_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.latest_view_table_btn.clicked.connect(lambda: self._set_latest_view_mode("table"))
@@ -997,8 +994,10 @@ class DropSortMainWindow(QMainWindow):
         layout.setSpacing(10)
 
         filter_row = QHBoxLayout()
+        filter_row.setContentsMargins(0, 0, 0, 0)
         filter_row.setSpacing(8)
         self.history_status_btns: Dict[str, QPushButton] = {}
+        self.history_chip_bar = ChipBar(self.palette)
         for key, label in (
             ("all", "All activity"),
             ("sorted", "Sorted"),
@@ -1007,18 +1006,21 @@ class DropSortMainWindow(QMainWindow):
             ("issues", "Issues"),
             ("trashed", "Trashed"),
         ):
-            btn = QPushButton(label)
-            btn.setObjectName("ChipBtn")
-            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn = ChipButton(label)
             btn.clicked.connect(lambda checked=False, k=key: self._select_history_status(k))
-            filter_row.addWidget(btn)
+            self.history_chip_bar.add_chip(btn)
             self.history_status_btns[key] = btn
-        filter_row.addStretch()
-        self.history_summary_lbl = QLabel("")
+        filter_row.addWidget(self.history_chip_bar, stretch=3)
+        filter_row.addSpacing(8)
+        # Takes the free space and elides, so the buttons never get squeezed
+        self.history_summary_lbl = FittingLabel()
         self.history_summary_lbl.setObjectName("SectionSub")
-        filter_row.addWidget(self.history_summary_lbl)
+        self.history_summary_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        filter_row.addWidget(self.history_summary_lbl, stretch=1)
 
         self.export_history_btn = QPushButton("Export CSV")
+        self.export_history_btn.setProperty("full_label", "Export CSV")
+        self.export_history_btn.setProperty("short_label", "Export")
         self.export_history_btn.setObjectName("OutlinedBtn")
         self.export_history_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.export_history_btn.clicked.connect(self._export_history_csv)
@@ -1035,7 +1037,7 @@ class DropSortMainWindow(QMainWindow):
         sheet = QFrame()
         sheet.setObjectName("SurfaceSheet")
         sheet_layout = QVBoxLayout(sheet)
-        sheet_layout.setContentsMargins(0, 0, 0, 0)
+        sheet_layout.setContentsMargins(1, 1, 1, 1)  # keep the rounded border visible
         sheet_layout.setSpacing(0)
 
         self.history_body_stack = QStackedWidget()
@@ -2684,6 +2686,9 @@ class DropSortMainWindow(QMainWindow):
                 render_svg_pixmap("logo", color="#FFFFFF", size=17, accent="#FFFFFF")
             )
             self.fab_btn.set_palette(self.palette)
+            for bar in (getattr(self, "history_chip_bar", None), getattr(self, "rules_chip_bar", None)):
+                if bar is not None:
+                    bar.apply_palette(self.palette)
             if hasattr(self, "sidebar_hover_pill"):
                 self.sidebar_hover_pill.apply_palette(self.palette)
             if hasattr(self, "tooltip_manager"):
@@ -2985,6 +2990,9 @@ class DropSortMainWindow(QMainWindow):
                 btn.setToolTip("")
                 btn.setMinimumWidth(0)
                 btn.setMaximumWidth(16777215)
+        for btn in (getattr(self, "export_history_btn", None), getattr(self, "undo_batch_btn", None)):
+            if btn is not None and btn.property("full_label"):
+                btn.setText(btn.property("short_label" if compact else "full_label"))
         if hasattr(self, "settings_nav_panel"):
             self.settings_nav_panel.setFixedWidth(196 if compact else 214)
 
@@ -4194,13 +4202,20 @@ class DropSortMainWindow(QMainWindow):
             status=self._history_status,
         )
         cards = self.store.get_history_summary_cards(source_root=folder_filter)
-        self.history_summary_lbl.setText(
-            f"{cards['total_operations']} ops · {cards['files_organized']} organized · "
-            f"{cards['files_restored']} restored · {len(records)} shown"
-        )
+        sorted_n, restored_n = cards["files_organized"], cards["files_restored"]
+        self.history_summary_lbl.setVariants([
+            f"{sorted_n} sorted · {restored_n} restored · showing {len(records)}",
+            f"{sorted_n} sorted · {restored_n} restored",
+            f"{sorted_n} sorted",
+        ])
         _, batch_records = self.store.get_last_undoable_batch()
         if batch_records:
-            self.undo_batch_btn.setText(f"Undo last batch ({len(batch_records)})")
+            self.undo_batch_btn.setProperty("full_label", f"Undo last batch ({len(batch_records)})")
+            self.undo_batch_btn.setProperty("short_label", f"Undo batch ({len(batch_records)})")
+            compact = getattr(self, "_breakpoint", None) == Breakpoint.COMPACT
+            self.undo_batch_btn.setText(
+                self.undo_batch_btn.property("short_label" if compact else "full_label")
+            )
             self.undo_batch_btn.show()
         else:
             self.undo_batch_btn.hide()
@@ -4275,8 +4290,19 @@ class DropSortMainWindow(QMainWindow):
                     route_text=route_base,
                     reveal_exists=reveal_target.exists(),
                     undo_exists=dest_path.exists(),
+                    in_batch=bool(rec.batch_id) and batch_counts.get(rec.batch_id, 0) > 1,
                 )
             )
+
+        # Mark where each batch's run of rows ends (for the grouping rail)
+        for i, e in enumerate(entries):
+            if e.kind == "record" and e.in_batch:
+                nxt = entries[i + 1] if i + 1 < len(entries) else None
+                e.batch_end = not (
+                    nxt is not None and nxt.kind == "record" and nxt.in_batch
+                    and nxt.record is not None and e.record is not None
+                    and nxt.record.batch_id == e.record.batch_id
+                )
 
         self.history_list_view.set_entries(entries)
         self.history_body_stack.setCurrentIndex(0)

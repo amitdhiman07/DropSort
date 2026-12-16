@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (
 )
 
 from dropsort.rules_engine import BUILTIN_RULE_TEMPLATES
-from dropsort.ui.widgets import StatTile
+from dropsort.ui.widgets import ChipBar, ChipButton, StatTile
 
 if TYPE_CHECKING:
     from dropsort.ui.main_window import DropSortMainWindow
@@ -35,17 +35,15 @@ def build_rules_page(win: DropSortMainWindow) -> QWidget:
 
     # Top 6-tab navigation bar (minimum width set cleanly to avoid clipping RU-001)
     top_bar = QHBoxLayout()
-    top_bar.setSpacing(6)
+    top_bar.setSpacing(12)
     win.rules_tab_buttons = []
+    win.rules_chip_bar = ChipBar(win.palette)
     for idx, lbl in enumerate(("All Rules", "Categories", "Smart Automation", "Exclusions", "Rule Tester", "Templates")):
-        btn = QPushButton(lbl)
-        btn.setObjectName("ChipBtn")
-        btn.setMinimumWidth(88)
-        btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn = ChipButton(lbl)
         btn.clicked.connect(lambda _c=False, i=idx: win._switch_rules_section(i))
-        top_bar.addWidget(btn)
+        win.rules_chip_bar.add_chip(btn)
         win.rules_tab_buttons.append(btn)
-    top_bar.addStretch()
+    top_bar.addWidget(win.rules_chip_bar, stretch=1)
 
     create_rule_btn = QPushButton("+ Create rule")
     create_rule_btn.setObjectName("PrimaryBtn")

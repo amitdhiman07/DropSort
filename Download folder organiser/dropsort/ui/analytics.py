@@ -34,7 +34,7 @@ from dropsort.reports import (
 )
 from dropsort.storage import MoveRecord
 from dropsort.ui.theme import Palette, category_color
-from dropsort.ui.widgets import ModernDropdown, StatTile, format_bytes
+from dropsort.ui.widgets import ChipBar, ChipButton, ModernDropdown, StatTile, format_bytes
 
 _COLOR_BLUE = "#1684E8"
 _COLOR_TEAL = "#188B83"
@@ -677,16 +677,15 @@ class AnalyticsPage(QWidget):
 
         # Secondary 5-tab bar + global filter strip
         nav_row = QHBoxLayout()
-        nav_row.setSpacing(6)
+        nav_row.setSpacing(8)
         self.tab_buttons: List[QPushButton] = []
+        self.tab_chip_bar = ChipBar(palette)
         for idx, label in enumerate(("Overview", "Storage & Files", "Automation", "Classification & AI", "Reports")):
-            btn = QPushButton(label)
-            btn.setObjectName("ChipBtn")
-            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn = ChipButton(label)
             btn.clicked.connect(lambda _c=False, i=idx: self.set_active_tab(i))
-            nav_row.addWidget(btn)
+            self.tab_chip_bar.add_chip(btn)
             self.tab_buttons.append(btn)
-        nav_row.addStretch()
+        nav_row.addWidget(self.tab_chip_bar, stretch=1)
 
         self.period_combo = ModernDropdown(palette, placeholder="Period", compact=True, parent=self)
         self.period_combo.setFixedWidth(134)
@@ -1161,9 +1160,7 @@ class AnalyticsPage(QWidget):
             fmt_row = QHBoxLayout()
             self.fmt_btns: Dict[str, QPushButton] = {}
             for fk, fl in (("pdf", "PDF"), ("xlsx", "Excel (.xlsx)"), ("csv", "CSV")):
-                fb = QPushButton(fl)
-                fb.setObjectName("ChipBtn")
-                fb.setCursor(Qt.CursorShape.PointingHandCursor)
+                fb = ChipButton(fl)
                 fb.clicked.connect(lambda _c=False, k=fk: self._select_report_format(k))
                 fmt_row.addWidget(fb)
                 self.fmt_btns[fk] = fb
@@ -1277,6 +1274,8 @@ class AnalyticsPage(QWidget):
 
     # ------------------------------------------------------------------ Theming & Data
     def apply_palette(self, palette: Palette) -> None:
+        if hasattr(self, "tab_chip_bar"):
+            self.tab_chip_bar.apply_palette(palette)
         self.palette = palette
         for tile in (
             self.kpi_total, self.kpi_size, self.kpi_top, self.kpi_conf,

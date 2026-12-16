@@ -2747,3 +2747,181 @@ class ModernDropdown(QWidget):
         p.drawPath(chev)
         p.restore()
         p.end()
+
+
+class ChipButton(QPushButton):
+    """Filter/tab chip whose width never changes or shrinks.
+
+    The active chip is drawn bold; measuring with the bold font up front means selecting
+    a chip can't make its label overflow, and layouts can't squeeze it below its text.
+    "&" in labels is shown literally (Qt otherwise treats it as a mnemonic marker).
+    """
+
+    H_PADDING = 11  # matches QPushButton#ChipBtn padding in the theme
+    BOLD = QFont.Weight.DemiBold
+
+    def __init__(self, text: str = "", parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("ChipBtn")
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.set_label(text)
+
+    def set_label(self, text: str) -> None:
+        self._label = text or ""
+        super().setText(self._label.replace("&", "&&"))
+        self.setAccessibleName(self._label)
+        self.updateGeometry()
+
+    def setText(self, text: str) -> None:  # noqa: N802
+        # Callers may pass pre-escaped text ("A && B"); normalise to the plain label
+        self.set_label((text or "").replace("&&", "&"))
+
+    def label(self) -> str:
+        return self._label
+
+    def _bold_metrics(self) -> QFontMetrics:
+        f = QFont(self.font())
+        f.setWeight(self.BOLD)
+        return QFontMetrics(f)
+
+    def sizeHint(self) -> QSize:  # noqa: N802
+        base = super().sizeHint()
+        lines = self._label.split("\n") or [""]
+        text_w = max(self._bold_metrics().horizontalAdvance(line) for line in lines)
+        icon_w = (self.iconSize().width() + 6) if not self.icon().isNull() else 0
+        return QSize(text_w + icon_w + 2 * self.H_PADDING + 4, base.height())
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802
+        return self.sizeHint()
+
+    def changeEvent(self, event) -> None:  # noqa: N802
+        super().changeEvent(event)
+        if event.type() in (QEvent.Type.FontChange, QEvent.Type.StyleChange):
+            self.updateGeometry()
+
+
+class ChipBar(QWidget):
+    """A row of chips that never clips: chips that don't fit move into "More ›".
+
+    Works with existing chip buttons (their click handlers and "active" property are
+    left to the owner). Picking a hidden chip from the menu clicks it; when the active
+    chip is hidden, the More chip shows its label and active state.
+    """
+
+    def __init__(self, palette: Palette, spacing: int = 6, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._palette = palette
+        self._chips: List[QPushButton] = []
+        self._hidden: List[QPushButton] = []
+        self._lay = QHBoxLayout(self)
+        self._lay.setContentsMargins(0, 0, 0, 0)
+        self._lay.setSpacing(spacing)
+        self.more_btn = ChipButton("More ›")
+        self.more_btn.setProperty("active", "false")
+        self.more_btn.clicked.connect(self._open_more)
+        self.more_btn.hide()
+        self._lay.addWidget(self.more_btn)
+        self._lay.addStretch(1)
+        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        self._popup = FloatingDropdownPopup(palette, compact=True, parent=self)
+        self._popup.item_selected.connect(self._on_more_selected)
+        self._reflowing = False
+
+    def add_chip(self, chip: QPushButton) -> QPushButton:
+        self._lay.insertWidget(len(self._chips), chip)
+        self._chips.append(chip)
+        chip.installEventFilter(self)
+        self._reflow()
+        return chip
+
+    def chips(self) -> List[QPushButton]:
+        return list(self._chips)
+
+    def hidden_chips(self) -> List[QPushButton]:
+        return list(self._hidden)
+
+    def apply_palette(self, palette: Palette) -> None:
+        self._palette = palette
+        self._popup.apply_palette(palette)
+
+    def sizeHint(self) -> QSize:  # noqa: N802
+        widths = [c.sizeHint().width() for c in self._chips]
+        return QSize(sum(widths) + self._lay.spacing() * max(0, len(widths) - 1), 29)
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802
+        first = self._chips[0].sizeHint().width() if self._chips else 0
+        return QSize(first + self._lay.spacing() + self.more_btn.sizeHint().width(), 29)
+
+    def eventFilter(self, obj, event) -> bool:  # noqa: N802
+        if event.type() == QEvent.Type.DynamicPropertyChange:
+            self._sync_more_state()
+        return False
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._reflow()
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        self._reflow()
+
+    def _label(self, chip: QPushButton) -> str:
+        return chip.label() if isinstance(chip, ChipButton) else chip.text().replace("&&", "&")
+
+    def _reflow(self) -> None:
+        if self._reflowing or not self._chips:
+            return
+        self._reflowing = True
+        try:
+            sp = self._lay.spacing()
+            widths = [c.sizeHint().width() for c in self._chips]
+            total = sum(widths) + sp * (len(widths) - 1)
+            avail = self.width()
+            hidden: List[QPushButton] = []
+            if total > avail:
+                # Keep a prefix of chips; the More chip's label depends on what's hidden
+                # (it shows the active hidden chip), so re-check until everything fits.
+                keep = len(self._chips) - 1
+                while keep >= 1:
+                    hidden = self._chips[keep:]
+                    self._hidden = hidden
+                    self._sync_more_state()
+                    used = sum(widths[:keep]) + sp * (keep - 1)
+                    if used + sp + self.more_btn.sizeHint().width() <= avail:
+                        break
+                    keep -= 1
+                hidden = self._chips[max(1, keep):]
+            for chip in self._chips:
+                want = chip not in hidden
+                if chip.isHidden() == want:
+                    chip.setVisible(want)
+            self.more_btn.setVisible(bool(hidden))
+            self._hidden = hidden
+            self._sync_more_state()
+        finally:
+            self._reflowing = False
+
+    def _sync_more_state(self) -> None:
+        active_hidden = next((c for c in self._hidden if c.property("active") == "true"), None)
+        self.more_btn.set_label(f"{self._label(active_hidden)} ›" if active_hidden else "More ›")
+        state = "true" if active_hidden else "false"
+        if self.more_btn.property("active") != state:
+            self.more_btn.setProperty("active", state)
+            self.more_btn.style().unpolish(self.more_btn)
+            self.more_btn.style().polish(self.more_btn)
+
+    def _open_more(self) -> None:
+        self._popup.clear_items()
+        for chip in self._hidden:
+            self._popup.add_option(
+                self._label(chip),
+                userData=self._chips.index(chip),
+                checked=chip.property("active") == "true",
+                enabled=chip.isEnabled(),
+            )
+        self._popup.popup_below(self.more_btn, min_width=180)
+
+    def _on_more_selected(self, _idx: int, data: Any) -> None:
+        if isinstance(data, int) and 0 <= data < len(self._chips):
+            self._chips[data].click()

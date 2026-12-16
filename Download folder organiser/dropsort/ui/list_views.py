@@ -805,6 +805,8 @@ class HistoryEntry:
     route_text: str = ""
     reveal_exists: bool = False
     undo_exists: bool = False
+    in_batch: bool = False  # record belongs to the batch header above it
+    batch_end: bool = False  # last visible record of that batch
 
 
 class HistoryModel(QAbstractListModel):
@@ -872,7 +874,10 @@ class HistoryDelegate(QStyledItemDelegate):
         }
 
     def _batch_btn_rect(self, rect: QRect) -> QRect:
-        return QRect(rect.right() - 108, rect.top() + (rect.height() - 28) // 2, 94, 28)
+        # Spans the status + actions columns so it lines up with the rows below
+        r = self._record_rects(rect)
+        left = r["pill"].left()
+        return QRect(left, rect.top() + (rect.height() - 28) // 2, r["undo"].right() - left + 1, 28)
 
     def hit_test(self, rect: QRect, index: QModelIndex, pos: QPoint) -> Tuple[str, QRect, str]:
         entry: Optional[HistoryEntry] = index.data(Qt.ItemDataRole.UserRole)
@@ -919,48 +924,71 @@ class HistoryDelegate(QStyledItemDelegate):
 
         if entry.kind == "batch":
             painter.fillRect(rect, QColor(self.palette.bg_surface_alt))
+            cols = self._record_rects(rect)
             cy = rect.top() + rect.height() // 2
-            painter.setFont(_make_font(option.font, 11.0, QFont.Weight.Bold))
-            painter.setPen(QColor(self.palette.text_muted))
-            chev = "›" if entry.collapsed else "⌄"
-            painter.drawText(QRect(rect.left() + 14, rect.top(), 14, rect.height()), Qt.AlignmentFlag.AlignCenter, chev)
 
+            # Time sits in the time column, like every row below it
+            painter.setFont(_make_font(option.font, 12.0, QFont.Weight.Medium))
+            painter.setPen(QColor(self.palette.text_muted))
+            painter.drawText(cols["clock"], Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, entry.time_str)
+
+            # Status dot centred in the icon column, chevron just before the title
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             painter.setPen(Qt.PenStyle.NoPen)
             dot_col = "#16A34A" if entry.status_label == "Restored" else ("#D97706" if "Partial" in entry.status_label else "#1680FB")
             painter.setBrush(QColor(dot_col))
-            painter.drawEllipse(QRectF(rect.left() + 30, cy - 4, 8, 8))
+            icx = cols["icon"].center().x()
+            painter.drawEllipse(QRectF(icx - 4, cy - 4, 8, 8))
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
 
-            painter.setFont(_make_font(option.font, 12.0, QFont.Weight.DemiBold))
-            painter.setPen(QColor(self.palette.text_primary))
-            text_rect = QRect(rect.left() + 46, rect.top(), rect.width() - 166, rect.height())
-            op_lbl = entry.operation_label or "Batch organize"
-            short_bid = f"#{entry.batch_id[:6]}" if entry.batch_id else ""
-            status_bit = f"  •  {entry.status_label}" if entry.status_label else ""
-            hdr_txt = f"{op_lbl} {short_bid}  •  {entry.time_str}  •  {entry.count} file(s){status_bit}"
-            fm_hdr = QFontMetrics(painter.font())
+            info = cols["info"]
+            chev_w = 16
+            painter.setFont(_make_font(option.font, 12.0, QFont.Weight.Bold))
+            painter.setPen(QColor(self.palette.text_muted))
             painter.drawText(
-                text_rect,
+                QRect(info.left(), rect.top(), chev_w, rect.height()),
                 Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-                fm_hdr.elidedText(hdr_txt, Qt.TextElideMode.ElideRight, text_rect.width()),
+                "›" if entry.collapsed else "⌄",
             )
+
+            # Title in the filename column; status after it in muted text
+            title_rect = QRect(info.left() + chev_w, rect.top(), info.width() - chev_w, rect.height())
+            noun = "file" if entry.count == 1 else "files"
+            title = f"{entry.operation_label or 'Batch organize'}  ·  {entry.count} {noun}"
+            title_font = _make_font(option.font, 12.5, QFont.Weight.DemiBold)
+            fm_t = QFontMetrics(title_font)
+            title_shown = fm_t.elidedText(title, Qt.TextElideMode.ElideRight, title_rect.width())
+            painter.setFont(title_font)
+            painter.setPen(QColor(self.palette.text_primary))
+            painter.drawText(title_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, title_shown)
+            if entry.status_label:
+                used = fm_t.horizontalAdvance(title_shown)
+                st_rect = title_rect.adjusted(used + 10, 0, 0, 0)
+                st_font = _make_font(option.font, 11.5, QFont.Weight.Normal)
+                painter.setFont(st_font)
+                painter.setPen(QColor(self.palette.text_muted))
+                painter.drawText(
+                    st_rect,
+                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                    QFontMetrics(st_font).elidedText(entry.status_label, Qt.TextElideMode.ElideRight, max(0, st_rect.width())),
+                )
+
             if entry.has_undoable:
                 br = self._batch_btn_rect(rect)
                 if hover_act == "undo_batch":
                     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
                     painter.setPen(Qt.PenStyle.NoPen)
                     painter.setBrush(QColor(self.palette.bg_hover))
-                    painter.drawRoundedRect(QRectF(br), 14.0, 14.0)
+                    painter.drawRoundedRect(QRectF(br), 8.0, 8.0)
                     painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
                 painter.setFont(_make_font(option.font, 11.5, QFont.Weight.DemiBold))
-                painter.setPen(QColor(self.palette.accent))
+                painter.setPen(QColor(self.palette.text_pill_active))
                 btn_lbl = (
                     f"Retry ({entry.remaining_count})"
                     if 0 < entry.remaining_count < entry.count
                     else "Undo batch"
                 )
-                painter.drawText(br, Qt.AlignmentFlag.AlignCenter, btn_lbl)
+                painter.drawText(br.adjusted(0, 0, -8, 0), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, btn_lbl)
 
             _draw_row_separator(painter, rect, self.palette)
             painter.restore()
@@ -974,6 +1002,14 @@ class HistoryDelegate(QStyledItemDelegate):
 
         if is_row_hover:
             painter.fillRect(rect, QColor(self.palette.bg_hover))
+
+        if entry.in_batch:
+            # Thin rail ties the rows to their batch header without shifting columns
+            rail = QColor(self.palette.text_pill_active)
+            rail.setAlpha(110)
+            painter.fillRect(
+                QRect(rect.left() + 9, rect.top(), 2, rect.height() - (10 if entry.batch_end else 0)), rail
+            )
 
         r = self._record_rects(rect)
         painter.setFont(_make_font(option.font, 12.0, QFont.Weight.Medium))

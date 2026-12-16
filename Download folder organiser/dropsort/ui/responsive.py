@@ -239,6 +239,39 @@ class ElidedLabel(QLabel):
         self.setToolTip(self._full if shown != self._full else "")
 
 
+class FittingLabel(QLabel):
+    """Shows the longest of several phrasings that fits, or nothing (never a cut-off word)."""
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._variants: list[str] = []
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.setMinimumWidth(0)
+
+    def setVariants(self, variants: "list[str]") -> None:  # noqa: N802
+        self._variants = [v for v in variants if v]
+        self._refresh()
+
+    def variants(self) -> "list[str]":
+        return list(self._variants)
+
+    def resizeEvent(self, event: QResizeEvent) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._refresh()
+
+    def changeEvent(self, event: QEvent) -> None:  # noqa: N802
+        super().changeEvent(event)
+        if event.type() in (QEvent.Type.FontChange, QEvent.Type.StyleChange):
+            self._refresh()
+
+    def _refresh(self) -> None:
+        fm = self.fontMetrics()
+        avail = self.width() - 2
+        chosen = next((v for v in self._variants if fm.horizontalAdvance(v) <= avail), "")
+        super().setText(chosen)
+        self.setToolTip(self._variants[0] if self._variants and chosen != self._variants[0] else "")
+
+
 class ResizeWatcher(QObject):
     """Calls ``callback(widget)`` whenever ``widget`` is resized or shown."""
 

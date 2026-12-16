@@ -4868,3 +4868,127 @@ def test_feed_and_table_context_menus_use_dropdown(tmp_path: Path) -> None:
         assert "RESET A FOLDER TO HOW IT WAS" in up._header_texts
         up.hide()
         win.close()
+
+
+def test_history_alignment_batch_grouping_and_fitting_summary(tmp_path: Path) -> None:
+    os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    from PySide6.QtCore import QRect
+    from PySide6.QtWidgets import QApplication
+
+    from dropsort.ui.list_views import HistoryDelegate
+    from dropsort.ui.main_window import DropSortMainWindow
+    from dropsort.ui.responsive import FittingLabel
+    from dropsort.ui.theme import MACOS_LIGHT
+
+    app = QApplication.instance() or QApplication([])
+
+    # Summary shows the longest phrasing that fits, never a cut-off word
+    lbl = FittingLabel()
+    lbl.setVariants(["7 sorted · 1 restored · showing 7", "7 sorted · 1 restored", "7 sorted"])
+    lbl.show()
+    for width, expected in ((2000, "7 sorted · 1 restored · showing 7"), (5, "")):
+        lbl.resize(width, 20)
+        app.processEvents()
+        assert lbl.text() == expected
+    lbl.resize(lbl.fontMetrics().horizontalAdvance("7 sorted") + 10, 20)
+    app.processEvents()
+    assert lbl.text() == "7 sorted" and lbl.toolTip().startswith("7 sorted · 1 restored")
+
+    # Batch "Undo" button spans the status + actions columns of the rows below
+    d = HistoryDelegate(MACOS_LIGHT)
+    rect = QRect(0, 0, 900, 44)
+    cols = d._record_rects(rect)
+    br = d._batch_btn_rect(rect)
+    assert br.left() == cols["pill"].left() and br.right() == cols["undo"].right()
+
+    # Batch members are flagged for the grouping rail; standalone rows are not
+    dl = tmp_path / "Downloads"
+    dl.mkdir()
+    store = HistoryStore(db_path=tmp_path / "hist.db")
+    for i, (name, batch) in enumerate((("a.png", "B1"), ("b.png", "B1"), ("c.zip", ""))):
+        dest = dl / "Images" / name
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(b"x")
+        store.record_move(
+            filename=name, original_path=dl / name, dest_path=dest, category="Images", subcategory=None,
+            method="extension", confidence=0.9, reason="Image", file_size=1, file_hash=f"h{i}",
+            source_root=dl, batch_id=batch,
+        )
+    cfg = DropSortConfig(
+        watch_dirs=[str(dl)], onboarding_completed=True, auto_watch=False,
+        start_at_login=False, stability_wait_seconds=0, auto_check_updates=False,
+    )
+    with patch.object(DropSortConfig, "config_path", return_value=tmp_path / "cfg.json"):
+        win = DropSortMainWindow(cfg, store)
+        win.resize(1200, 800)
+        win.show()
+        win._switch_page(2)
+        app.processEvents()
+        win._refresh_history()
+        entries = win.history_list_view.model_ref.entries if hasattr(win.history_list_view, "model_ref") \
+            else win.history_list_view.model().entries
+        recs = [e for e in entries if e.kind == "record"]
+        by_name = {e.record.filename: e for e in recs}
+        assert by_name["a.png"].in_batch and by_name["b.png"].in_batch
+        assert not by_name["c.zip"].in_batch
+        assert sum(1 for e in recs if e.in_batch and e.batch_end) == 1
+        assert "sorted" in win.history_summary_lbl.variants()[0]
+        assert "ops" not in win.history_summary_lbl.variants()[0]
+        win.close()
+
+
+def test_chip_width_stable_when_active_and_chipbar_overflow() -> None:
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication, QWidget
+
+    from dropsort.ui.theme import MACOS_LIGHT, build_stylesheet
+    from dropsort.ui.widgets import ChipBar, ChipButton
+
+    app = QApplication.instance() or QApplication([])
+    host = QWidget()
+    host.setStyleSheet(build_stylesheet(MACOS_LIGHT))
+
+    bar = ChipBar(MACOS_LIGHT, parent=host)
+    labels = ["All activity", "Sorted", "Restored", "Renamed", "Issues", "Storage & Files"]
+    clicked = []
+    chips = []
+    for lbl in labels:
+        c = ChipButton(lbl)
+        c.setProperty("active", "false")
+        c.clicked.connect(lambda _=False, l=lbl: clicked.append(l))
+        bar.add_chip(c)
+        chips.append(c)
+    host.show()
+
+    # "&" is literal, and the label is never squeezed below its bold text width
+    assert chips[-1].label() == "Storage & Files" and chips[-1].text() == "Storage && Files"
+    rest_w = chips[2].sizeHint().width()
+    chips[2].setProperty("active", "true")
+    chips[2].style().unpolish(chips[2])
+    chips[2].style().polish(chips[2])
+    assert chips[2].sizeHint().width() == rest_w  # selecting doesn't change width
+    assert chips[2].minimumSizeHint().width() == rest_w
+
+    # Wide: everything visible, no More
+    bar.resize(2000, 29)
+    app.processEvents()
+    assert not bar.hidden_chips() and bar.more_btn.isHidden()
+
+    # Narrow: overflow moves into More, first chip always stays, no chip is clipped
+    bar.resize(260, 29)
+    app.processEvents()
+    hidden = bar.hidden_chips()
+    assert hidden and not chips[0].isHidden() and not bar.more_btn.isHidden()
+    for c in chips:
+        if not c.isHidden():
+            assert c.width() >= c.sizeHint().width()
+
+    # Active chip hidden -> More shows its label and active state; picking from More clicks it
+    assert chips[2] in hidden
+    assert bar.more_btn.label() == "Restored ›" and bar.more_btn.property("active") == "true"
+    bar._open_more()
+    vals = bar._popup.option_values()
+    bar._on_more_selected(0, vals[-1])
+    assert clicked[-1] == labels[vals[-1]]
+    bar._popup.hide()
+    host.close()

@@ -43,7 +43,9 @@ class AnimatedStackedWidget(QStackedWidget):
 
     def set_transition_bg(self, hex_color: str) -> None:
         # Kept for API compatibility; widget inherits theme canvas cleanly
-        self.setStyleSheet(f"QStackedWidget {{ background-color: {hex_color}; border: none; }}")
+        # Scoped to this class: a bare "QStackedWidget" rule would cascade into every
+        # stacked widget inside the pages and paint the canvas colour over white cards.
+        self.setStyleSheet(f"AnimatedStackedWidget {{ background-color: {hex_color}; border: none; }}")
 
     def _finish_active_transition(self) -> None:
         if self._anim:
