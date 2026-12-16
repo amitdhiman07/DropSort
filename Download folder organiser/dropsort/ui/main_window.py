@@ -66,6 +66,7 @@ from dropsort.ui.analytics import AnalyticsPage
 from dropsort.ui.animations import AnimatedStackedWidget
 from dropsort.ui.avatars import AVATAR_SPECS, render_cartoon_avatar, render_cartoon_avatar_icon
 from dropsort.ui.coffee_studio import CoffeeSupportDialog
+from dropsort.ui.data_table import FilterableDataTable, TableColumn, TableRow
 from dropsort.ui.dialogs import ConfirmDialog
 from dropsort.ui.drop_overlay import DropOverlay
 from dropsort.ui.duplicate_radar import DuplicateRadarDialog
@@ -602,17 +603,20 @@ class DropSortMainWindow(QMainWindow):
         # Summary Metric Tiles (scoped cleanly to Latest only)
         tiles_row = QHBoxLayout()
         tiles_row.setSpacing(14)
-        self.tile_organized = StatTile("ORGANIZED FILES", "#0B7A4B", self.palette, clickable=True)
+        self.tile_organized = StatTile("Organized files", "#0B7A4B", self.palette, clickable=True, icon_name="latest")
         self.tile_organized.clicked.connect(lambda: self._switch_page(2))
-        self.tile_pending = StatTile("PENDING TO SORT", "#1680FB", self.palette, clickable=True)
+        self.tile_pending = StatTile("Pending to sort", "#1680FB", self.palette, clickable=True, icon_name="preview")
         self.tile_pending.clicked.connect(lambda: self._switch_page(1))
-        self.tile_folders = StatTile("WATCHED FOLDERS", "#F24E1E", self.palette, clickable=True)
+        self.tile_folders = StatTile("Watched folders", "#F24E1E", self.palette, clickable=True, icon_name="folder")
         self.tile_folders.clicked.connect(self._reopen_folder_picker)
         tiles_row.addWidget(self.tile_organized, stretch=1)
         tiles_row.addWidget(self.tile_pending, stretch=1)
         tiles_row.addWidget(self.tile_folders, stretch=1)
         layout.addLayout(tiles_row)
 
+        chips_bar = QHBoxLayout()
+        chips_bar.setContentsMargins(0, 0, 0, 0)
+        chips_bar.setSpacing(8)
         chips_row = FlowLayout(spacing=7)
         self.chip_buttons: Dict[str, QPushButton] = {}
         categories = [
@@ -633,7 +637,22 @@ class DropSortMainWindow(QMainWindow):
             btn.clicked.connect(lambda checked=False, c=cat: self._select_category_filter(c))
             chips_row.addWidget(btn)
             self.chip_buttons[cat] = btn
-        layout.addLayout(chips_row)
+        chips_bar.addLayout(chips_row, stretch=1)
+
+        self.latest_view_feed_btn = QPushButton("Feed")
+        self.latest_view_feed_btn.setObjectName("ChipBtn")
+        self.latest_view_feed_btn.setProperty("active", "true")
+        self.latest_view_feed_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.latest_view_feed_btn.clicked.connect(lambda: self._set_latest_view_mode("feed"))
+        chips_bar.addWidget(self.latest_view_feed_btn, alignment=Qt.AlignmentFlag.AlignTop)
+
+        self.latest_view_table_btn = QPushButton("Table")
+        self.latest_view_table_btn.setObjectName("ChipBtn")
+        self.latest_view_table_btn.setProperty("active", "false")
+        self.latest_view_table_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.latest_view_table_btn.clicked.connect(lambda: self._set_latest_view_mode("table"))
+        chips_bar.addWidget(self.latest_view_table_btn, alignment=Qt.AlignmentFlag.AlignTop)
+        layout.addLayout(chips_bar)
 
         self.latest_sheet = QFrame()
         self.latest_sheet.setObjectName("SurfaceSheet")
@@ -720,7 +739,29 @@ class DropSortMainWindow(QMainWindow):
 
         sheet_layout.addWidget(self.latest_body_stack, stretch=1)
 
-        layout.addWidget(self.latest_sheet, stretch=1)
+        self.latest_table = FilterableDataTable(
+            columns=[
+                TableColumn("name", "File", sortable=True, stretch=3, kind="name"),
+                TableColumn("category", "Category", sortable=True, stretch=2),
+                TableColumn("status", "Status", sortable=True, width=106, stretch=0, kind="status"),
+                TableColumn("folder", "Folder", sortable=True, stretch=1),
+                TableColumn("date", "Sorted", sortable=True, width=116, stretch=0),
+                TableColumn("actions", "Actions", sortable=False, width=148, stretch=0, kind="actions"),
+            ],
+            palette=self.palette,
+            item_noun="files",
+            search_placeholder="Search table files…",
+            cta_label="+ Organize now",
+            bulk_label="Undo selected",
+        )
+        self.latest_table.action_triggered.connect(self._on_latest_table_action)
+        self.latest_table.bulk_action_triggered.connect(self._on_latest_table_bulk_undo)
+        self.latest_table.cta_triggered.connect(self._organize_now)
+
+        self.latest_mode_stack = QStackedWidget()
+        self.latest_mode_stack.addWidget(self.latest_sheet)
+        self.latest_mode_stack.addWidget(self.latest_table)
+        layout.addWidget(self.latest_mode_stack, stretch=1)
         return page
 
     def _build_dry_run_page(self) -> QWidget:
@@ -2244,6 +2285,8 @@ class DropSortMainWindow(QMainWindow):
                     self._onboarding_palette_dirty = True
 
             self.latest_list_view.apply_palette(self.palette)
+            if hasattr(self, "latest_table"):
+                self.latest_table.apply_palette(self.palette)
             if hasattr(self, "update_banner"):
                 self.update_banner.apply_palette(self.palette)
             self.preview_list_view.apply_palette(self.palette)
@@ -2716,18 +2759,27 @@ class DropSortMainWindow(QMainWindow):
         cat_counts = self.store.get_category_counts(source_root=folder_filter)
         total_sorted = sum(cat_counts.values())
         top_cats = ", ".join(list(cat_counts.keys())[:2]) if cat_counts else "Ready to sort"
-        self.tile_organized.set_data(total_sorted, top_cats)
+        self.tile_organized.set_data(
+            total_sorted,
+            top_cats,
+            delta_text=f"▲ {total_sorted}" if total_sorted > 0 else "Live",
+            delta_tone="up" if total_sorted > 0 else "neutral",
+        )
 
         pending = len(self._filtered_plans(self._all_plans))
         self.tile_pending.set_data(
             pending,
-            "Click to preview moves" if pending > 0 else "Folders are clean",
+            "Ready to review" if pending > 0 else "All tidy",
+            delta_text=f"▼ {pending} queued" if pending > 0 else "✓ Clear",
+            delta_tone="down" if pending > 0 else "up",
         )
 
         folder_names = [Path(d).name or d for d in self.config.watch_dirs]
         self.tile_folders.set_data(
             len(folder_names),
             ", ".join(folder_names[:3]) + ("…" if len(folder_names) > 3 else ""),
+            delta_text="Watching" if self.watcher.is_running else "Paused",
+            delta_tone="up" if self.watcher.is_running else "neutral",
         )
 
     def _refresh_latest(self) -> None:
@@ -2764,6 +2816,101 @@ class DropSortMainWindow(QMainWindow):
 
         self._refresh_folder_controls()
         self._update_summary_tiles()
+        self._sync_latest_table()
+
+    def _set_latest_view_mode(self, mode: str) -> None:
+        is_table = mode == "table"
+        if hasattr(self, "latest_mode_stack"):
+            self.latest_mode_stack.setCurrentIndex(1 if is_table else 0)
+        if hasattr(self, "latest_view_feed_btn") and hasattr(self, "latest_view_table_btn"):
+            self.latest_view_feed_btn.setProperty("active", "false" if is_table else "true")
+            self.latest_view_table_btn.setProperty("active", "true" if is_table else "false")
+            for b in (self.latest_view_feed_btn, self.latest_view_table_btn):
+                b.style().unpolish(b)
+                b.style().polish(b)
+        if is_table:
+            self._sync_latest_table()
+
+    def _sync_latest_table(self) -> None:
+        if not hasattr(self, "latest_table"):
+            return
+        search_q = self.search_bar.text().strip()
+        folder_filter = "" if self._active_folder == "All" else self._active_folder
+        all_recs = self.store.get_latest(
+            limit=500,
+            search=search_q,
+            category=self._active_category,
+            source_root=folder_filter,
+            status="all",
+        )
+        rows: List[TableRow] = []
+        for rec in all_recs:
+            cat_label = f"{rec.category} / {rec.subcategory}" if rec.subcategory else rec.category
+            is_sorted = not rec.undone
+            status_txt = "Sorted" if is_sorted else "Restored"
+            tone = "success" if is_sorted else "danger"
+            folder_name = Path(rec.source_root).name or rec.source_root
+            actions = ("Open", "Undo") if is_sorted else ("Reveal",)
+            rows.append(
+                TableRow(
+                    row_id=str(rec.id),
+                    cells={
+                        "name": rec.filename,
+                        "category": cat_label,
+                        "status": status_txt,
+                        "folder": folder_name,
+                        "date": format_clock_time(rec.created_at),
+                    },
+                    status_tone=tone,
+                    filter_group=rec.category,
+                    icon_name=rec.category,
+                    payload=rec,
+                    sort_keys={
+                        "name": rec.filename.lower(),
+                        "category": cat_label.lower(),
+                        "status": status_txt.lower(),
+                        "folder": folder_name.lower(),
+                        "date": rec.created_at,
+                    },
+                    actions=actions,
+                )
+            )
+        self.latest_table.set_rows(rows)
+
+    def _on_latest_table_action(self, row_id: str, action: str) -> None:
+        try:
+            rid = int(row_id)
+        except ValueError:
+            return
+        rec = self.store.get_record(rid)
+        if rec is None:
+            return
+        if action == "Open":
+            open_file(Path(rec.dest_path))
+        elif action == "Reveal":
+            target = Path(rec.dest_path) if not rec.undone else Path(rec.original_path)
+            reveal_in_file_manager(target)
+        elif action == "Undo":
+            self._undo_move_direct(rid)
+
+    def _on_latest_table_bulk_undo(self, row_ids: List[str]) -> None:
+        restored = 0
+        for raw in row_ids:
+            try:
+                rid = int(raw)
+            except ValueError:
+                continue
+            rec = self.store.get_record(rid)
+            if rec is None or rec.undone:
+                continue
+            self.watcher.suppress_path(Path(rec.original_path))
+            self.watcher.suppress_path(Path(rec.dest_path))
+            ok, _ = self.organizer.undo_move(rid)
+            if ok:
+                restored += 1
+        if restored:
+            self._show_toast(f"Restored {restored} file(s)")
+            self._mark_views_dirty_and_refresh_active()
 
     def _refresh_history(self) -> None:
         self._history_dirty = False

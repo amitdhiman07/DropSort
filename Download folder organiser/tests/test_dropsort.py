@@ -1143,6 +1143,17 @@ def test_analytics_ask_before_trash_and_full_customization(tmp_path: Path) -> No
         assert win.analytics_page.kpi_total.count_lbl._value == 2
         assert "0 restored" in win.analytics_page.kpi_total.sub_lbl.text()
         assert win.analytics_page.kpi_top.count_lbl.text() in ("Images", "PDFs")
+        assert not win.analytics_page.kpi_total._icon_badge.pixmap().isNull()
+        assert not win.analytics_page.kpi_total.trend_pill.isHidden()
+        assert "▲" in win.analytics_page.kpi_total.trend_pill.text()
+        assert "#DCFCE7" in win.analytics_page.kpi_total.trend_pill.styleSheet()
+
+        win.tile_pending.set_trend("▼ 1.8%", "down")
+        assert "#FEE2E2" in win.tile_pending.trend_pill.styleSheet()
+        win._toggle_theme_quick()
+        assert "#1C2029" in win.analytics_page.kpi_total.styleSheet()
+        assert "#3A181D" in win.tile_pending.trend_pill.styleSheet()
+        win._toggle_theme_quick()
 
         # 2. Never delete without user permission: declining keeps old installer intact
         with patch("dropsort.ui.main_window.ConfirmDialog.ask", return_value=False) as mock_ask:
@@ -3293,3 +3304,86 @@ def test_git_checkout_update_when_already_on_release_with_local_edits(tmp_path: 
     ok, msg = updater._update_git_checkout(clone, clone, "v2.0.0", "", None, 30.0)
     assert ok is False and "local changes" in msg
     assert (clone / "app.py").read_text() == "work in progress\n"
+
+
+def test_filterable_data_table_search_filter_sort_pagination_and_actions(tmp_path: Path) -> None:
+    os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    from PySide6.QtWidgets import QApplication
+
+    from dropsort.ui.main_window import DropSortMainWindow
+
+    dl = tmp_path / "Downloads"
+    dl.mkdir()
+    for i in range(9):
+        _make_sample_pdf(dl / f"invoice_{i:02d}.pdf", "Invoice amount due")
+    for i in range(3):
+        _make_png(dl / f"photo_{i:02d}.png")
+
+    cfg = DropSortConfig(
+        watch_dirs=[str(dl)],
+        onboarding_completed=True,
+        auto_watch=False,
+        start_at_login=False,
+        stability_wait_seconds=0,
+    )
+    store = HistoryStore(tmp_path / "table.db")
+    app = QApplication.instance() or QApplication([])
+    with patch.object(DropSortConfig, "config_path", return_value=tmp_path / "tbl_cfg.json"):
+        win = DropSortMainWindow(cfg, store, skip_splash=True)
+        recs = win.organizer.organize_all()
+        assert len(recs) == 12
+        # Restore one record so table shows both Sorted & Restored statuses
+        win.organizer.undo_move(recs[-1].id)
+
+        win.show()
+        win._set_latest_view_mode("table")
+        app.processEvents()
+        tbl = win.latest_table
+        assert win.latest_mode_stack.currentIndex() == 1
+        assert len(tbl._filtered_rows) == 12
+
+        # Pagination: 10 per page -> page 1 has 10 rows, page 2 has 2 rows
+        assert tbl.pager_layout.count() == 2
+        assert tbl._rows_lay.count() == 11  # 10 rows + stretch
+        tbl.set_page(2)
+        assert tbl._rows_lay.count() == 3  # 2 rows + stretch
+        tbl.set_page(1)
+
+        # Inline search filters rows cleanly
+        tbl.search_input.setText("photo")
+        app.processEvents()
+        assert len(tbl._filtered_rows) == 3
+        tbl.search_input.setText("")
+
+        # Multi-facet Filter (Status & Category)
+        tbl.set_filter(status="Restored")
+        assert len(tbl._filtered_rows) == 1
+        assert tbl.filter_btn.text() == "Filter (1)"
+        tbl.set_filter(status="All", group="Images")
+        assert len(tbl._filtered_rows) == 3
+        tbl.set_filter("All", "All")
+        assert tbl.filter_btn.text() == "Filter"
+
+        # Column sorting asc/desc
+        tbl.sort_by("name")
+        assert "↑" in tbl._header_btns["name"].text()
+        first_asc = tbl._filtered_rows[0].cells["name"]
+        tbl.sort_by("name")
+        assert "↓" in tbl._header_btns["name"].text()
+        assert tbl._filtered_rows[0].cells["name"] >= first_asc
+
+        # Select-all & bulk undo restores selected sorted files
+        tbl.select_all_chk.setChecked(True)
+        tbl._on_toggle_all(True)
+        assert "12 files selected" in tbl.selection_lbl.text()
+        assert not tbl.bulk_btn.isHidden()
+
+        # Light & Dark mode rendering cleanly
+        assert "#FFFFFF" in tbl.styleSheet()
+        win._toggle_theme_quick()
+        assert "#1C2029" in tbl.styleSheet()
+        assert not tbl.grab().isNull()
+
+        win._quitting = True
+        win.close()
+        app.processEvents()

@@ -278,10 +278,10 @@ class AnalyticsPage(QWidget):
         # KPI Row
         kpi_row = QHBoxLayout()
         kpi_row.setSpacing(14)
-        self.kpi_total = StatTile("TOTAL ORGANIZED", "#0B7A4B", palette)
-        self.kpi_size = StatTile("STORAGE SORTED", "#1680FB", palette)
-        self.kpi_top = StatTile("TOP CATEGORY", "#7B61FF", palette)
-        self.kpi_conf = StatTile("AVG CONFIDENCE", "#F24E1E", palette)
+        self.kpi_total = StatTile("Total organized", "#0B7A4B", palette, icon_name="latest")
+        self.kpi_size = StatTile("Storage sorted", "#1680FB", palette, icon_name="analytics")
+        self.kpi_top = StatTile("Top category", "#7B61FF", palette, icon_name="layers")
+        self.kpi_conf = StatTile("Avg confidence", "#F24E1E", palette, icon_name="rules")
         for tile in (self.kpi_total, self.kpi_size, self.kpi_top, self.kpi_conf):
             kpi_row.addWidget(tile, stretch=1)
         b_lay.addLayout(kpi_row)
@@ -396,18 +396,53 @@ class AnalyticsPage(QWidget):
         daily: List[Tuple[str, int, int]] = summary.get("daily_series", [])  # type: ignore[assignment]
         largest: List[Tuple[str, str, int, str]] = summary.get("largest_files", [])  # type: ignore[assignment]
 
-        self.kpi_total.set_data(total_sorted, f"{total_restored} restored/undone")
+        last7_cnt = sum(c for _, c, _ in daily[-7:]) if daily else 0
+        prev7_cnt = sum(c for _, c, _ in daily[-14:-7]) if len(daily) > 7 else 0
+        if prev7_cnt > 0:
+            diff_pct = ((last7_cnt - prev7_cnt) / float(prev7_cnt)) * 100.0
+            total_delta = f"▲ {abs(diff_pct):.0f}%" if diff_pct >= 0 else f"▼ {abs(diff_pct):.1f}%"
+            total_tone = "up" if diff_pct >= 0 else "down"
+            total_sub = f"{total_restored} restored • vs last week"
+        elif last7_cnt > 0:
+            total_delta = f"▲ {last7_cnt}"
+            total_tone = "up"
+            total_sub = f"{total_restored} restored • this week"
+        else:
+            total_delta = "0%"
+            total_tone = "neutral"
+            total_sub = f"{total_restored} restored/undone"
+        self.kpi_total.set_data(total_sorted, total_sub, delta_text=total_delta, delta_tone=total_tone)
+
+        last7_b = sum(b for _, _, b in daily[-7:]) if daily else 0
+        prev7_b = sum(b for _, _, b in daily[-14:-7]) if len(daily) > 7 else 0
         self.kpi_size.count_lbl.setText(format_bytes(total_bytes))
         self.kpi_size.sub_lbl.setText(f"{len(by_cat)} active categories")
+        if prev7_b > 0:
+            b_pct = ((last7_b - prev7_b) / float(prev7_b)) * 100.0
+            self.kpi_size.set_trend(
+                f"▲ {abs(b_pct):.0f}%" if b_pct >= 0 else f"▼ {abs(b_pct):.1f}%",
+                "up" if b_pct >= 0 else "down",
+            )
+        else:
+            self.kpi_size.set_trend(f"{len(by_cat)} types", "neutral")
+
         if by_cat:
             top_name, top_cnt, top_b = by_cat[0]
+            share = int(round((top_cnt / float(total_sorted or 1)) * 100))
             self.kpi_top.count_lbl.setText(top_name)
             self.kpi_top.sub_lbl.setText(f"{top_cnt} file(s) • {format_bytes(top_b)}")
+            self.kpi_top.set_trend(f"{share}%", "up")
         else:
             self.kpi_top.count_lbl.setText("—")
             self.kpi_top.sub_lbl.setText("No files yet")
+            self.kpi_top.set_trend("—", "neutral")
         conf_pct = int(round(avg_conf * 100)) if total_sorted else 0
-        self.kpi_conf.set_data(conf_pct, "% accuracy signal • Trash-only")
+        self.kpi_conf.set_data(
+            conf_pct,
+            "accuracy • Trash-only",
+            delta_text=f"▲ {conf_pct}%" if conf_pct >= 75 else (f"{conf_pct}%" if conf_pct else "—"),
+            delta_tone="up" if conf_pct >= 75 else "neutral",
+        )
 
         self.activity_chart.set_series(daily)
 

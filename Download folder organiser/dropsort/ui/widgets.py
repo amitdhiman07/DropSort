@@ -398,7 +398,7 @@ class ProgressStrip(QFrame):
 
 
 class StatTile(QFrame):
-    """Clean editorial summary metric card with animated number counter."""
+    """Modern KPI metric card with circular icon badge, animated counter, and trend pill."""
 
     clicked = Signal()
 
@@ -408,25 +408,30 @@ class StatTile(QFrame):
         accent_dot: str,
         palette: Palette,
         clickable: bool = False,
+        icon_name: str = "",
     ) -> None:
         super().__init__()
         self._clickable = clickable
         self._palette = palette
+        self._accent = accent_dot
+        self._icon_name = icon_name or self._infer_icon(title)
+        self._delta_text = ""
+        self._delta_tone = "neutral"
         self.setObjectName("StatTile")
         if clickable:
             self.setCursor(Qt.CursorShape.PointingHandCursor)
 
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(18, 15, 18, 15)
-        lay.setSpacing(6)
+        lay.setContentsMargins(20, 16, 20, 16)
+        lay.setSpacing(10)
 
         top = QHBoxLayout()
-        top.setSpacing(6)
-        self._dot = QLabel()
-        self._dot.setFixedSize(7, 7)
-        self._dot.setStyleSheet(f"background-color: {accent_dot}; border-radius: 3px;")
+        top.setSpacing(9)
+        self._icon_badge = QLabel()
+        self._icon_badge.setFixedSize(28, 28)
+        self._icon_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._title = QLabel(title)
-        top.addWidget(self._dot)
+        top.addWidget(self._icon_badge)
         top.addWidget(self._title)
         top.addStretch()
         lay.addLayout(top)
@@ -434,35 +439,103 @@ class StatTile(QFrame):
         self.count_lbl = AnimatedCounterLabel(0)
         lay.addWidget(self.count_lbl)
 
+        bottom = QHBoxLayout()
+        bottom.setSpacing(8)
+        self.trend_pill = QLabel("")
+        self.trend_pill.setObjectName("KpiTrendPill")
+        self.trend_pill.setVisible(False)
+        bottom.addWidget(self.trend_pill)
+
         self.sub_lbl = QLabel("")
-        lay.addWidget(self.sub_lbl)
+        bottom.addWidget(self.sub_lbl, stretch=1)
+        lay.addLayout(bottom)
 
         self.apply_palette(palette)
 
-    def set_data(self, count: int, subtitle: str) -> None:
+    @staticmethod
+    def _infer_icon(title: str) -> str:
+        low = (title or "").lower()
+        if "pending" in low or "preview" in low:
+            return "preview"
+        if "folder" in low:
+            return "folder"
+        if "storage" in low or "size" in low:
+            return "analytics"
+        if "category" in low:
+            return "layers"
+        if "confidence" in low or "rule" in low:
+            return "rules"
+        return "latest"
+
+    def set_data(
+        self,
+        count: int,
+        subtitle: str,
+        delta_text: str = "",
+        delta_tone: str = "neutral",
+    ) -> None:
         self.count_lbl.set_count(count)
         self.sub_lbl.setText(subtitle)
+        self.set_trend(delta_text, delta_tone)
+
+    def set_trend(self, delta_text: str = "", tone: str = "neutral") -> None:
+        self._delta_text = (delta_text or "").strip()
+        self._delta_tone = tone if tone in ("up", "down", "neutral") else "neutral"
+        self.trend_pill.setText(self._delta_text)
+        self.trend_pill.setVisible(bool(self._delta_text))
+        self._style_trend_pill()
+
+    def _style_trend_pill(self) -> None:
+        dark = self._palette.name == "dark"
+        if self._delta_tone == "up":
+            bg = "#143324" if dark else "#DCFCE7"
+            fg = "#4ADE80" if dark else "#15803D"
+        elif self._delta_tone == "down":
+            bg = "#3A181D" if dark else "#FEE2E2"
+            fg = "#FB7185" if dark else "#DC2626"
+        else:
+            bg = "#252B3B" if dark else "#F1F5F9"
+            fg = "#93C5FD" if dark else "#334155"
+        self.trend_pill.setStyleSheet(
+            f"background-color: {bg}; color: {fg}; border-radius: 9px; "
+            "padding: 3px 8px; font-size: 11px; font-weight: 700;"
+        )
 
     def apply_palette(self, palette: Palette) -> None:
         self._palette = palette
+        dark = palette.name == "dark"
+        card_bg = "#1C2029" if dark else "#FFFFFF"
+        card_border = "#2D3342" if dark else "#E5E7EB"
+        hover_border = "#475569" if dark else "#CBD5E1"
+        icon_bg = "#272D3B" if dark else "#F1F5F9"
+        icon_fg = "#E2E8F0" if dark else "#1E293B"
+        title_fg = "#94A3B8" if dark else "#64748B"
+        value_fg = "#F9FAFB" if dark else "#111827"
+        sub_fg = "#94A3B8" if dark else "#6B7280"
+
         hover_rule = (
-            f"#StatTile:hover {{ background-color: {palette.bg_surface}; border-color: {palette.text_muted}; }}"
+            f"#StatTile:hover {{ background-color: {card_bg}; border-color: {hover_border}; }}"
             if self._clickable
             else ""
         )
         self.setStyleSheet(
-            f"#StatTile {{ background-color: {palette.bg_surface}; "
-            f"border: 1px solid {palette.border}; border-radius: 12px; }} {hover_rule}"
+            f"#StatTile {{ background-color: {card_bg}; "
+            f"border: 1px solid {card_border}; border-radius: 18px; }} {hover_rule}"
         )
+        self._icon_badge.setStyleSheet(
+            f"background-color: {icon_bg}; border-radius: 14px; border: none;"
+        )
+        self._icon_badge.setPixmap(render_svg_pixmap(self._icon_name, color=icon_fg, size=14))
         self._title.setStyleSheet(
-            f"color: {palette.text_muted}; font-size: 11.5px; font-weight: 600; background: transparent;"
+            f"color: {title_fg}; font-size: 13px; font-weight: 500; background: transparent;"
         )
         self.count_lbl.setStyleSheet(
-            f"color: {palette.text_primary}; font-size: 24px; font-weight: 700; letter-spacing: -0.6px; background: transparent;"
+            f"color: {value_fg}; font-size: 27px; font-weight: 700; letter-spacing: -0.7px; background: transparent;"
         )
         self.sub_lbl.setStyleSheet(
-            f"color: {palette.text_muted}; font-size: 11.5px; background: transparent;"
+            f"color: {sub_fg}; font-size: 11.5px; font-weight: 500; background: transparent;"
         )
+        self._style_trend_pill()
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
         if self._clickable and event.button() == Qt.MouseButton.LeftButton:
