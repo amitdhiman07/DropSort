@@ -154,6 +154,7 @@ from dropsort.ui.widgets import (
     format_bytes,
     format_clock_time,
     format_day_group,
+    sync_lineedit_clear_icon,
 )
 from dropsort.ui.workers import (
     AIFolderReorgWorker,
@@ -1859,7 +1860,7 @@ class DropSortMainWindow(QMainWindow):
         cnt = max(0, int(self.config.coffee_count))
         noun = "coffee" if cnt == 1 else "coffees"
         self.coffee_btn.setToolTip(f"Support DropSort — {cnt} {noun} brewed today (resets daily)")
-        coffee_col = "#8A94A6" if self.palette.name == "light" else "#7D8597"
+        coffee_col = "#8A94A6" if self.palette.name == "light" else "#B4BCD0"
         self.coffee_btn.setIcon(
             render_svg_icon("coffee", color=coffee_col, size=17 if not self._sidebar_collapsed else 18)
         )
@@ -1955,7 +1956,8 @@ class DropSortMainWindow(QMainWindow):
             active = key == self._active_folder
             cnt = sum(folder_counts.values()) if key == "All" else folder_counts.get(key, 0)
             icon_name = self._folder_icon_name(key, label)
-            icon_col = self.palette.accent if active else self.palette.text_secondary
+            active_col = self.palette.text_pill_active if self.palette.name == "dark" else self.palette.accent
+            icon_col = active_col if active else self.palette.text_secondary
 
             s_btn = QPushButton("")
             s_btn.setObjectName("FolderNavBtn")
@@ -2721,9 +2723,13 @@ class DropSortMainWindow(QMainWindow):
             for hb in getattr(self, "_hint_badges", []):
                 hb.apply_palette(self.palette)
             self._apply_sidebar_collapsed_content(self._sidebar_collapsed)
+            self._apply_header_density(self._breakpoint == Breakpoint.COMPACT)
             theme_icon = "sun" if self.palette.name == "dark" else "moon"
             self.theme_toggle_btn.setIcon(render_svg_icon(theme_icon, color=self.palette.text_secondary, size=18))
             self.search_bar.apply_palette(self.palette)
+            for le in (getattr(self, "settings_search_input", None), getattr(self, "rules_search_input", None)):
+                if le is not None:
+                    sync_lineedit_clear_icon(le, self.palette)
             self.progress_strip.apply_palette(self.palette)
             self.toast.apply_palette(self.palette)
             self.popup_widget.apply_palette(self.palette)
@@ -2916,7 +2922,7 @@ class DropSortMainWindow(QMainWindow):
             icon_color = (
                 self.palette.text_primary
                 if active
-                else ("#8A94A6" if self.palette.name == "light" else "#7D8597")
+                else ("#8A94A6" if self.palette.name == "light" else "#B4BCD0")
             )
             btn.setIcon(render_svg_icon(btn.property("icon_name"), color=icon_color, size=18))
             btn.style().unpolish(btn)
@@ -3178,7 +3184,11 @@ class DropSortMainWindow(QMainWindow):
         self.more_chips_popup.add_option(
             "Pinned (Favorites)",
             userData="__FAVORITES__",
-            icon=render_svg_icon("latest", color=self.palette.accent, size=15),
+            icon=render_svg_icon(
+                "latest",
+                color=self.palette.text_pill_active if self.palette.name == "dark" else self.palette.accent,
+                size=15,
+            ),
             selected=self._favorites_only,
         )
         self.more_chips_popup.add_option(

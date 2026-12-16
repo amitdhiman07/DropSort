@@ -41,7 +41,8 @@ class DropOverlay(QWidget):
 
     def apply_palette(self, palette: Palette) -> None:
         self.palette = palette
-        self._icon.setPixmap(render_svg_pixmap("downloads", color=palette.accent, size=44))
+        icon_col = palette.text_pill_active if palette.name == "dark" else palette.accent
+        self._icon.setPixmap(render_svg_pixmap("downloads", color=icon_col, size=44))
         self._title.setStyleSheet(
             f"color: {palette.text_primary}; font-size: 19px; font-weight: 700; background: transparent;"
         )

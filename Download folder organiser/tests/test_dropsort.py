@@ -2195,8 +2195,8 @@ def test_github_update_check_notification_and_inplace_apply(tmp_path: Path) -> N
         "body": "## What's new\n- Smart AI nested sorting & Windows fixes\n",
         "published_at": "2026-12-15T10:00:00Z",
         "assets": [
-            {"name": "dropsort-update.zip", "browser_download_url": "https://example.invalid/u.zip"},
-            {"name": "dropsort-update.zip.sha256", "browser_download_url": "https://example.invalid/u.sha256"},
+            {"name": "dropsort-update.zip", "browser_download_url": "https://github.com/amitdhiman07/DropSort/releases/download/v0.2.0/dropsort-update.zip"},
+            {"name": "dropsort-update.zip.sha256", "browser_download_url": "https://github.com/amitdhiman07/DropSort/releases/download/v0.2.0/dropsort-update.zip.sha256"},
         ],
     }
 
@@ -5150,3 +5150,57 @@ def test_browser_link_keeps_sorted_download_openable(tmp_path: Path) -> None:
     w.write_bytes(b"docx")
     org.organize_file(w, check_stability=False)
     assert Organizer(cfg, store).browser_links.owns(w)
+
+
+def test_update_check_uses_service_then_github_and_only_trusts_github_links(tmp_path: Path) -> None:
+    from dropsort import updater
+
+    gh = "https://github.com/amitdhiman07/DropSort/releases/download/v9.0.0/"
+    release = {
+        "tag_name": "v9.0.0",
+        "body": "New things",
+        "assets": [
+            {"name": "dropsort-update.zip", "browser_download_url": gh + "dropsort-update.zip"},
+            {"name": "dropsort-update.zip.sha256", "browser_download_url": gh + "dropsort-update.zip.sha256"},
+        ],
+    }
+    asked: list = []
+
+    def fetch(answers):
+        def _f(url, timeout=5.0, **_kw):
+            asked.append(url)
+            return answers.get("service" if "counter.example" in url else "github")
+        return _f
+
+    with patch.object(updater, "UPDATE_SERVICE_URL", "https://counter.example/"):
+        # 1. The service answers: GitHub isn't asked
+        with patch.object(updater, "_fetch_json", side_effect=fetch({"service": release})):
+            info = updater.check_for_updates(tmp_path, current_version="1.0.0")
+        assert info.available and info.download_url == gh + "dropsort-update.zip"
+        assert asked == ["https://counter.example/v1/releases/latest"]
+
+        # 2. Service down: falls back to GitHub
+        asked.clear()
+        with patch.object(updater, "_fetch_json", side_effect=fetch({"service": None, "github": release})):
+            info = updater.check_for_updates(tmp_path, current_version="1.0.0")
+        assert info.available
+        assert asked == [
+            "https://counter.example/v1/releases/latest",
+            "https://api.github.com/repos/amitdhiman07/DropSort/releases/latest",
+        ]
+
+        # 3. Download links that don't point at this repo's GitHub releases are never offered
+        for bad in ("https://evil.example/dropsort-update.zip",
+                    "https://github.com/someone-else/DropSort/releases/download/v9.0.0/dropsort-update.zip",
+                    gh + "../../../x/dropsort-update.zip"):
+            tampered = {**release, "assets": [{**release["assets"][0], "browser_download_url": bad}, release["assets"][1]]}
+            with patch.object(updater, "_fetch_json", side_effect=fetch({"service": tampered})):
+                info = updater.check_for_updates(tmp_path, current_version="1.0.0")
+            assert info is not None and not info.available, bad
+
+    # 4. Not set up: GitHub directly, exactly as before
+    asked.clear()
+    with patch.object(updater, "UPDATE_SERVICE_URL", ""), \
+         patch.object(updater, "_fetch_json", side_effect=fetch({"github": release})):
+        assert updater.check_for_updates(tmp_path, current_version="1.0.0").available
+    assert asked == ["https://api.github.com/repos/amitdhiman07/DropSort/releases/latest"]

@@ -28,6 +28,11 @@ from typing import Callable, Optional, Tuple
 from dropsort import __version__
 
 DEFAULT_GITHUB_REPO = "amitdhiman07/DropSort"
+# DropSort's update service: answers "what's the latest release?" with GitHub's own reply
+# and keeps an anonymous count of daily check-ins (see the Publisher's counter/worker.js).
+# The request is the same one the app always made; if the service can't be reached, the
+# app asks GitHub directly. Empty means "ask GitHub directly".
+UPDATE_SERVICE_URL = ""
 UPDATE_SHA_FILENAME = ".dropsort_update_sha"  # records the installed release tag
 UPDATE_ASSET_NAME = "dropsort-update.zip"
 CHECKSUM_ASSET_NAME = UPDATE_ASSET_NAME + ".sha256"
@@ -124,11 +129,27 @@ def _release_summary(body: str, tag: str) -> str:
     return f"DropSort {tag} is available"
 
 
-def _asset_url(release: dict, name: str) -> str:
+def _asset_url(release: dict, name: str, repo: str = DEFAULT_GITHUB_REPO) -> str:
+    """Download link for a release asset, only if it points at this repo's GitHub releases.
+
+    The release info may come through the update service, so links elsewhere are refused:
+    the package and its checksum are always fetched from GitHub itself.
+    """
+    allowed = f"https://github.com/{repo}/releases/download/"
     for asset in release.get("assets") or []:
         if isinstance(asset, dict) and asset.get("name") == name:
-            return str(asset.get("browser_download_url") or "")
+            url = str(asset.get("browser_download_url") or "")
+            return url if url.startswith(allowed) and ".." not in url else ""
     return ""
+
+
+def _fetch_latest_release(repo: str, timeout: float) -> Optional[dict]:
+    """Ask the update service first (when set up for this repo), then GitHub directly."""
+    if UPDATE_SERVICE_URL and repo == DEFAULT_GITHUB_REPO:
+        via_service = _fetch_json(UPDATE_SERVICE_URL.rstrip("/") + "/v1/releases/latest", timeout=timeout)
+        if via_service is not None:
+            return via_service
+    return _fetch_json(f"https://api.github.com/repos/{repo}/releases/latest", timeout=timeout)
 
 
 def check_for_updates(
@@ -142,7 +163,7 @@ def check_for_updates(
     Returns UpdateInfo (available=True/False), or None if GitHub couldn't be reached.
     Drafts and pre-releases are ignored (GitHub's /releases/latest skips them).
     """
-    release = _fetch_json(f"https://api.github.com/repos/{repo}/releases/latest", timeout=timeout)
+    release = _fetch_latest_release(repo, timeout)
     if release is None:
         return None
 
@@ -159,8 +180,8 @@ def check_for_updates(
     if not tag or _parse_semver(tag) <= _parse_semver(current_version):
         return up_to_date
 
-    zip_url = _asset_url(release, UPDATE_ASSET_NAME)
-    sum_url = _asset_url(release, CHECKSUM_ASSET_NAME)
+    zip_url = _asset_url(release, UPDATE_ASSET_NAME, repo)
+    sum_url = _asset_url(release, CHECKSUM_ASSET_NAME, repo)
     if not zip_url or not sum_url:
         # Release published without the verified package (e.g. made by hand): don't offer it.
         up_to_date.summary = f"DropSort {tag} was released without an update package."

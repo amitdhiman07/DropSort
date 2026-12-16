@@ -21,7 +21,7 @@ from PySide6.QtWidgets import (
 
 from dropsort.ui.icons import render_svg_icon, render_svg_pixmap
 from dropsort.ui.theme import Palette, category_color
-from dropsort.ui.widgets import FloatingDropdownPopup, ModernDropdown
+from dropsort.ui.widgets import FloatingDropdownPopup, ModernDropdown, sync_lineedit_clear_icon
 
 
 @dataclass
@@ -709,4 +709,5 @@ class FilterableDataTable(QFrame):
         self.per_page_lbl.setStyleSheet(f"color: {text_muted}; font-size: 11.5px;")
         self.page_size_combo.apply_palette(palette)
         self.select_all_chk.apply_palette(palette)
+        sync_lineedit_clear_icon(self.search_input, palette)
         self._render_current_page()

@@ -173,12 +173,29 @@ def test_module06_settings_sections_privacy_ai_ocr_backups_health_and_shortcuts(
         assert win.settings_stack.currentIndex() == 5
         win.settings_search_input.clear()
 
-        # Dark theme works across all 12 Settings sections
+        # Dark theme works across all 12 Settings sections & re-colors compact header/nav icons
+        win.config.theme = "light"
+        win._apply_theme()
+        win._apply_header_density(True)
         win.config.theme = "dark"
         win._apply_theme()
         win._switch_settings_section(10)
         app.processEvents()
         assert win.palette.name == "dark"
+        from PySide6.QtGui import QImage
+        for btn in (win.manage_folders_btn, win.open_dl_btn, *win.nav_buttons):
+            ic = btn.icon()
+            if not ic.isNull():
+                qi = ic.pixmap(18, 18).toImage().convertToFormat(QImage.Format.Format_RGBA8888)
+                lumas = [
+                    0.299 * qi.pixelColor(x, y).red()
+                    + 0.587 * qi.pixelColor(x, y).green()
+                    + 0.114 * qi.pixelColor(x, y).blue()
+                    for y in range(qi.height())
+                    for x in range(qi.width())
+                    if qi.pixelColor(x, y).alpha() > 40
+                ]
+                assert lumas and (sum(lumas) / len(lumas)) >= 160.0
 
         # SVAL-41 UI rejection for conflicting shortcut
         idx_find = win.shortcut_action_combo.findData("find")

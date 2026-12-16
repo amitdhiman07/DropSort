@@ -48,6 +48,7 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QSizePolicy,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -289,6 +290,13 @@ class StatusBadge(QFrame):
         self._text.setText(label)
 
 
+def sync_lineedit_clear_icon(line_edit: QLineEdit, palette: Palette) -> None:
+    """Theme internal QLineEdit clear buttons cleanly so '×' stays crisp in light & dark mode."""
+    btn = line_edit.findChild(QToolButton)
+    if btn is not None:
+        btn.setIcon(render_svg_icon("close", color=palette.text_secondary, size=13))
+
+
 class GoogleSearchBar(QFrame):
     """Clean pill-shaped search input."""
 
@@ -318,6 +326,7 @@ class GoogleSearchBar(QFrame):
 
     def apply_palette(self, palette: Palette) -> None:
         self._icon.setPixmap(render_svg_pixmap("search", color=palette.text_muted, size=17))
+        sync_lineedit_clear_icon(self.input, palette)
 
     def text(self) -> str:
         return self.input.text()

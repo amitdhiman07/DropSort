@@ -930,7 +930,7 @@ def build_settings_page(win: DropSortMainWindow) -> QWidget:
     upd_h.addWidget(win.check_updates_btn)
     upd_h.addWidget(win.install_update_btn)
     upd_h.addWidget(win.sw_auto_updates)
-    _add_row(11, sec11_rows, "Software update", "Check for new versions and install them in place.", upd_ctrl, "update github check now")
+    _add_row(11, sec11_rows, "Software update", "Check for new versions and install them in place. Each check is counted anonymously so we know how many people use DropSort; no files, names, or paths are sent.", upd_ctrl, "update github check now privacy anonymous count")
 
     ver_lbl = QLabel(f"{__app_name__} v{__version__} • Local-First Privacy Architecture")
     ver_lbl.setObjectName("SettingDesc")

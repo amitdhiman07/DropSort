@@ -144,6 +144,9 @@ _SVG_PATHS = {
         <path d="M9.5 16.5h5M10.2 19.2h3.6M12 4.8a5.2 5.2 0 00-3.5 9c.7.7 1.1 1.3 1.2 2h4.6c.1-.7.5-1.3 1.2-2A5.2 5.2 0 0012 4.8z" stroke="{color}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
         <path d="M18.6 5.2v2.2M17.5 6.3h2.2M20.2 9.2v1.4M19.5 9.9h1.4" stroke="{color}" stroke-width="1.6" stroke-linecap="round"/>
     """,
+    "close": """
+        <path d="M7.5 7.5l9 9M16.5 7.5l-9 9" stroke="{color}" stroke-width="1.9" stroke-linecap="round"/>
+    """,
 }
 
 
