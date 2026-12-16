@@ -349,6 +349,21 @@ def build_settings_page(win: DropSortMainWindow) -> QWidget:
         win.dup_combo.setCurrentIndex(idx)
     _add_row(3, sec3_rows, "When a file already exists", "What to do when the destination already has a file with the same name.", win.dup_combo, "duplicate collision sha256")
 
+    win.browser_link_combo = win._make_combo()
+    win.browser_link_combo.setFixedWidth(160)
+    win.browser_link_combo.addItem("For 1 hour", 1)
+    win.browser_link_combo.addItem("For 1 day", 24)
+    win.browser_link_combo.addItem("For 1 week", 168)
+    win.browser_link_combo.addItem("Off", 0)
+    bl_idx = win.browser_link_combo.findData(int(getattr(win.config, "browser_link_hours", 1)))
+    win.browser_link_combo.setCurrentIndex(bl_idx if bl_idx >= 0 else 0)
+    _add_row(
+        3, sec3_rows, "Keep browser downloads openable",
+        "After sorting a new download, leave a hidden link where your browser saved it, so Open in "
+        "Chrome, Safari, Edge, or Firefox still finds the file. 1 hour is recommended; links are then removed automatically.",
+        win.browser_link_combo, "chrome safari edge firefox browser download open link shortcut alias",
+    )
+
     win.sw_smart_rename = MaterialSwitch(win.config.smart_pdf_rename, win.palette)
     _add_row(3, sec3_rows, "Rename generic PDF names", "Rename files like “document(1).pdf” using the title inside the PDF, when it has one.", win.sw_smart_rename, "rename pdf title")
 

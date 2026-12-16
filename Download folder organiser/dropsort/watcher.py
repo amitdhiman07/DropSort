@@ -45,6 +45,8 @@ class _DownloadsEventHandler(FileSystemEventHandler):
         name_low = path.name.lower()
         if name_low.startswith(".") or path.suffix.lower() in self._ignore_exts:
             return
+        if path.is_symlink():
+            return  # e.g. the link DropSort leaves behind for the browser
         try:
             parent_ok = path.parent in self.watch_dirs or path.parent.resolve() in self.watch_dirs
         except OSError:

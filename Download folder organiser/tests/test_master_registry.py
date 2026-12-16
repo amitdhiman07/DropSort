@@ -138,7 +138,7 @@ def test_ext01_to_ext08_normalization_compound_duplicates_ambiguity_and_wait(tmp
 
 
 def test_ext09_to_ext19_groups_protections_disabled_categories_and_undo(tmp_path: Path) -> None:
-    cfg = DropSortConfig(watch_dir=str(tmp_path), stability_wait_seconds=0, use_ocr_fallback=False)
+    cfg = DropSortConfig(browser_link_hours=0, watch_dir=str(tmp_path), stability_wait_seconds=0, use_ocr_fallback=False)
     store = HistoryStore(db_path=tmp_path / "grp.db")
     org = Organizer(cfg, store)
 

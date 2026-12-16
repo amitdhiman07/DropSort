@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple, TypeVar
 
+from dropsort.browser_links import BrowserLinks
 from dropsort.ai_sorter import (
     _SKIP_DIR_NAMES,
     classify_with_ollama_structured,
@@ -269,6 +270,10 @@ class Organizer:
         self._active_undo_batches: set = set()
         self._active_undo_records: set = set()
         self.last_undo_summary: Dict[str, object] = {}
+        db_path = getattr(store, "db_path", None)
+        links_dir = Path(db_path).parent if db_path else Path.home()
+        self.browser_links = BrowserLinks(links_dir / ".dropsort-browser-links.json")
+        self._last_link_prune = 0.0
 
     @property
     def watch_dir(self) -> Path:
@@ -867,12 +872,16 @@ class Organizer:
 
         file_size = retry_on_file_lock(lambda: src.stat().st_size)
         file_hash = retry_on_file_lock(lambda: compute_sha256(src))
+        leave_link = self._should_leave_browser_link(src, plan)
 
         # Re-resolve destination right before moving so approved plans never silently overwrite
         target_name = plan.dest_path.name
         if (dest_dir / target_name).exists() and not plan.approved:
             target_name = unique_destination_path(dest_dir, target_name).name
         final_dest = retry_on_file_lock(lambda: safe_move_into(src, dest_dir, target_name))
+        if leave_link:
+            self.browser_links.create(src, final_dest)
+        self.prune_browser_links()
 
         ai_dec = plan.ai_decision
         if not ai_dec and plan.classification.method.startswith("ollama"):
@@ -901,6 +910,36 @@ class Organizer:
             ai_decision=ai_dec,
             ocr_used=("ocr" in plan.classification.method.lower()),
         )
+
+    # ------------------------------------------------------------------ browser links
+    def _browser_link_window(self) -> float:
+        try:
+            return max(0.0, float(getattr(self.config, "browser_link_hours", 1))) * 3600.0
+        except (TypeError, ValueError):
+            return 0.0
+
+    def _should_leave_browser_link(self, src: Path, plan: MovePlan) -> bool:
+        """Only for recent downloads sitting directly in a watched folder (where browsers save)."""
+        window = self._browser_link_window()
+        if window <= 0:
+            return False
+        try:
+            parent = src.parent.resolve()
+            if not any(parent == w.resolve() for w in self.watch_dirs):
+                return False
+            st = src.stat()
+            born = getattr(st, "st_birthtime", None) or (st.st_ctime if os.name == "nt" else st.st_mtime)
+            return time.time() - float(born) <= window
+        except OSError:
+            return False
+
+    def prune_browser_links(self, force: bool = False) -> int:
+        """Remove expired links. Cheap; runs at most every 10 minutes unless forced."""
+        now = time.time()
+        if not force and now - self._last_link_prune < 600:
+            return 0
+        self._last_link_prune = now
+        return self.browser_links.prune(self._browser_link_window(), now=now)
 
     def organize_file(
         self,
@@ -1167,6 +1206,7 @@ class Organizer:
             final_dest = retry_on_file_lock(lambda: safe_move_into(src, dest_dir, src.name))
         except OSError as exc:
             return False, f"Could not move '{src.name}': {exc}"
+        self.browser_links.retarget(src, final_dest)
 
         dest_label = f"{new_category} / {new_subcategory}" if new_subcategory else new_category
         self.store.update_record_destination(
@@ -1200,6 +1240,7 @@ class Organizer:
             retry_on_file_lock(lambda: src.rename(target))
         except OSError as exc:
             return False, f"Could not rename '{src.name}': {exc}"
+        self.browser_links.retarget(src, target)
         self.store.update_record_destination(
             record_id=record_id,
             new_filename=target.name,
@@ -1274,7 +1315,7 @@ class Organizer:
         except OSError:
             pass
 
-        if orig.exists():
+        if (orig.exists() or orig.is_symlink()) and not self.browser_links.owns(orig):
             same_content = False
             try:
                 same_content = compute_sha256(src) == compute_sha256(orig)
@@ -1364,6 +1405,8 @@ class Organizer:
                     self.store.mark_restoration_result(rec.id, undone=False, restore_status="conflict", restore_error=reason)
                     return False, reason
 
+            # The link DropSort left for the browser sits at the original path: clear it first
+            link_cleared = self.browser_links.remove(orig)
             j_id = self.store.log_recovery_entry(rec.batch_id, rec.id, "restore", str(src), str(target_dir / target_name))
             # Persist protection BEFORE file reaches watched directory so watcher cannot re-sort it
             predicted_target = unique_destination_path(target_dir, target_name) if target_dir.exists() else (target_dir / target_name)
@@ -1372,6 +1415,8 @@ class Organizer:
             try:
                 restore_target = retry_on_file_lock(lambda: safe_move_into(src, target_dir, target_name))
             except OSError as exc:
+                if link_cleared:
+                    self.browser_links.create(orig, src)
                 self.store.remove_restoration_protection(predicted_target)
                 self.store.mark_restoration_result(rec.id, undone=False, restore_status="error", restore_error=str(exc))
                 self.store.update_recovery_entry(j_id, "failed", error_msg=str(exc))
@@ -1388,6 +1433,7 @@ class Organizer:
                 restore_status="restored",
             )
             self.store.update_recovery_entry(j_id, "completed", actual_path=str(restore_target))
+            self.browser_links.remove_for_target(src)
             return True, f"Restored '{restore_target.name}' to {restore_target.parent}"
         finally:
             with self._undo_lock:
@@ -1575,6 +1621,7 @@ class Organizer:
         for item in targets:
             ok, msg = move_to_trash(item)
             if ok:
+                self.browser_links.remove_for_target(Path(item))
                 trashed += 1
             else:
                 errors.append(msg)
@@ -1591,6 +1638,7 @@ class Organizer:
         ok, msg = move_to_trash(target)
         if ok:
             self.store.mark_trashed(record_id)
+            self.browser_links.remove_for_target(target)
         return ok, msg
 
     def find_duplicate_clusters(self, source_root: str = "") -> List[DuplicateCluster]:
@@ -1632,6 +1680,7 @@ class Organizer:
             ok, msg = move_to_trash(target)
             if ok:
                 self.store.mark_undone(rec.id)
+                self.browser_links.remove_for_target(target)
                 trashed += 1
             else:
                 errors.append(msg)

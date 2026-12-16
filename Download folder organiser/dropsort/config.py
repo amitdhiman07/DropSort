@@ -291,6 +291,9 @@ class DropSortConfig:
     confirm_large_batch_threshold: int = 15
     confirm_undo_batch_threshold: int = 10
     restoration_protection_mode: str = "until_manual"  # "until_manual" | "1h" | "24h" | "permanent" | "none"
+    # Leave a hidden link at a sorted download's old path so the browser can still open it.
+    # Hours to keep each link; 0 turns it off.
+    browser_link_hours: int = 1
     history_retention_limit: int = 0  # 0 = Unlimited local history
     organization_mode: str = "smart_review"  # "automatic", "smart_review", "manual"
     analytics_active_tab: int = 0

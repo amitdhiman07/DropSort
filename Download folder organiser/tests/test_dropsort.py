@@ -467,7 +467,7 @@ def test_encrypted_corrupt_and_large_pdf_guards(tmp_path: Path) -> None:
 
 
 def test_file_lock_retry_and_backoff(tmp_path: Path) -> None:
-    cfg = DropSortConfig(watch_dir=str(tmp_path), stability_wait_seconds=0)
+    cfg = DropSortConfig(browser_link_hours=0, watch_dir=str(tmp_path), stability_wait_seconds=0)
     store = HistoryStore(db_path=tmp_path / "retry.db")
     org = Organizer(cfg, store)
 
@@ -1484,7 +1484,7 @@ def test_chrome_download_on_modified_and_popup_overlay_flags(tmp_path: Path) -> 
     dl2.mkdir()
     sample = dl2 / "track.mp3"
     sample.write_bytes(b"mp3")
-    cfg = DropSortConfig(
+    cfg = DropSortConfig(browser_link_hours=0, 
         watch_dirs=[str(dl2)],
         onboarding_completed=True,
         auto_watch=False,
@@ -2872,7 +2872,7 @@ def test_pause_is_not_undone_by_saving_settings_or_restarting(tmp_path: Path) ->
     dl.mkdir()
 
     def make_cfg(**kw) -> DropSortConfig:
-        return DropSortConfig(
+        return DropSortConfig(browser_link_hours=0, 
             watch_dirs=[str(dl)], onboarding_completed=True, privacy_consent_accepted=True,
             auto_watch=True, start_at_login=False, auto_check_updates=False,
             stability_wait_seconds=0, **kw,
@@ -2943,7 +2943,7 @@ def test_watcher_ignores_files_after_stop_and_resumes_cleanly(tmp_path: Path) ->
 
     from dropsort.watcher import DownloadsWatcher
 
-    cfg = DropSortConfig(watch_dirs=[str(tmp_path)], stability_wait_seconds=0)
+    cfg = DropSortConfig(browser_link_hours=0, watch_dirs=[str(tmp_path)], stability_wait_seconds=0)
     store = HistoryStore(db_path=tmp_path / "w.db")
     watcher = DownloadsWatcher(Organizer(cfg, store))
     watcher.start()
@@ -2976,7 +2976,7 @@ def _sorted_folder(tmp_path: Path):
     dl.mkdir()
     other = tmp_path / "Desktop"
     other.mkdir()
-    cfg = DropSortConfig(watch_dirs=[str(dl), str(other)], stability_wait_seconds=0, smart_pdf_rename=False)
+    cfg = DropSortConfig(browser_link_hours=0, watch_dirs=[str(dl), str(other)], stability_wait_seconds=0, smart_pdf_rename=False)
     store = HistoryStore(db_path=tmp_path / "h.db")
     org = Organizer(cfg, store)
     # The user's own subfolder, with a file DropSort never touched.
@@ -3086,7 +3086,7 @@ def test_resume_sorts_files_that_arrived_while_paused_but_not_older_ones(tmp_pat
     dl.mkdir()
 
     def make_cfg(**kw) -> DropSortConfig:
-        return DropSortConfig(
+        return DropSortConfig(browser_link_hours=0, 
             watch_dirs=[str(dl)], onboarding_completed=True, privacy_consent_accepted=True,
             auto_watch=True, start_at_login=False, auto_check_updates=False,
             stability_wait_seconds=0, smart_pdf_rename=False, **kw,
@@ -3980,7 +3980,7 @@ def test_module03_batch_undo_protection_conflicts_deps_journal_and_ui(tmp_path: 
         f.write_text(f"desk content {i}", encoding="utf-8")
         files_desk.append(f)
 
-    cfg = DropSortConfig(
+    cfg = DropSortConfig(browser_link_hours=0, 
         watch_dirs=[str(dl), str(desk)],
         onboarding_completed=True,
         auto_watch=False,
@@ -4992,3 +4992,161 @@ def test_chip_width_stable_when_active_and_chipbar_overflow() -> None:
     assert clicked[-1] == labels[vals[-1]]
     bar._popup.hide()
     host.close()
+
+
+def test_preview_selection_buttons_disabled_without_pending_files(tmp_path: Path) -> None:
+    os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    from PySide6.QtWidgets import QApplication
+
+    from dropsort.ui.main_window import DropSortMainWindow
+    from dropsort.ui.theme import MACOS_LIGHT, build_stylesheet
+
+    app = QApplication.instance() or QApplication([])
+    # Qt ignores `opacity` in QSS; every button style needs a real disabled rule
+    qss = build_stylesheet(MACOS_LIGHT)
+    assert "opacity" not in qss
+    for name in ("PrimaryBtn", "TextBtn", "OutlinedBtn"):
+        assert f"QPushButton#{name}:disabled" in qss
+
+    dl = tmp_path / "Downloads"
+    dl.mkdir()
+    cfg = DropSortConfig(
+        watch_dirs=[str(dl)], onboarding_completed=True, auto_watch=False,
+        start_at_login=False, stability_wait_seconds=0, auto_check_updates=False,
+    )
+    with patch.object(DropSortConfig, "config_path", return_value=tmp_path / "cfg.json"):
+        win = DropSortMainWindow(cfg, HistoryStore(db_path=tmp_path / "hist.db"))
+        win._render_dry_run_plans([])
+        app.processEvents()
+        for btn in (win.select_all_btn, win.trash_selected_btn, win.apply_selected_btn):
+            assert not btn.isEnabled()
+            assert btn.toolTip() == "No pending files"
+        assert win.dry_run_summary.text().startswith("No pending files")
+        win.close()
+
+
+def test_latest_table_undo_confirms_like_feed(tmp_path: Path) -> None:
+    os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    from PySide6.QtWidgets import QApplication
+
+    from dropsort.ui.dialogs import ConfirmDialog
+    from dropsort.ui.main_window import DropSortMainWindow
+
+    app = QApplication.instance() or QApplication([])
+    dl = tmp_path / "Downloads"
+    dl.mkdir()
+    store = HistoryStore(db_path=tmp_path / "hist.db")
+    ids = []
+    for name in ("a.png", "b.png"):
+        dest = dl / "Images" / name
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(b"x")
+        rec = store.record_move(
+            filename=name, original_path=dl / name, dest_path=dest, category="Images", subcategory=None,
+            method="extension", confidence=0.9, reason="Image", file_size=1, file_hash=name, source_root=dl,
+        )
+        ids.append(rec.id if hasattr(rec, "id") else rec)
+    cfg = DropSortConfig(
+        watch_dirs=[str(dl)], onboarding_completed=True, auto_watch=False,
+        start_at_login=False, stability_wait_seconds=0, auto_check_updates=False,
+    )
+    with patch.object(DropSortConfig, "config_path", return_value=tmp_path / "cfg.json"):
+        win = DropSortMainWindow(cfg, store)
+        # Declining the confirmation leaves the file where it is
+        with patch.object(ConfirmDialog, "ask", return_value=False) as ask:
+            win._on_latest_table_action(str(ids[0]), "Undo")
+            win._on_latest_table_bulk_undo([str(ids[1])])
+        assert ask.call_count == 2
+        assert not store.get_record(ids[0]).undone and not store.get_record(ids[1]).undone
+        # Confirming restores both
+        with patch.object(ConfirmDialog, "ask", return_value=True):
+            win._on_latest_table_action(str(ids[0]), "Undo")
+            win._on_latest_table_bulk_undo([str(ids[1])])
+        assert store.get_record(ids[0]).undone and (dl / "a.png").exists()
+        assert store.get_record(ids[1]).undone and (dl / "b.png").exists()
+        app.processEvents()
+        win.close()
+
+
+def test_browser_link_keeps_sorted_download_openable(tmp_path: Path) -> None:
+    """A sorted download can still be opened at the path the browser saved it to."""
+    import stat as _stat
+    import sys as _sys
+    import time as _time
+
+    dl = tmp_path / "Downloads"
+    dl.mkdir()
+    cfg = DropSortConfig(watch_dir=str(dl), stability_wait_seconds=0, browser_link_hours=24)
+    store = HistoryStore(db_path=tmp_path / "db" / "history.db")
+    org = Organizer(cfg, store)
+
+    saved = dl / "invoice.pdf"  # where the browser saved it
+    saved.write_bytes(b"%PDF-1.4 invoice")
+    rec = org.organize_file(saved, check_stability=False)
+    assert rec is not None and Path(rec.dest_path) != saved
+
+    # The browser's path still opens the same bytes, via a link DropSort owns
+    assert saved.is_symlink() and saved.read_bytes() == b"%PDF-1.4 invoice"
+    assert org.browser_links.owns(saved)
+    if _sys.platform == "darwin":
+        assert os.lstat(saved).st_flags & _stat.UF_HIDDEN  # invisible in Finder
+
+    # The link is never treated as a new file to sort
+    assert all(p.source_path != saved for p in org.scan_plans())
+    assert org.organize_file(saved, check_stability=False) is None
+
+    # Rename and move keep the link pointing at the file
+    ok, _ = org.rename_organized_record(rec.id, "invoice-march.pdf")
+    assert ok and saved.read_bytes() == b"%PDF-1.4 invoice"
+    ok, _ = org.reclassify_move(rec.id, "Documents", None)
+    assert ok and saved.read_bytes() == b"%PDF-1.4 invoice"
+    moved_to = Path(store.get_record(rec.id).dest_path)
+    assert Path(os.readlink(saved)) == moved_to
+
+    # Undo: the link is not a "file already exists" conflict, and the real file returns
+    status, _reason, _d = org.validate_undo_record(store.get_record(rec.id))
+    assert status == "ready"
+    ok, _ = org.undo_move(rec.id)
+    assert ok and saved.exists() and not saved.is_symlink()
+    assert saved.read_bytes() == b"%PDF-1.4 invoice" and not moved_to.exists()
+    assert not org.browser_links.links()
+
+    # Trash removes the link too
+    t = dl / "photo.png"
+    t.write_bytes(b"png")
+    rec2 = org.organize_file(t, check_stability=False)
+    assert t.is_symlink()
+    with patch("dropsort.organizer.move_to_trash", side_effect=lambda p: (Path(p).unlink(), (True, "ok"))[1]):
+        ok, _ = org.trash_organized_record(rec2.id)
+    assert ok and not t.is_symlink() and not t.exists()
+
+    # Expiry removes links; a user's own symlink is never touched
+    z = dl / "notes.zip"
+    z.write_bytes(b"zip")
+    org.organize_file(z, check_stability=False)
+    mine = dl / "my-link"
+    mine.symlink_to(tmp_path)
+    assert org.browser_links.prune(24 * 3600) == 0 and z.is_symlink()
+    assert org.browser_links.prune(24 * 3600, now=_time.time() + 25 * 3600) == 1
+    assert not z.is_symlink() and mine.is_symlink()
+
+    # Off: no link is left
+    cfg.browser_link_hours = 0
+    off = dl / "song.mp3"
+    off.write_bytes(b"mp3")
+    org.organize_file(off, check_stability=False)
+    assert not off.exists() and not off.is_symlink()
+
+    # Old files (not a fresh download) don't get a link
+    cfg.browser_link_hours = 1
+    old = dl / "old.txt"
+    old.write_bytes(b"old")
+    os.utime(old, (1000, 1000))
+    org.organize_file(old, check_stability=False)
+    assert not old.is_symlink()
+
+    # The registry survives a restart
+    w = dl / "w.docx"
+    w.write_bytes(b"docx")
+    org.organize_file(w, check_stability=False)
+    assert Organizer(cfg, store).browser_links.owns(w)

@@ -86,6 +86,8 @@ def is_ignorable_file(path: Path, config: DropSortConfig) -> bool:
     """Return True if path is a directory, hidden/system file, protected artifact, or partial download."""
     if not path.exists() or path.is_dir():
         return True
+    if path.is_symlink():
+        return True  # links (including the ones DropSort leaves for browsers) are never sorted
     return _is_ignorable_name(path, config, allow_disk_metadata=True)
 
 

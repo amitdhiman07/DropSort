@@ -428,6 +428,7 @@ SECTION_RESET_FIELDS: Dict[str, Tuple[str, ...]] = {
         "nested_category_folders",
         "smart_pdf_rename",
         "duplicate_policy",
+        "browser_link_hours",
         "confirm_large_batch_threshold",
         "confirm_large_file_mb",
         "screenshots_folder",

@@ -289,9 +289,18 @@ def category_color(category: str, theme_name: str = "light") -> str:
     return table.get(category, "#6E6E73" if theme_name == "light" else "#98989D")
 
 
+def _rgba(hex_color: str, alpha: float) -> str:
+    h = hex_color.lstrip("#")
+    r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+    return f"rgba({r}, {g}, {b}, {int(round(alpha * 255))})"
+
+
 def build_stylesheet(p: Palette) -> str:
     """Build an OS-native feeling Light/Dark Qt stylesheet with consistent popups."""
     from pathlib import Path
+
+    # Qt stylesheets ignore `opacity`, so disabled states need explicit colours
+    dis_text = _rgba(p.text_muted, 0.55)
 
     ui_dir = Path(__file__).resolve().parent
     chevron_name = "chevron_dark.png" if p.name == "dark" else "chevron_light.png"
@@ -660,7 +669,9 @@ def build_stylesheet(p: Palette) -> str:
         background-color: #1680FB;
     }}
     QPushButton#PrimaryBtn:disabled {{
-        opacity: 0.55;
+        background-color: {p.bg_input};
+        color: {dis_text};
+        border-color: transparent;
     }}
 
     QPushButton#TextBtn {{
@@ -678,6 +689,10 @@ def build_stylesheet(p: Palette) -> str:
     }}
     QPushButton#TextBtn:pressed {{
         background-color: {p.bg_input};
+    }}
+    QPushButton#TextBtn:disabled {{
+        background: transparent;
+        color: {dis_text};
     }}
 
     QPushButton#OutlinedBtn {{
@@ -697,6 +712,11 @@ def build_stylesheet(p: Palette) -> str:
     }}
     QPushButton#OutlinedBtn:pressed {{
         background-color: {p.bg_hover};
+    }}
+    QPushButton#OutlinedBtn:disabled {{
+        background-color: transparent;
+        border-color: {p.border_subtle};
+        color: {dis_text};
     }}
 
     QPushButton#IconCircleBtn {{

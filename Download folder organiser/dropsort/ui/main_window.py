@@ -305,6 +305,13 @@ class DropSortMainWindow(QMainWindow):
         self._backfill_timer.timeout.connect(self._start_content_backfill)
         self._backfill_timer.start()
 
+        # Remove expired browser links even when nothing new is being sorted
+        self._browser_link_timer = QTimer(self)
+        self._browser_link_timer.setInterval(10 * 60_000)
+        self._browser_link_timer.timeout.connect(lambda: self.organizer.prune_browser_links(force=True))
+        self._browser_link_timer.start()
+        QTimer.singleShot(4000, lambda: self.organizer.prune_browser_links(force=True))
+
         self._coffee_day_timer = QTimer(self)
         self._coffee_day_timer.setInterval(60_000)
         self._coffee_day_timer.timeout.connect(self._check_coffee_day_rollover)
@@ -985,6 +992,7 @@ class DropSortMainWindow(QMainWindow):
         sheet_layout.addWidget(self.preview_body_stack, stretch=1)
 
         layout.addWidget(sheet, stretch=1)
+        self._update_preview_selection_count()  # nothing scanned yet: selection actions start disabled
         return page
 
     def _build_history_page(self) -> QWidget:
@@ -2278,6 +2286,23 @@ class DropSortMainWindow(QMainWindow):
         self.trash_selected_btn.setEnabled(checked_any > 0)
         all_checked = bool(entries) and all(e.checked for e in entries)
         self.select_all_btn.setText("Select none" if all_checked else "Select all")
+        # Selection actions only make sense when there is something to select
+        has_rows = bool(entries)
+        self.select_all_btn.setEnabled(has_rows)
+        self.select_all_btn.setCursor(
+            Qt.CursorShape.PointingHandCursor if has_rows else Qt.CursorShape.ArrowCursor
+        )
+        for btn, tip_on in (
+            (self.apply_selected_btn, "Sort the checked files into their planned folders"),
+            (self.trash_selected_btn, "Move the checked files to the Trash (asks first)"),
+            (self.select_all_btn, "Check or uncheck every pending file"),
+        ):
+            if btn.isEnabled():
+                btn.setToolTip(tip_on)
+            else:
+                btn.setToolTip("No pending files" if not has_rows else "Check one or more files first")
+            if btn is not self.select_all_btn:
+                btn.setCursor(Qt.CursorShape.PointingHandCursor if btn.isEnabled() else Qt.CursorShape.ArrowCursor)
 
     def _trash_selected_preview(self) -> None:
         targets = [e.plan.source_path for e in self.preview_list_view.model_ref.entries if e.checked and e.plan.source_path.exists()]
@@ -4101,13 +4126,27 @@ class DropSortMainWindow(QMainWindow):
             target = Path(rec.dest_path) if not rec.undone else Path(rec.original_path)
             reveal_in_file_manager(target)
         elif action == "Undo":
-            self._undo_move_direct(rid)
+            # Same path as the Feed: validates, handles name clashes, and asks first
+            self._undo_move(rid)
         elif action == "Details":
             self._open_file_details(rid)
 
     def _on_latest_table_bulk_undo(self, row_ids: List[str]) -> None:
+        pending = [r for r in row_ids if str(r).isdigit()]
+        if not pending:
+            return
+        n = len(pending)
+        if not ConfirmDialog.ask(
+            parent=self,
+            palette=self.palette,
+            title=f"Restore {n} {'file' if n == 1 else 'files'}?",
+            message="The selected files will move back to the folders they came from.",
+            confirm_text="Restore",
+            cancel_text="Keep organized",
+        ):
+            return
         restored = 0
-        for raw in row_ids:
+        for raw in pending:
             try:
                 rid = int(raw)
             except ValueError:
@@ -4121,8 +4160,15 @@ class DropSortMainWindow(QMainWindow):
             if ok:
                 restored += 1
         if restored:
-            self._show_toast(f"Restored {restored} file(s)")
-            self._mark_views_dirty_and_refresh_active()
+            self._show_toast(f"Restored {restored} {'file' if restored == 1 else 'files'}")
+        if restored < n:
+            ConfirmDialog.notify(
+                self, self.palette, "Some files weren't restored",
+                f"{n - restored} of {n} could not be moved back (already restored, missing, or a file with "
+                "the same name is in the way). Use Undo on each file to resolve it.",
+                tone="warning",
+            )
+        self._mark_views_dirty_and_refresh_active()
 
     def _toggle_history_batch_collapse(self, batch_id: str) -> None:
         if batch_id in self._collapsed_history_batches:
@@ -4316,7 +4362,11 @@ class DropSortMainWindow(QMainWindow):
             scope_label = "all watched folders"
         else:
             scope_label = Path(self._active_folder).name
-        self.dry_run_summary.setText(f"{len(scoped)} pending file(s) in {scope_label}")
+        count = len(scoped)
+        self.dry_run_summary.setText(
+            f"No pending files in {scope_label}" if count == 0
+            else f"{count} pending {'file' if count == 1 else 'files'} in {scope_label}"
+        )
         if not scoped:
             self.preview_empty_lbl.setText(f"No pending files in {scope_label} — everything is clean.")
             self.preview_list_view.set_plans([])
@@ -5114,6 +5164,7 @@ class DropSortMainWindow(QMainWindow):
             ("ai_depth_combo", self.config.ai_max_depth),
             ("ocr_page_limit_combo", self.config.ocr_page_limit),
             ("restore_prot_combo", self.config.restoration_protection_mode),
+            ("browser_link_combo", self.config.browser_link_hours),
             ("history_retention_combo", self.config.history_retention_limit),
             ("installer_clean_combo", self.config.auto_clean_installers_days),
             ("perf_profile_combo", self.config.performance_profile),
@@ -5316,6 +5367,12 @@ class DropSortMainWindow(QMainWindow):
         self.config.duplicate_policy = str(self.dup_combo.currentData())
         if hasattr(self, "restore_prot_combo"):
             self.config.restoration_protection_mode = str(self.restore_prot_combo.currentData() or "until_manual")
+        if hasattr(self, "browser_link_combo"):
+            new_hours = int(self.browser_link_combo.currentData() or 0)
+            changed = new_hours != int(getattr(self.config, "browser_link_hours", 1))
+            self.config.browser_link_hours = new_hours
+            if changed:
+                self.organizer.prune_browser_links(force=True)  # Off, or a shorter window, applies now
         if hasattr(self, "history_retention_combo"):
             old_limit = int(getattr(self.config, "history_retention_limit", 0))
             new_limit = int(self.history_retention_combo.currentData() or 0)
