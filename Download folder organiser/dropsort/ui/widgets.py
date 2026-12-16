@@ -24,6 +24,8 @@ from PySide6.QtCore import (
 from PySide6.QtGui import (
     QColor,
     QCursor,
+    QFont,
+    QFontMetrics,
     QIcon,
     QLinearGradient,
     QMouseEvent,
@@ -43,7 +45,6 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QListWidget,
     QListWidgetItem,
-    QMenu,
     QProgressBar,
     QPushButton,
     QSizePolicy,
@@ -1503,39 +1504,23 @@ class LatestFileRow(QFrame):
             )
 
             def _open_move_menu() -> None:
-                menu = QMenu(dest_btn)
-                menu_pal = menu.palette()
-                menu_pal.setColor(QPalette.ColorRole.Window, QColor(palette.bg_surface))
-                menu_pal.setColor(QPalette.ColorRole.Base, QColor(palette.bg_surface))
-                menu_pal.setColor(QPalette.ColorRole.WindowText, QColor(palette.text_primary))
-                menu.setPalette(menu_pal)
-                menu.setAutoFillBackground(True)
-                menu_qss = (
-                    f"QMenu {{ background-color: {palette.bg_surface}; color: {palette.text_primary}; "
-                    f"border: 1px solid {palette.border}; padding: 5px; }} "
-                    f"QMenu::item {{ background-color: {palette.bg_surface}; color: {palette.text_primary}; "
-                    "padding: 7px 22px 7px 14px; border-radius: 6px; } "
-                    f"QMenu::item:selected {{ background-color: {palette.bg_pill_active}; color: {palette.text_pill_active}; }}"
+                popup = FloatingDropdownPopup(palette, compact=True, parent=dest_btn)
+                populate_move_destinations(
+                    popup,
+                    move_targets,
+                    current_category=record.category,
+                    current_subcategory=record.subcategory,
                 )
-                menu.setStyleSheet(menu_qss)
-                for cat_name, sub_list in move_targets:
-                    safe_cat = cat_name.replace("&", "&&")
-                    if sub_list:
-                        sub_menu = menu.addMenu(safe_cat)
-                        sub_menu.setPalette(menu_pal)
-                        sub_menu.setAutoFillBackground(True)
-                        sub_menu.setStyleSheet(menu_qss)
-                        for sub_name in sub_list:
-                            act = sub_menu.addAction(sub_name.replace("&", "&&"))
-                            act.triggered.connect(
-                                lambda checked=False, c=cat_name, s=sub_name: on_reclassify(record.id, c, s)
-                            )
-                    else:
-                        act = menu.addAction(safe_cat)
-                        act.triggered.connect(
-                            lambda checked=False, c=cat_name: on_reclassify(record.id, c, None)
-                        )
-                menu.exec(dest_btn.mapToGlobal(dest_btn.rect().bottomLeft()))
+
+                def _chosen(_idx: int, data: Any) -> None:
+                    if isinstance(data, tuple) and data and data[0] == "move" and (
+                        data[1] != record.category or data[2] != record.subcategory
+                    ):
+                        on_reclassify(record.id, data[1], data[2])
+
+                popup.item_selected.connect(_chosen)
+                dest_btn._move_popup = popup  # keep alive while open
+                popup.popup_below(dest_btn, min_width=220)
 
             dest_btn.clicked.connect(_open_move_menu)
             dest_wrap.addWidget(dest_btn)
@@ -2181,6 +2166,7 @@ class FloatingDropdownPopup(QFrame):
         self._compact = compact
         self._items: List[Tuple[str, Any]] = []
         self._row_to_item_idx: Dict[int, int] = {}
+        self._header_texts: List[str] = []
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
 
         outer = QVBoxLayout(self)
@@ -2238,13 +2224,18 @@ class FloatingDropdownPopup(QFrame):
         self.list_view.setStyleSheet(
             f"QListWidget {{ background-color: {palette.bg_surface}; color: {palette.text_primary}; "
             f"border: none; outline: none; font-size: {font_px}px; font-weight: 500; }} "
-            f"QListWidget::item {{ color: {palette.text_primary}; padding: 0px 12px; "
+            f"QListWidget::item {{ padding: 0px 12px; "
             f"height: {row_h}px; border-radius: 9px; margin: 0px; }} "
-            f"QListWidget::item:hover {{ background-color: {hover_bg}; color: {palette.text_primary}; }} "
+            f"QListWidget::item:hover {{ background-color: {hover_bg}; }} "
             f"QListWidget::item:selected {{ background-color: {sel_bg}; color: {sel_fg}; font-weight: 600; }}"
+            "QScrollBar:vertical { width: 6px; background: transparent; margin: 4px 0px; } "
+            "QScrollBar::handle:vertical { background: rgba(128,128,128,0.4); border-radius: 3px; min-height: 24px; } "
+            "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0px; } "
+            "QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }"
         )
 
     def clear_items(self) -> None:
+        self._header_texts.clear()
         self._items.clear()
         self._row_to_item_idx.clear()
         self.list_view.clear()
@@ -2255,12 +2246,33 @@ class FloatingDropdownPopup(QFrame):
         userData: Any = None,  # noqa: N803
         icon: Optional[QIcon] = None,
         selected: bool = False,
+        checked: Optional[bool] = None,
+        destructive: bool = False,
+        tooltip: str = "",
+        enabled: bool = True,
     ) -> None:
+        """Add a selectable row.
+
+        ``checked`` shows a leading checkmark (True) or aligned blank space (False) for
+        lists where several groups each have a current value. ``destructive`` tints the
+        row red for actions such as "Move to Trash…".
+        """
         idx = len(self._items)
         self._items.append((text, userData))
         lvi = QListWidgetItem(text)
+        if checked is not None:
+            check_col = self._palette.text_pill_active
+            icon = render_svg_icon("check" if checked else "blank", color=check_col, size=16)
         if icon is not None and not icon.isNull():
             lvi.setIcon(icon)
+        if destructive:
+            lvi.setForeground(QColor(self._danger_color()))
+            lvi.setData(Qt.ItemDataRole.UserRole + 1, "destructive")
+        if tooltip:
+            lvi.setToolTip(tooltip)
+        if not enabled:
+            lvi.setFlags(Qt.ItemFlag.NoItemFlags)  # greyed, skipped by keyboard and clicks
+            lvi.setForeground(QColor(self._palette.text_muted))
         row_h = 30 if self._compact else 38
         lvi.setSizeHint(QSize(0, row_h))
         row = self.list_view.count()
@@ -2268,6 +2280,41 @@ class FloatingDropdownPopup(QFrame):
         self.list_view.addItem(lvi)
         if selected:
             self.list_view.setCurrentRow(row)
+
+    def add_action(
+        self,
+        text: str,
+        callback: Callable[[], None],
+        enabled: bool = True,
+        destructive: bool = False,
+        icon: Optional[QIcon] = None,
+        tooltip: str = "",
+    ) -> None:
+        """A command row: ``callback`` runs after the popup closes."""
+        self.add_option(
+            text, userData=callback, icon=icon, enabled=enabled, destructive=destructive, tooltip=tooltip
+        )
+
+    def _danger_color(self) -> str:
+        return "#F28B82" if self._palette.name == "dark" else "#D93025"
+
+    def add_header(self, text: str) -> None:
+        """Non-selectable group label (replaces nested submenus with one flat list)."""
+        item = QListWidgetItem()
+        item.setFlags(Qt.ItemFlag.NoItemFlags)
+        item.setSizeHint(QSize(0, 26))
+        lbl = QLabel(text.upper())
+        lbl.setStyleSheet(
+            f"color: {self._palette.text_muted}; font-size: 10.5px; font-weight: 600; "
+            "letter-spacing: 0.6px; background: transparent; padding: 8px 12px 0px 12px;"
+        )
+        self.list_view.addItem(item)
+        self.list_view.setItemWidget(item, lbl)
+        self._header_texts.append(text.upper())
+
+    def popup_at(self, global_pos: QPoint, min_width: int = 220) -> None:
+        """Open at a pointer position (context-triggered lists), kept on screen."""
+        self._layout_and_show(global_pos, anchor_w=min_width, anchor_h=0, screen_hint=None)
 
     def add_separator(self) -> None:
         sep_item = QListWidgetItem()
@@ -2298,8 +2345,13 @@ class FloatingDropdownPopup(QFrame):
         row = self.list_view.row(item)
         idx = self._row_to_item_idx.get(row, -1)
         if 0 <= idx < len(self._items):
+            if not (item.flags() & Qt.ItemFlag.ItemIsEnabled):
+                return
             self.hide()
-            self.item_selected.emit(idx, self._items[idx][1])
+            data = self._items[idx][1]
+            self.item_selected.emit(idx, data)
+            if callable(data):
+                data()
 
     def keyPressEvent(self, event) -> None:  # noqa: N802
         if event.key() == Qt.Key.Key_Escape:
@@ -2319,36 +2371,62 @@ class FloatingDropdownPopup(QFrame):
         self.closed.emit()
 
     def popup_below(self, anchor: QWidget, min_width: int = 0) -> None:
+        below = anchor.mapToGlobal(QPoint(0, anchor.height() + 6))
+        self._layout_and_show(
+            below,
+            anchor_w=max(anchor.width(), min_width),
+            anchor_h=anchor.height(),
+            screen_hint=anchor,
+        )
+
+    def _layout_and_show(self, below: QPoint, anchor_w: int, anchor_h: int, screen_hint: Optional[QWidget]) -> None:
         row_h = 30 if self._compact else 38
         total_h = 0
         has_icons = False
         for i in range(self.list_view.count()):
             it = self.list_view.item(i)
-            total_h += (it.sizeHint().height() or row_h) + 2
+            # QListWidget spacing pads both sides of every row
+            total_h += (it.sizeHint().height() or row_h) + 2 * self.list_view.spacing()
             if not it.icon().isNull():
                 has_icons = True
-        list_h = min(max(row_h, total_h), 280)
+        # Grow to fit (up to most of the screen) instead of scrolling a short list
+        scr = (screen_hint.screen() if screen_hint is not None else None) or QApplication.screenAt(below) \
+            or QApplication.primaryScreen()
+        cap = min(560, int(scr.availableGeometry().height() * 0.7)) if scr is not None else 420
+        list_h = min(max(row_h, total_h + 4), cap)
         self.list_view.setFixedHeight(list_h)
 
         # Card width covers trigger or longest label (+ optional icon) comfortably
         fm = self.list_view.fontMetrics()
         max_txt = max((fm.horizontalAdvance(t) for t, _d in self._items), default=80)
+        if self._header_texts:
+            hf = QFont(self.list_view.font())
+            hf.setPixelSize(11)
+            hf.setWeight(QFont.Weight.DemiBold)
+            hf.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 0.6)
+            hfm = QFontMetrics(hf)
+            header_w = max(hfm.horizontalAdvance(h) for h in self._header_texts)
+        else:
+            header_w = 0
         pad_w = 72 if has_icons else 48
-        card_w = max(anchor.width(), min_width, max_txt + pad_w)
+        # header label: 12px padding each side, list spacing, card insets and scroll gutter
+        card_w = max(anchor_w, max_txt + pad_w, header_w + 72)
         outer_w = card_w + 20
         outer_h = list_h + 12 + 20
         self.setFixedSize(outer_w, outer_h)
 
-        below = anchor.mapToGlobal(QPoint(0, anchor.height() + 6))
-        screen = anchor.screen() or QApplication.primaryScreen()
+        screen = (screen_hint.screen() if screen_hint is not None else None) or QApplication.screenAt(below) \
+            or QApplication.primaryScreen()
         x = below.x() - 10
         y = below.y() - 4
         if screen is not None:
             avail = screen.availableGeometry()
             if y + outer_h > avail.bottom():
-                above = anchor.mapToGlobal(QPoint(0, -outer_h + 8))
-                if above.y() >= avail.top():
-                    y = above.y()
+                above_y = below.y() - 6 - anchor_h - outer_h + 8
+                if above_y >= avail.top():
+                    y = above_y
+                else:
+                    y = max(avail.top(), avail.bottom() - outer_h)
             x = max(avail.left(), min(x, avail.right() - outer_w))
 
         self.move(x, y)
@@ -2357,6 +2435,46 @@ class FloatingDropdownPopup(QFrame):
         self.list_view.setFocus()
         self._fade.stop()
         self._fade.start()
+
+
+def populate_move_destinations(
+    popup: "FloatingDropdownPopup",
+    move_targets: List[Tuple[str, List[str]]],
+    current_category: Optional[str] = None,
+    current_subcategory: Optional[str] = None,
+    include_trash: bool = False,
+) -> None:
+    """Fill ``popup`` with move destinations as one flat, scannable list.
+
+    Categories without subfolders are options; categories with subfolders become a
+    header followed by their subfolders (no nested submenus). The current location is
+    checkmarked. Selected data is ("move", category, subfolder|None) or ("trash",).
+    """
+    popup.clear_items()
+    flat = [(c, subs) for c, subs in move_targets if not subs]
+    grouped = [(c, subs) for c, subs in move_targets if subs]
+    has_current = current_category is not None
+    for cat, _subs in flat:
+        is_cur = has_current and cat == current_category and not current_subcategory
+        popup.add_option(cat, userData=("move", cat, None), checked=is_cur if has_current else None)
+    for cat, subs in grouped:
+        popup.add_header(cat)
+        for sub in subs:
+            is_cur = has_current and cat == current_category and sub == current_subcategory
+            popup.add_option(
+                sub,
+                userData=("move", cat, sub),
+                checked=is_cur if has_current else None,
+                tooltip=f"{cat} / {sub}",
+            )
+    if include_trash:
+        popup.add_separator()
+        popup.add_option(
+            "Move to Trash…",
+            userData=("trash",),
+            icon=render_svg_icon("trash", color=popup._danger_color(), size=16),
+            destructive=True,
+        )
 
 
 class ModernDropdown(QWidget):

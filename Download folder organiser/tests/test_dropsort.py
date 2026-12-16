@@ -4735,3 +4735,136 @@ def test_settings_sections_states_wording_and_hidden_coffee(tmp_path: Path) -> N
         assert not [t for t in row_titles if "SHA-256" in t or "SQLite" in t or "Obsidian" in t]
         assert "Support DropSort" not in row_titles
         win.close()
+
+
+def test_dropdown_component_used_for_move_and_filter_menus(tmp_path: Path) -> None:
+    os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    from PySide6.QtCore import QPoint, Qt
+    from PySide6.QtGui import QColor
+    from PySide6.QtWidgets import QApplication
+
+    from dropsort.ui.data_table import FilterableDataTable, TableColumn, TableRow
+    from dropsort.ui.theme import MACOS_LIGHT
+    from dropsort.ui.widgets import FloatingDropdownPopup, populate_move_destinations
+
+    app = QApplication.instance() or QApplication([])
+
+    # Flat move list: plain categories, then headed groups, current checkmarked, trash last
+    pop = FloatingDropdownPopup(MACOS_LIGHT, compact=True)
+    targets = [("Images", []), ("PDFs", ["Receipts", "Travel"]), ("Archives", [])]
+    populate_move_destinations(pop, targets, "PDFs", "Travel", include_trash=True)
+    assert pop.option_values() == [
+        ("move", "Images", None), ("move", "Archives", None),
+        ("move", "PDFs", "Receipts"), ("move", "PDFs", "Travel"), ("trash",),
+    ]
+    assert pop._header_texts == ["PDFS"]
+    lv = pop.list_view
+    selectable = [lv.item(i) for i in range(lv.count()) if lv.item(i).flags() & Qt.ItemFlag.ItemIsSelectable]
+    assert [i.text() for i in selectable] == ["Images", "Archives", "Receipts", "Travel", "Move to Trash…"]
+    trash_item = selectable[-1]
+    assert trash_item.foreground().color() == QColor("#D93025")
+    picked = []
+    pop.item_selected.connect(lambda _i, d: picked.append(d))
+    pop.popup_at(QPoint(50, 50))
+    app.processEvents()
+    assert pop.isVisible() and lv.verticalScrollBar().maximum() == 0  # everything fits
+    pop._on_item_clicked(selectable[2])
+    assert picked == [("move", "PDFs", "Receipts")] and not pop.isVisible()
+
+    # Table filter uses the dropdown with Status / Category sections
+    table = FilterableDataTable(
+        columns=[TableColumn("name", "File", stretch=1), TableColumn("status", "Status", width=100, stretch=0)],
+        palette=MACOS_LIGHT,
+    )
+    table.set_rows([
+        TableRow(row_id="1", cells={"name": "a.pdf", "status": "Organized"}, filter_group="PDFs"),
+        TableRow(row_id="2", cells={"name": "b.png", "status": "Undone"}, filter_group="Images"),
+    ])
+    table.show()
+    table._open_filter_menu()
+    app.processEvents()
+    fp = table._filter_popup
+    assert isinstance(fp, FloatingDropdownPopup) and fp.isVisible()
+    assert fp._header_texts == ["STATUS", "CATEGORY"]
+    idx = fp.option_values().index(("group", "Images"))
+    fp.item_selected.emit(idx, ("group", "Images"))
+    assert table._group_filter == "Images" and table.filter_btn.text() == "Filter (1)"
+    table._open_filter_menu()
+    assert ("clear",) in table._filter_popup.option_values()
+    table._filter_popup.item_selected.emit(0, ("clear",))
+    assert table._group_filter == "All" and table.filter_btn.text() == "Filter"
+
+
+def test_feed_and_table_context_menus_use_dropdown(tmp_path: Path) -> None:
+    os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    from PySide6.QtCore import QPoint, Qt
+    from PySide6.QtGui import QContextMenuEvent
+    from PySide6.QtWidgets import QApplication
+
+    from dropsort.ui.data_table import _TableRowWidget
+    from dropsort.ui.main_window import DropSortMainWindow
+    from dropsort.ui.widgets import FloatingDropdownPopup
+
+    app = QApplication.instance() or QApplication([])
+    dl = tmp_path / "Downloads"
+    dest = dl / "PDFs" / "ticket.pdf"
+    dest.parent.mkdir(parents=True)
+    dest.write_bytes(b"%PDF")
+    store = HistoryStore(db_path=tmp_path / "ctx.db")
+    rec = store.record_move(
+        filename="ticket.pdf", original_path=dl / "ticket.pdf", dest_path=dest, category="PDFs",
+        subcategory=None, method="extension", confidence=0.9, reason="PDF", file_size=4,
+        file_hash="h", source_root=dl,
+    )
+    rid = rec.id if hasattr(rec, "id") else int(rec)
+    cfg = DropSortConfig(
+        watch_dirs=[str(dl)], onboarding_completed=True, auto_watch=False,
+        start_at_login=False, stability_wait_seconds=0, auto_check_updates=False,
+    )
+    with patch.object(DropSortConfig, "config_path", return_value=tmp_path / "cfg.json"):
+        win = DropSortMainWindow(cfg, store)
+        win.resize(1200, 800)
+        win.show()
+        app.processEvents()
+
+        # Feed right-click: app dropdown with live and destructive actions
+        win._open_latest_context_menu(rid, QPoint(100, 100))
+        pop = win._active_action_popup
+        assert isinstance(pop, FloatingDropdownPopup) and pop.isVisible()
+        lv = pop.list_view
+        labels = [lv.item(i).text() for i in range(lv.count()) if lv.item(i).text()]
+        assert labels[0] == "File details…" and labels[-1] == "Move to Trash…"
+        assert {"Open file", "Show in folder", "Move to…", "Undo move"} <= set(labels)
+        pop.hide()
+
+        # Missing file: open/rename/undo rows are disabled, trash is not offered
+        dest.unlink()
+        win._open_latest_context_menu(rid, QPoint(100, 100))
+        lv = win._active_action_popup.list_view
+        by_text = {lv.item(i).text(): lv.item(i) for i in range(lv.count()) if lv.item(i).text()}
+        assert not (by_text["Open file"].flags() & Qt.ItemFlag.ItemIsEnabled)
+        assert not (by_text["Undo move"].flags() & Qt.ItemFlag.ItemIsEnabled)
+        assert "Move to Trash…" not in by_text
+        win._active_action_popup._on_item_clicked(by_text["Open file"])  # disabled: no-op
+        win._active_action_popup.hide()
+
+        # Table rows forward right-clicks to the same menu
+        got = []
+        win.latest_table.context_menu_requested.connect(lambda r, p: got.append(r))
+        row_w = win.latest_table.findChildren(_TableRowWidget)
+        if row_w:
+            ev = QContextMenuEvent(QContextMenuEvent.Reason.Mouse, QPoint(5, 5), QPoint(50, 50))
+            row_w[0].contextMenuEvent(ev)
+            assert got and win._active_action_popup.isVisible()
+            win._active_action_popup.hide()
+        else:
+            win.latest_table.context_menu_requested.emit(str(rid), QPoint(50, 50))
+            assert win._active_action_popup.isVisible()
+            win._active_action_popup.hide()
+
+        # Toolbar Undo menu: flat list with a "Reset a folder" section
+        win._on_undo_btn_clicked()
+        up = win._active_action_popup
+        assert "RESET A FOLDER TO HOW IT WAS" in up._header_texts
+        up.hide()
+        win.close()

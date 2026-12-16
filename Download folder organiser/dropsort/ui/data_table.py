@@ -12,7 +12,6 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
-    QMenu,
     QPushButton,
     QScrollArea,
     QSizePolicy,
@@ -22,7 +21,7 @@ from PySide6.QtWidgets import (
 
 from dropsort.ui.icons import render_svg_icon, render_svg_pixmap
 from dropsort.ui.theme import Palette, category_color
-from dropsort.ui.widgets import ModernDropdown
+from dropsort.ui.widgets import FloatingDropdownPopup, ModernDropdown
 
 
 @dataclass
@@ -151,9 +150,11 @@ class _TableRowWidget(QFrame):
         palette: Palette,
         on_toggle: Callable[[str, bool], None],
         on_action: Callable[[str, str], None],
+        on_context: Optional[Callable[[str, QPoint], None]] = None,
     ) -> None:
         super().__init__()
         self._row = row
+        self._on_context = on_context
         self._palette = palette
         self.setObjectName("DataTableRow")
         self.setFixedHeight(48)
@@ -234,6 +235,13 @@ class _TableRowWidget(QFrame):
                 self._apply_col_sizing(lbl, col)
                 lay.addWidget(lbl, stretch=col.stretch)
 
+    def contextMenuEvent(self, event) -> None:  # noqa: N802
+        if self._on_context is not None:
+            self._on_context(self._row.row_id, event.globalPos())
+            event.accept()
+            return
+        super().contextMenuEvent(event)
+
     @staticmethod
     def _apply_col_sizing(w: QWidget, col: TableColumn) -> None:
         if col.width > 0 and col.stretch == 0:
@@ -258,6 +266,7 @@ class FilterableDataTable(QFrame):
     """Editorial Light/Dark table with search, status/group filter menu, sort, selection & pagination."""
 
     action_triggered = Signal(str, str)  # row_id, action_label
+    context_menu_requested = Signal(str, QPoint)  # row_id, global position
     bulk_action_triggered = Signal(list)  # list[row_id]
     cta_triggered = Signal()
     selection_changed = Signal(int)
@@ -476,37 +485,36 @@ class FilterableDataTable(QFrame):
         self._sync_selection_ui()
 
     def _open_filter_menu(self) -> None:
-        menu = QMenu(self)
+        """Status and Category filters in one dropdown, current choice checkmarked."""
         status_vals = list(dict.fromkeys(r.cells.get("status", "") for r in self._all_rows if r.cells.get("status")))
         group_vals = sorted({r.filter_group for r in self._all_rows if r.filter_group})
 
-        s_sub = menu.addMenu("Status")
-        all_s = s_sub.addAction("All statuses")
-        all_s.setCheckable(True)
-        all_s.setChecked(self._status_filter == "All")
-        all_s.triggered.connect(lambda: self.set_filter(status="All"))
+        popup = FloatingDropdownPopup(self._palette, compact=True, parent=self)
+        popup.add_header("Status")
+        popup.add_option("All statuses", userData=("status", "All"), checked=self._status_filter == "All")
         for sv in status_vals:
-            act = s_sub.addAction(sv)
-            act.setCheckable(True)
-            act.setChecked(self._status_filter == sv)
-            act.triggered.connect(lambda _c=False, v=sv: self.set_filter(status=v))
-
-        g_sub = menu.addMenu("Category")
-        all_g = g_sub.addAction("All categories")
-        all_g.setCheckable(True)
-        all_g.setChecked(self._group_filter == "All")
-        all_g.triggered.connect(lambda: self.set_filter(group="All"))
+            popup.add_option(sv, userData=("status", sv), checked=self._status_filter == sv)
+        popup.add_header("Category")
+        popup.add_option("All categories", userData=("group", "All"), checked=self._group_filter == "All")
         for gv in group_vals:
-            act = g_sub.addAction(gv)
-            act.setCheckable(True)
-            act.setChecked(self._group_filter == gv)
-            act.triggered.connect(lambda _c=False, v=gv: self.set_filter(group=v))
-
+            popup.add_option(gv, userData=("group", gv), checked=self._group_filter == gv)
         if self._status_filter != "All" or self._group_filter != "All":
-            menu.addSeparator()
-            menu.addAction("Clear filters").triggered.connect(lambda: self.set_filter("All", "All"))
+            popup.add_separator()
+            popup.add_option("Clear filters", userData=("clear",), checked=False)  # aligned with rows above
 
-        menu.exec(self.filter_btn.mapToGlobal(self.filter_btn.rect().bottomLeft()))
+        def _chosen(_idx: int, data: object) -> None:
+            if not isinstance(data, tuple) or not data:
+                return
+            if data[0] == "status":
+                self.set_filter(status=data[1])
+            elif data[0] == "group":
+                self.set_filter(group=data[1])
+            elif data[0] == "clear":
+                self.set_filter("All", "All")
+
+        popup.item_selected.connect(_chosen)
+        self._filter_popup = popup  # keep alive while open
+        popup.popup_below(self.filter_btn, min_width=220)
 
     def _update_filter_btn_text(self) -> None:
         active_cnt = int(self._status_filter != "All") + int(self._group_filter != "All")
@@ -582,6 +590,7 @@ class FilterableDataTable(QFrame):
                     palette=self._palette,
                     on_toggle=self._on_row_toggled,
                     on_action=self.action_triggered.emit,
+                    on_context=self.context_menu_requested.emit,
                 )
                 self._rows_lay.addWidget(row_w)
         self._rows_lay.addStretch()

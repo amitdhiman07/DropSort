@@ -134,6 +134,7 @@ from dropsort.ui.theme import build_stylesheet, category_color, get_palette
 from dropsort.ui import responsive
 from dropsort.ui.responsive import Breakpoint, ElidedLabel, ResizeWatcher
 from dropsort.ui.widgets import (
+    populate_move_destinations,
     FloatingDropdownPopup,
     GoogleSearchBar,
     HintBadgeButton,
@@ -874,6 +875,9 @@ class DropSortMainWindow(QMainWindow):
             bulk_label="Undo selected",
         )
         self.latest_table.action_triggered.connect(self._on_latest_table_action)
+        self.latest_table.context_menu_requested.connect(
+            lambda rid, pos: self._open_latest_context_menu(int(rid), pos) if str(rid).isdigit() else None
+        )
         self.latest_table.bulk_action_triggered.connect(self._on_latest_table_bulk_undo)
         self.latest_table.cta_triggered.connect(self._organize_now)
 
@@ -1431,13 +1435,14 @@ class DropSortMainWindow(QMainWindow):
         if not self.watcher.is_running:
             self._resume_watching()
             return
-        menu = self._themed_menu()
-        menu.addAction("Pause for 15 minutes").triggered.connect(lambda: self._snooze_watching(15 * 60))
-        menu.addAction("Pause for 30 minutes").triggered.connect(lambda: self._snooze_watching(30 * 60))
-        menu.addAction("Pause for 1 hour").triggered.connect(lambda: self._snooze_watching(60 * 60))
-        menu.addAction("Pause until tomorrow").triggered.connect(lambda: self._snooze_watching(self._seconds_until_tomorrow()))
-        menu.addAction("Pause until resumed").triggered.connect(lambda: self._snooze_watching(0))
-        menu.exec(self.toggle_watch_btn.mapToGlobal(self.toggle_watch_btn.rect().bottomLeft()))
+        popup = self._action_popup()
+        popup.add_header("Pause automatic sorting")
+        popup.add_action("For 15 minutes", lambda: self._snooze_watching(15 * 60))
+        popup.add_action("For 30 minutes", lambda: self._snooze_watching(30 * 60))
+        popup.add_action("For 1 hour", lambda: self._snooze_watching(60 * 60))
+        popup.add_action("Until tomorrow", lambda: self._snooze_watching(self._seconds_until_tomorrow()))
+        popup.add_action("Until I resume", lambda: self._snooze_watching(0))
+        popup.popup_below(self.toggle_watch_btn, min_width=200)
 
     def _watch_should_run(self) -> bool:
         return bool(self.config.auto_watch) and not self._paused
@@ -1473,24 +1478,11 @@ class DropSortMainWindow(QMainWindow):
             self.config.auto_sort_paused = paused and remember
             self.config.save()
 
-    def _themed_menu(self, parent: Optional[QWidget] = None) -> QMenu:
-        menu = QMenu(parent or self)
-        mpal = menu.palette()
-        mpal.setColor(QPalette.ColorRole.Window, QColor(self.palette.bg_surface))
-        mpal.setColor(QPalette.ColorRole.Base, QColor(self.palette.bg_surface))
-        mpal.setColor(QPalette.ColorRole.WindowText, QColor(self.palette.text_primary))
-        menu.setPalette(mpal)
-        menu.setAutoFillBackground(True)
-        menu.setStyleSheet(
-            f"QMenu {{ background-color: {self.palette.bg_surface}; color: {self.palette.text_primary}; "
-            f"border: 1px solid {self.palette.border}; padding: 5px; }} "
-            f"QMenu::item {{ background-color: {self.palette.bg_surface}; color: {self.palette.text_primary}; "
-            "padding: 7px 20px 7px 14px; border-radius: 6px; } "
-            f"QMenu::item:disabled {{ color: {self.palette.text_secondary}; }} "
-            f"QMenu::item:selected {{ background-color: {self.palette.bg_pill_active}; color: {self.palette.text_pill_active}; }} "
-            f"QMenu::separator {{ height: 1px; background: {self.palette.border}; margin: 5px 8px; }}"
-        )
-        return menu
+    def _action_popup(self) -> FloatingDropdownPopup:
+        """App-styled dropdown for command lists (context menus and button menus)."""
+        popup = FloatingDropdownPopup(self.palette, compact=True, parent=self)
+        self._active_action_popup = popup  # keep alive while open
+        return popup
 
     def _snooze_watching(self, seconds: int) -> None:
         self._set_paused(True, remember=seconds <= 0)
@@ -1581,13 +1573,15 @@ class DropSortMainWindow(QMainWindow):
 
         dirs = self.organizer.watch_dirs
         if len(dirs) > 1 and hasattr(self, "open_dl_btn") and self.sender() is self.open_dl_btn:
-            menu = self._themed_menu(self)
+            popup = self._action_popup()
             for p in dirs:
-                act = menu.addAction((p.name or str(p)).replace("&", "&&"))
-                act.setToolTip(str(p))
-                act.triggered.connect(lambda _c=False, path=p: self._open_folder_target(path))
-            pos = self.open_dl_btn.mapToGlobal(QPoint(0, self.open_dl_btn.height() + 4))
-            menu.exec(pos)
+                popup.add_action(
+                    p.name or str(p),
+                    lambda path=p: self._open_folder_target(path),
+                    icon=render_svg_icon(self._folder_icon_name(str(p), p.name), color=self.palette.text_secondary, size=16),
+                    tooltip=str(p),
+                )
+            popup.popup_below(self.open_dl_btn, min_width=200)
             return
 
         target = dirs[0] if dirs else self.organizer.watch_dir
@@ -2446,21 +2440,15 @@ class DropSortMainWindow(QMainWindow):
         if not (0 <= row_idx < len(entries)):
             return
         plan = entries[row_idx].plan
-        menu = QMenu(self)
-        self._style_popup_menu(menu)
-        review_act = menu.addAction("Review / Edit destination…")
-        review_act.triggered.connect(lambda _c=False: self._open_plan_review_dialog(row_idx))
+        popup = self._action_popup()
+        popup.add_action("Review destination…", lambda: self._open_plan_review_dialog(row_idx))
         if plan.status == "conflict":
-            conflict_act = menu.addAction("Resolve conflict…")
-            conflict_act.triggered.connect(lambda _c=False: self._open_conflict_dialog(row_idx))
-        menu.addSeparator()
-        ign_once_act = menu.addAction("Ignore once (skip this scan)")
-        ign_once_act.triggered.connect(lambda _c=False: self._ignore_once_plan(row_idx))
-        ign_24h_act = menu.addAction("Ignore for 24 hours")
-        ign_24h_act.triggered.connect(lambda _c=False: self._ignore_temporarily(plan.source_path.name, hours=24.0))
-        ign_always_act = menu.addAction("Always ignore")
-        ign_always_act.triggered.connect(lambda _c=False: self._ignore_filename(plan.source_path.name))
-        menu.exec(global_pos)
+            popup.add_action("Resolve conflict…", lambda: self._open_conflict_dialog(row_idx))
+        popup.add_header("Ignore")
+        popup.add_action("This time only", lambda: self._ignore_once_plan(row_idx))
+        popup.add_action("For 24 hours", lambda: self._ignore_temporarily(plan.source_path.name, hours=24.0))
+        popup.add_action("Always", lambda: self._ignore_filename(plan.source_path.name))
+        popup.popup_at(global_pos, min_width=220)
 
     def _unignore_filename(self, filename: str) -> None:
         self.config.ignore_filenames = [f for f in self.config.ignore_filenames if f != filename]
@@ -2496,48 +2484,28 @@ class DropSortMainWindow(QMainWindow):
                 seen.add(folder.lower())
         return targets
 
-    def _style_popup_menu(self, menu: QMenu) -> None:
-        menu_pal = menu.palette()
-        menu_pal.setColor(QPalette.ColorRole.Window, QColor(self.palette.bg_surface))
-        menu_pal.setColor(QPalette.ColorRole.Base, QColor(self.palette.bg_surface))
-        menu_pal.setColor(QPalette.ColorRole.WindowText, QColor(self.palette.text_primary))
-        menu.setPalette(menu_pal)
-        menu.setAutoFillBackground(True)
-        menu_qss = (
-            f"QMenu {{ background-color: {self.palette.bg_surface}; color: {self.palette.text_primary}; "
-            f"border: 1px solid {self.palette.border}; padding: 5px; }} "
-            f"QMenu::item {{ background-color: {self.palette.bg_surface}; color: {self.palette.text_primary}; "
-            "padding: 7px 22px 7px 14px; border-radius: 6px; } "
-            f"QMenu::item:selected {{ background-color: {self.palette.bg_pill_active}; color: {self.palette.text_pill_active}; }}"
-        )
-        menu.setStyleSheet(menu_qss)
-
     def _open_move_menu_for_record(self, record_id: int, global_pos: QPoint) -> None:
-        menu = QMenu(self)
-        self._style_popup_menu(menu)
-        menu_pal = menu.palette()
-        menu_qss = menu.styleSheet()
-        for cat_name, sub_list in self._move_targets():
-            safe_cat = cat_name.replace("&", "&&")
-            if sub_list:
-                sub_menu = menu.addMenu(safe_cat)
-                sub_menu.setPalette(menu_pal)
-                sub_menu.setAutoFillBackground(True)
-                sub_menu.setStyleSheet(menu_qss)
-                for sub_name in sub_list:
-                    act = sub_menu.addAction(sub_name.replace("&", "&&"))
-                    act.triggered.connect(
-                        lambda _c=False, c=cat_name, s=sub_name: self._reclassify_record(record_id, c, s)
-                    )
-            else:
-                act = menu.addAction(safe_cat)
-                act.triggered.connect(
-                    lambda _c=False, c=cat_name: self._reclassify_record(record_id, c, None)
-                )
-        menu.addSeparator()
-        trash_act = menu.addAction("Move to Trash…")
-        trash_act.triggered.connect(lambda _c=False: self._trash_organized_record(record_id))
-        menu.exec(global_pos)
+        rec = self.store.get_record(record_id)
+        popup = FloatingDropdownPopup(self.palette, compact=True, parent=self)
+        populate_move_destinations(
+            popup,
+            self._move_targets(),
+            current_category=rec.category if rec else None,
+            current_subcategory=rec.subcategory if rec else None,
+            include_trash=True,
+        )
+
+        def _chosen(_idx: int, data: object) -> None:
+            if not isinstance(data, tuple) or not data:
+                return
+            if data[0] == "trash":
+                self._trash_organized_record(record_id)
+            elif data[0] == "move" and not (rec and data[1] == rec.category and data[2] == rec.subcategory):
+                self._reclassify_record(record_id, data[1], data[2])
+
+        popup.item_selected.connect(_chosen)
+        self._move_popup = popup  # keep alive while open
+        popup.popup_at(global_pos, min_width=240)
 
     def _trash_organized_record(self, record_id: int) -> None:
         rec = self.store.get_record(record_id)
@@ -3371,34 +3339,33 @@ class DropSortMainWindow(QMainWindow):
             return
         target = Path(rec.dest_path if not rec.undone else rec.original_path)
         exists = target.exists()
-        menu = self._themed_menu(self)
-        menu.addAction("File details…").triggered.connect(lambda: self._open_file_details(record_id))
-        menu.addSeparator()
-        open_act = menu.addAction("Open file")
-        open_act.setEnabled(exists)
-        open_act.triggered.connect(lambda: open_file(target))
-        rev_act = menu.addAction("Open folder")
-        rev_act.setEnabled(exists)
-        rev_act.triggered.connect(lambda: reveal_in_file_manager(target))
-        menu.addAction("Copy path").triggered.connect(lambda: self._copy_record_path(record_id))
-        pin_lbl = "Unpin favorite" if getattr(rec, "favorite", False) else "Pin favorite"
-        menu.addAction(pin_lbl).triggered.connect(lambda: self._toggle_favorite_record(record_id))
-        menu.addSeparator()
-        ren_act = menu.addAction("Rename…")
-        ren_act.setEnabled(exists and not rec.undone)
-        ren_act.triggered.connect(lambda: self._rename_organized_record(record_id))
-        chg_act = menu.addAction("Change destination…")
-        chg_act.setEnabled(exists and not rec.undone)
-        chg_act.triggered.connect(lambda: self._open_move_menu_for_record(record_id, global_pos))
-        menu.addAction("Create rule…").triggered.connect(lambda: self._create_rule_for_record(record_id))
-        menu.addAction("Exclude filename").triggered.connect(lambda: self._ignore_filename(rec.filename))
-        undo_act = menu.addAction("Undo movement")
-        undo_act.setEnabled(exists and not rec.undone)
-        undo_act.triggered.connect(lambda: self._undo_move(record_id))
-        if exists and not rec.undone:
-            menu.addSeparator()
-            menu.addAction("Move to Trash…").triggered.connect(lambda: self._trash_organized_record(record_id))
-        menu.exec(global_pos)
+        live = exists and not rec.undone
+        icon = lambda name: render_svg_icon(name, color=self.palette.text_secondary, size=16)  # noqa: E731
+        popup = self._action_popup()
+        popup.add_action("File details…", lambda: self._open_file_details(record_id), icon=icon("preview"))
+        popup.add_separator()
+        popup.add_action("Open file", lambda: open_file(target), enabled=exists, icon=icon("open"))
+        popup.add_action("Show in folder", lambda: reveal_in_file_manager(target), enabled=exists, icon=icon("folder"))
+        popup.add_action("Copy path", lambda: self._copy_record_path(record_id), icon=icon("default"))
+        pin_lbl = "Unpin" if getattr(rec, "favorite", False) else "Pin to favorites"
+        popup.add_action(pin_lbl, lambda: self._toggle_favorite_record(record_id), icon=icon("latest"))
+        popup.add_separator()
+        popup.add_action("Rename…", lambda: self._rename_organized_record(record_id), enabled=live, icon=icon("rules"))
+        popup.add_action(
+            "Move to…", lambda: self._open_move_menu_for_record(record_id, global_pos), enabled=live, icon=icon("layers")
+        )
+        popup.add_action("Create rule…", lambda: self._create_rule_for_record(record_id), icon=icon("settings"))
+        popup.add_action("Never move this file", lambda: self._ignore_filename(rec.filename), icon=icon("pause"))
+        popup.add_action("Undo move", lambda: self._undo_move(record_id), enabled=live, icon=icon("undo"))
+        if live:
+            popup.add_separator()
+            popup.add_action(
+                "Move to Trash…",
+                lambda: self._trash_organized_record(record_id),
+                destructive=True,
+                icon=render_svg_icon("trash", color=popup._danger_color(), size=16),
+            )
+        popup.popup_at(global_pos, min_width=230)
 
     # ------------------------------------------------------------------ Needs Attention
     def _collect_attention_issues(self) -> List[Dict[str, object]]:
@@ -3731,27 +3698,30 @@ class DropSortMainWindow(QMainWindow):
 
     # ------------------------------------------------------------------ Undo menu & folder reset
     def _on_undo_btn_clicked(self) -> None:
-        menu = self._themed_menu()
+        popup = self._action_popup()
         action = self.store.get_last_action()
         if action:
             if len(action) > 1:
                 label = f"Undo last action  ·  {len(action)} files"
             else:
                 label = f"Undo last action  ·  {self._short_name(action[0].filename)}"
-            menu.addAction(label).triggered.connect(self._undo_last_action)
+            popup.add_action(label, self._undo_last_action)
             if len(action) > 1:
                 last = self.store.get_last_undoable()
                 if last is not None:
-                    menu.addAction(f"Undo last file only  ·  {self._short_name(last.filename)}").triggered.connect(
-                        self._undo_last
-                    )
+                    popup.add_action(f"Undo last file only  ·  {self._short_name(last.filename)}", self._undo_last)
         else:
-            menu.addAction("Nothing to undo").setEnabled(False)
-        menu.addSeparator()
-        reset_menu = menu.addMenu("Reset a folder to how it was")
-        reset_menu.setStyleSheet(menu.styleSheet())
-        self._fill_reset_menu(reset_menu)
-        menu.exec(self.undo_last_btn.mapToGlobal(self.undo_last_btn.rect().bottomLeft()))
+            popup.add_action("Nothing to undo", lambda: None, enabled=False)
+        popup.add_header("Reset a folder to how it was")
+        if not self.config.watch_dirs:
+            popup.add_action("No watched folders", lambda: None, enabled=False)
+        for d in self.config.watch_dirs:
+            folder = Path(d).expanduser()
+            count = len(self.store.get_undoable_records_under(folder))
+            name = folder.name or str(folder)
+            label = f"{name}  ·  {count} file{'' if count == 1 else 's'} sorted" if count else f"{name}  ·  nothing to reset"
+            popup.add_action(label, lambda f=folder: self._reset_folder(f), enabled=count > 0, tooltip=str(folder))
+        popup.popup_below(self.undo_last_btn, min_width=260)
 
     @staticmethod
     def _short_name(name: str, limit: int = 32) -> str:
