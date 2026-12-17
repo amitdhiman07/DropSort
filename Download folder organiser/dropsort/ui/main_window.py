@@ -139,6 +139,7 @@ from dropsort.ui.responsive import Breakpoint, ElidedLabel, FittingLabel, Resize
 from dropsort.ui.widgets import (
     ChipBar,
     ChipButton,
+    CollapsiblePanel,
     populate_move_destinations,
     FloatingDropdownPopup,
     GoogleSearchBar,
@@ -204,6 +205,7 @@ class DropSortMainWindow(QMainWindow):
         self._switches: List[MaterialSwitch] = []
         self._setting_rows: List[SettingRow] = []
         self._combos: List[ModernDropdown] = []
+        self._collapsible_panels: List[CollapsiblePanel] = []
         self._all_plans: List[MovePlan] = []
         self._latest_records: List[MoveRecord] = []
         self._rule_mode = "pdf"
@@ -587,7 +589,7 @@ class DropSortMainWindow(QMainWindow):
 
         self.search_bar = GoogleSearchBar(
             self.palette,
-            f"Search filenames, PDF contents, receipts, or history… ({shortcut_label('find')})",
+            f"Search files, contents, or history… ({shortcut_label('find')})",
         )
         self.search_bar.textChanged.connect(self._on_search_changed)
         top_bar.addWidget(self.search_bar, stretch=1)
@@ -644,6 +646,8 @@ class DropSortMainWindow(QMainWindow):
         self.desk_avatar_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.desk_avatar_btn.setToolTip("Your DropSort avatar — click to customize")
         self.desk_avatar_btn.clicked.connect(lambda: self._switch_page(5))
+        # Sidebar profile_btn is the single clear profile affordance; keep desk_avatar_btn synced off-bar
+        self.desk_avatar_btn.hide()
         hdr.addWidget(self.desk_avatar_btn)
 
         hdr_text = QVBoxLayout()
@@ -732,11 +736,11 @@ class DropSortMainWindow(QMainWindow):
         # Summary Metric Tiles (scoped cleanly to Latest only)
         tiles_row = QHBoxLayout()
         tiles_row.setSpacing(14)
-        self.tile_organized = StatTile("Organized files", "#0B7A4B", self.palette, clickable=True, icon_name="latest")
+        self.tile_organized = StatTile("Organized files", "#0B7A4B", self.palette, clickable=True, icon_name="latest", compact=True)
         self.tile_organized.clicked.connect(lambda: self._switch_page(2))
-        self.tile_pending = StatTile("Pending to sort", "#1680FB", self.palette, clickable=True, icon_name="preview")
+        self.tile_pending = StatTile("Pending to sort", "#1680FB", self.palette, clickable=True, icon_name="preview", compact=True)
         self.tile_pending.clicked.connect(lambda: self._switch_page(1))
-        self.tile_folders = StatTile("Watched folders", "#F24E1E", self.palette, clickable=True, icon_name="folder")
+        self.tile_folders = StatTile("Watched folders", "#F24E1E", self.palette, clickable=True, icon_name="folder", compact=True)
         self.tile_folders.clicked.connect(self._reopen_folder_picker)
         tiles_row.addWidget(self.tile_organized, stretch=1)
         tiles_row.addWidget(self.tile_pending, stretch=1)
@@ -805,7 +809,7 @@ class DropSortMainWindow(QMainWindow):
 
         for text, stretch, width, align in (
             ("File", 3, 0, Qt.AlignmentFlag.AlignLeft),
-            ("Destination (click to change)", 2, 185, Qt.AlignmentFlag.AlignLeft),
+            ("Destination", 2, 185, Qt.AlignmentFlag.AlignLeft),
             ("Size", 0, 64, Qt.AlignmentFlag.AlignRight),
             ("Sorted", 0, 68, Qt.AlignmentFlag.AlignRight),
             ("", 0, 94, Qt.AlignmentFlag.AlignRight),
@@ -951,6 +955,22 @@ class DropSortMainWindow(QMainWindow):
         self.apply_selected_btn.clicked.connect(self._organize_selected_preview)
         top_bar.addWidget(self.apply_selected_btn)
         layout.addLayout(top_bar)
+
+        self.preview_issues_banner = QFrame()
+        self.preview_issues_banner.setObjectName("PreviewIssuesBanner")
+        pib_lay = QHBoxLayout(self.preview_issues_banner)
+        pib_lay.setContentsMargins(14, 10, 14, 10)
+        pib_lay.setSpacing(10)
+        self.preview_issues_lbl = QLabel("")
+        self.preview_issues_lbl.setWordWrap(True)
+        pib_lay.addWidget(self.preview_issues_lbl, stretch=1)
+        self.preview_issues_btn = QPushButton("Resolve issues…")
+        self.preview_issues_btn.setObjectName("OutlinedBtn")
+        self.preview_issues_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.preview_issues_btn.clicked.connect(self._open_needs_attention)
+        pib_lay.addWidget(self.preview_issues_btn)
+        self.preview_issues_banner.hide()
+        layout.addWidget(self.preview_issues_banner)
 
         sheet = QFrame()
         sheet.setObjectName("SurfaceSheet")
@@ -2792,8 +2812,13 @@ class DropSortMainWindow(QMainWindow):
                 row.apply_palette(self.palette)
             for combo in self._combos:
                 combo.apply_palette(self.palette)
+            for panel in getattr(self, "_collapsible_panels", []):
+                panel.apply_palette(self.palette)
+            if hasattr(self, "_settings_adv_nav_toggle"):
+                self._style_settings_adv_nav_toggle()
             if hasattr(self, "more_chips_popup"):
                 self.more_chips_popup.apply_palette(self.palette)
+            self._style_preview_issues_banner()
             self.root_stack.set_transition_bg(self.palette.bg_canvas)
             self.pages.set_transition_bg(self.palette.bg_canvas)
             if self._mac_chrome_applied and get_os_name() == "macos":
@@ -2932,6 +2957,14 @@ class DropSortMainWindow(QMainWindow):
             self._refresh_analytics()
 
         self.pages.setCurrentIndexAnimated(index)
+        # Keep header actions scoped to file-workflow screens to reduce visual noise
+        is_file_page = index in (0, 1, 2)
+        if hasattr(self, "manage_folders_btn"):
+            self.manage_folders_btn.setVisible(is_file_page)
+        if hasattr(self, "open_dl_btn"):
+            self.open_dl_btn.setVisible(is_file_page)
+        if hasattr(self, "fab_btn"):
+            self.fab_btn.setVisible(is_file_page)
         if index == 5 and hasattr(self, "settings_stack"):
             self._switch_settings_section(self.settings_stack.currentIndex())
         titles = [
@@ -4062,18 +4095,38 @@ class DropSortMainWindow(QMainWindow):
             delta_tone="up" if total_sorted > 0 else "neutral",
         )
 
-        pending = len(self._filtered_plans(self._all_plans))
+        scoped_plans = self._filtered_plans(self._all_plans)
+        pending = len(scoped_plans)
         issues = self._collect_attention_issues()
-        issue_cnt = sum(1 for i in issues if i.get("kind") in ("error", "review", "folder"))
-        pending_sub = (
-            f"{issue_cnt} need attention"
-            if issue_cnt > 0
-            else ("Ready to review" if pending > 0 else "All tidy")
-        )
+        actionable_issues = [i for i in issues if i.get("kind") in ("error", "review", "folder")]
+        plan_issue_reasons: List[str] = []
+        for pl in scoped_plans:
+            if pl.status == "conflict" and not pl.approved:
+                plan_issue_reasons.append(f"Conflict: {pl.dest_path.name} already exists")
+            elif pl.status == "needs_review" and not pl.approved:
+                plan_issue_reasons.append(f"Needs review: {pl.source_path.name} ({pl.classification.reason})")
+            elif pl.is_exact_duplicate:
+                plan_issue_reasons.append(f"Duplicate: {pl.source_path.name} already sorted")
+
+        issue_cnt = len(actionable_issues) + len(plan_issue_reasons)
+        if actionable_issues:
+            first = actionable_issues[0]
+            detail_txt = str(first.get("detail") or "").strip()
+            title_txt = str(first.get("title") or "").strip()
+            # Keep tile subtitle focused on the concrete reason (delta_pill already shows issue count)
+            pending_sub = detail_txt or title_txt
+        elif plan_issue_reasons:
+            pending_sub = plan_issue_reasons[0]
+        else:
+            pending_sub = "Ready to review" if pending > 0 else "All tidy"
+
+        tip_lines = [f"• {i['title']} — {i['detail']}" for i in actionable_issues[:4]]
+        tip_lines.extend(f"• {r}" for r in plan_issue_reasons[: max(0, 4 - len(tip_lines))])
+        self.tile_pending.setToolTip("\n".join(tip_lines) if tip_lines else "Click to preview pending files")
         self.tile_pending.set_data(
             pending,
             pending_sub,
-            delta_text=f"! {issue_cnt} issues" if issue_cnt > 0 else (f"▼ {pending} queued" if pending > 0 else "✓ Clear"),
+            delta_text=f"! {issue_cnt} {'issue' if issue_cnt == 1 else 'issues'}" if issue_cnt > 0 else (f"▼ {pending} queued" if pending > 0 else "✓ Clear"),
             delta_tone="down" if (pending > 0 or issue_cnt > 0) else "up",
         )
 
@@ -4465,9 +4518,52 @@ class DropSortMainWindow(QMainWindow):
         self.history_list_view.set_entries(entries)
         self.history_body_stack.setCurrentIndex(0)
 
+    def _style_preview_issues_banner(self) -> None:
+        if not hasattr(self, "preview_issues_banner"):
+            return
+        dark = self.palette.name == "dark"
+        bg = "#2A1F18" if dark else "#FFF7ED"
+        border = "#7C3D12" if dark else "#FED7AA"
+        fg = "#FDBA74" if dark else "#9A3412"
+        self.preview_issues_banner.setStyleSheet(
+            f"QFrame#PreviewIssuesBanner {{ background-color: {bg}; border: 1px solid {border}; border-radius: 10px; }}"
+        )
+        self.preview_issues_lbl.setStyleSheet(
+            f"color: {fg}; font-size: 12.5px; font-weight: 500; background: transparent; border: none;"
+        )
+
+    def _sync_preview_issues_banner(self, scoped_plans: List[MovePlan]) -> List[str]:
+        issues = [
+            i for i in self._collect_attention_issues()
+            if i.get("kind") in ("error", "review", "folder")
+        ]
+        lines = [f"{i['title']} — {i['detail']}" for i in issues]
+        for pl in scoped_plans:
+            if pl.status == "conflict" and not pl.approved:
+                existing_name = Path(pl.conflict_existing_path).name if pl.conflict_existing_path else pl.dest_path.name
+                lines.append(f"Conflict: {pl.source_path.name} — '{existing_name}' already exists in destination")
+            elif pl.status == "needs_review" and not pl.approved:
+                lines.append(f"Needs review: {pl.source_path.name} — {pl.classification.reason}")
+            elif pl.is_exact_duplicate:
+                lines.append(f"Duplicate: {pl.source_path.name} — exact match already in destination")
+
+        if hasattr(self, "preview_issues_banner"):
+            if lines:
+                preview_lines = lines[:3]
+                extra = f" (+{len(lines) - 3} more)" if len(lines) > 3 else ""
+                header = f"{len(lines)} issue{'s' if len(lines) != 1 else ''} needing attention:\n"
+                self.preview_issues_lbl.setText(header + "\n".join(f"• {ln}" for ln in preview_lines) + extra)
+                self.preview_issues_btn.setVisible(bool(issues))
+                self._style_preview_issues_banner()
+                self.preview_issues_banner.show()
+            else:
+                self.preview_issues_banner.hide()
+        return lines
+
     def _render_dry_run_plans(self, plans: List[MovePlan]) -> None:
         self._preview_dirty = False
         scoped = self._filtered_plans(plans)
+        issue_lines = self._sync_preview_issues_banner(scoped)
         if self._ai_reorg_folder is not None:
             scope_label = f"AI plan: {self._ai_reorg_folder.name}"
         elif self._active_folder == "All":
@@ -4480,7 +4576,13 @@ class DropSortMainWindow(QMainWindow):
             else f"{count} pending {'file' if count == 1 else 'files'} in {scope_label}"
         )
         if not scoped:
-            self.preview_empty_lbl.setText(f"No pending files in {scope_label} — everything is clean.")
+            if issue_lines:
+                self.preview_empty_lbl.setText(
+                    f"No auto-ready files in {scope_label}, but {len(issue_lines)} item(s) have issues:\n"
+                    + "\n".join(f"• {ln}" for ln in issue_lines[:4])
+                )
+            else:
+                self.preview_empty_lbl.setText(f"No pending files in {scope_label} — everything is clean.")
             self.preview_list_view.set_plans([])
             self.preview_body_stack.setCurrentIndex(1)
         else:
@@ -4644,6 +4746,8 @@ class DropSortMainWindow(QMainWindow):
 
     def _test_filename_rule(self, text: str) -> None:
         clean = (text or "").strip()
+        if clean and hasattr(self, "rule_quick_test_panel") and not self.rule_quick_test_panel.is_expanded():
+            self.rule_quick_test_panel.set_expanded(True)
         if not clean:
             self.pdf_test_label.setText(
                 "Type a filename above or choose a PDF to inspect its exact destination folder."
@@ -5030,10 +5134,34 @@ class DropSortMainWindow(QMainWindow):
         else:
             ConfirmDialog.notify(self, self.palette, "Ollama Blocked or Unreachable", msg, tone="warning")
 
+    def _style_settings_adv_nav_toggle(self) -> None:
+        btn = getattr(self, "_settings_adv_nav_toggle", None)
+        if btn is None:
+            return
+        expanded = bool(getattr(self, "_settings_adv_nav_expanded", False))
+        arrow = "▾" if expanded else "▸"
+        btn.setText(f"{arrow}  Advanced")
+        btn.setStyleSheet(
+            f"QPushButton {{ background: transparent; border: none; text-align: left; "
+            f"padding: 7px 10px; font-size: 11.5px; font-weight: 700; letter-spacing: 0.4px; "
+            f"color: {self.palette.text_muted}; }}"
+            f"QPushButton:hover {{ color: {self.palette.text_primary}; }}"
+        )
+
+    def _set_settings_advanced_nav_expanded(self, expanded: bool, user_triggered: bool = False) -> None:
+        self._settings_adv_nav_expanded = bool(expanded)
+        if user_triggered:
+            self._settings_adv_user_toggled = True
+        if hasattr(self, "_settings_adv_nav_container"):
+            self._settings_adv_nav_container.setVisible(self._settings_adv_nav_expanded)
+        self._style_settings_adv_nav_toggle()
+
     def _switch_settings_section(self, idx: int) -> None:
         if not hasattr(self, "settings_stack"):
             return
         safe_idx = max(0, min(self.settings_stack.count() - 1, int(idx)))
+        if safe_idx in getattr(self, "_settings_adv_indices", ()) and hasattr(self, "_settings_adv_nav_container"):
+            self._set_settings_advanced_nav_expanded(True)
         self.settings_stack.setCurrentIndex(safe_idx)
         for i, btn in enumerate(getattr(self, "settings_nav_buttons", [])):
             btn.setProperty("active", "true" if i == safe_idx else "false")
@@ -5067,6 +5195,29 @@ class DropSortMainWindow(QMainWindow):
                     total_matches += 1
             if not q or sec_hits > 0:
                 matching_sections.append(sec_idx)
+
+        for sec_idx, panel_entries in getattr(self, "_settings_collapsible_map", {}).items():
+            for panel, panel_rows in panel_entries:
+                if not q:
+                    panel.setVisible(True)
+                    if getattr(panel, "_auto_opened_by_search", False):
+                        panel.set_expanded(False)
+                        panel._auto_opened_by_search = False
+                else:
+                    p_hits = sum(1 for _r, kw in panel_rows if q in kw)
+                    panel.setVisible(p_hits > 0)
+                    if p_hits > 0 and not panel.is_expanded():
+                        panel._auto_opened_by_search = True
+                        panel.set_expanded(True)
+
+        adv_indices = set(getattr(self, "_settings_adv_indices", ()))
+        if hasattr(self, "_settings_adv_nav_container"):
+            if q and any(s in adv_indices for s in matching_sections):
+                self._set_settings_advanced_nav_expanded(True)
+            elif not q and not getattr(self, "_settings_adv_user_toggled", False):
+                cur_idx = self.settings_stack.currentIndex() if hasattr(self, "settings_stack") else 0
+                self._set_settings_advanced_nav_expanded(cur_idx in adv_indices)
+
         for i, btn in enumerate(getattr(self, "settings_nav_buttons", [])):
             if not q:
                 btn.setEnabled(True)

@@ -34,7 +34,7 @@ from dropsort.reports import (
 )
 from dropsort.storage import MoveRecord
 from dropsort.ui.theme import Palette, category_color
-from dropsort.ui.widgets import ChipBar, ChipButton, ModernDropdown, StatTile, format_bytes
+from dropsort.ui.widgets import ChipBar, ChipButton, CollapsiblePanel, ModernDropdown, StatTile, format_bytes
 
 _COLOR_BLUE = "#1684E8"
 _COLOR_TEAL = "#188B83"
@@ -1138,24 +1138,35 @@ class AnalyticsPage(QWidget):
             rcl.addWidget(QLabel("Report title"))
             rcl.addWidget(self.report_title_input)
 
+            self.rep_sections_panel = CollapsiblePanel(
+                "Customize included sections",
+                self.palette,
+                subtitle="5 sections + privacy toggle",
+                expanded=False,
+            )
+            sec_chk_lay = QVBoxLayout()
+            sec_chk_lay.setContentsMargins(14, 4, 14, 10)
+            sec_chk_lay.setSpacing(6)
             self.section_checks: Dict[str, QCheckBox] = {}
             for skey, slbl in (
                 ("summary", "Executive summary"),
                 ("storage", "Storage and file categories"),
                 ("automation", "Automation & rule performance"),
-                ("classification", "Classification, AI & OCR"),
+                ("classification", "Classification, AI & reading"),
                 ("recovery", "Undo and recovery"),
             ):
                 chk = QCheckBox(slbl)
                 chk.setChecked(True)
                 chk.toggled.connect(lambda _v: self._refresh_report_preview())
-                rcl.addWidget(chk)
+                sec_chk_lay.addWidget(chk)
                 self.section_checks[skey] = chk
 
             self.include_paths_chk = QCheckBox("Include filenames and full paths (off by default for privacy)")
             self.include_paths_chk.setChecked(False)
             self.include_paths_chk.toggled.connect(lambda _v: self._refresh_report_preview())
-            rcl.addWidget(self.include_paths_chk)
+            sec_chk_lay.addWidget(self.include_paths_chk)
+            self.rep_sections_panel.content_layout.addLayout(sec_chk_lay)
+            rcl.addWidget(self.rep_sections_panel)
 
             fmt_row = QHBoxLayout()
             self.fmt_btns: Dict[str, QPushButton] = {}
@@ -1276,6 +1287,8 @@ class AnalyticsPage(QWidget):
     def apply_palette(self, palette: Palette) -> None:
         if hasattr(self, "tab_chip_bar"):
             self.tab_chip_bar.apply_palette(palette)
+        if hasattr(self, "rep_sections_panel"):
+            self.rep_sections_panel.apply_palette(palette)
         self.palette = palette
         for tile in (
             self.kpi_total, self.kpi_size, self.kpi_top, self.kpi_conf,

@@ -608,9 +608,11 @@ class StatTile(QFrame):
         palette: Palette,
         clickable: bool = False,
         icon_name: str = "",
+        compact: bool = False,
     ) -> None:
         super().__init__()
         self._clickable = clickable
+        self._compact = bool(compact)
         self._palette = palette
         self._accent = accent_dot
         self._icon_name = icon_name or self._infer_icon(title)
@@ -619,7 +621,7 @@ class StatTile(QFrame):
         self._doc_count = 2
         self._hover_t = 0.0
         self.setObjectName("StatTile")
-        self.setFixedHeight(156)
+        self.setFixedHeight(118 if self._compact else 156)
         self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
         if clickable:
             self.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -630,8 +632,12 @@ class StatTile(QFrame):
         self._hover_anim.valueChanged.connect(self._on_hover_tick)
 
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(18, 38, 18, 14)
-        lay.setSpacing(6)
+        if self._compact:
+            lay.setContentsMargins(16, 28, 16, 10)
+            lay.setSpacing(3)
+        else:
+            lay.setContentsMargins(18, 38, 18, 14)
+            lay.setSpacing(6)
 
         top = QHBoxLayout()
         top.setSpacing(8)
@@ -763,8 +769,9 @@ class StatTile(QFrame):
         self._title.setStyleSheet(
             "color: rgba(255, 255, 255, 0.92); font-size: 12.5px; font-weight: 600; background: transparent;"
         )
+        cnt_px = 20 if self._compact else 23
         self.count_lbl.setStyleSheet(
-            "color: #FFFFFF; font-size: 23px; font-weight: 700; letter-spacing: -0.6px; background: transparent;"
+            f"color: #FFFFFF; font-size: {cnt_px}px; font-weight: 700; letter-spacing: -0.6px; background: transparent;"
         )
         self.sub_lbl.setStyleSheet(
             "color: rgba(255, 255, 255, 0.86); font-size: 11.5px; font-weight: 500; background: transparent;"
@@ -800,8 +807,8 @@ class StatTile(QFrame):
             color_t=1.0,
             hover_t=self._hover_t,
             dark=self._palette.name == "dark",
-            tab_h=12.0,
-            pocket_gap=18.0,
+            tab_h=10.0 if self._compact else 12.0,
+            pocket_gap=14.0 if self._compact else 18.0,
             radius=15.0,
         )
         p.end()
@@ -2935,3 +2942,73 @@ class ChipBar(QWidget):
     def _on_more_selected(self, _idx: int, data: Any) -> None:
         if isinstance(data, int) and 0 <= data < len(self._chips):
             self._chips[data].click()
+
+
+class CollapsiblePanel(QFrame):
+    """Progressive-disclosure card that keeps secondary/power-user controls tucked away cleanly."""
+
+    toggled = Signal(bool)
+
+    def __init__(
+        self,
+        title: str,
+        palette: Palette,
+        subtitle: str = "",
+        expanded: bool = False,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self._title = title
+        self._subtitle = subtitle
+        self._palette = palette
+        self._expanded = bool(expanded)
+        self.setObjectName("SurfaceSheet")
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        self.toggle_btn = QPushButton()
+        self.toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.toggle_btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self.toggle_btn.clicked.connect(self.toggle)
+        outer.addWidget(self.toggle_btn)
+
+        self.content_widget = QWidget()
+        self.content_layout = QVBoxLayout(self.content_widget)
+        self.content_layout.setContentsMargins(0, 0, 0, 0)
+        self.content_layout.setSpacing(0)
+        self.content_widget.setVisible(self._expanded)
+        outer.addWidget(self.content_widget)
+
+        self._sync_header()
+        self.apply_palette(palette)
+
+    def _sync_header(self) -> None:
+        arrow = "▾" if self._expanded else "▸"
+        sub = f"   ·   {self._subtitle}" if self._subtitle else ""
+        self.toggle_btn.setText(f"{arrow}  {self._title}{sub}")
+
+    def is_expanded(self) -> bool:
+        return self._expanded
+
+    def set_expanded(self, expanded: bool) -> None:
+        val = bool(expanded)
+        if val == self._expanded:
+            return
+        self._expanded = val
+        self.content_widget.setVisible(val)
+        self._sync_header()
+        self.toggled.emit(val)
+
+    def toggle(self) -> None:
+        self.set_expanded(not self._expanded)
+
+    def apply_palette(self, palette: Palette) -> None:
+        self._palette = palette
+        self.toggle_btn.setStyleSheet(
+            f"QPushButton {{ background: transparent; border: none; text-align: left; "
+            f"padding: 11px 16px; font-size: 12.5px; font-weight: 600; color: {palette.text_secondary}; }}"
+            f"QPushButton:hover {{ color: {palette.text_primary}; background-color: {palette.bg_hover}; "
+            f"border-radius: 10px; }}"
+        )

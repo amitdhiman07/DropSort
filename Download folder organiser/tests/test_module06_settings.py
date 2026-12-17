@@ -325,7 +325,14 @@ def test_macos_dock_reopen_and_windows_ui_hotpath_optimizations(tmp_path: Path) 
         _apply_dialog_card_shadow(sample_card)
     assert sample_card.graphicsEffect() is None
 
-    cfg = DropSortConfig(watch_dirs=[str(dl)], onboarding_completed=True, privacy_consent_accepted=True)
+    cfg = DropSortConfig(
+        watch_dirs=[str(dl)],
+        onboarding_completed=True,
+        privacy_consent_accepted=True,
+        auto_watch=False,
+        start_at_login=False,
+        auto_check_updates=False,
+    )
     store = HistoryStore(tmp_path / "opt_history.db")
     cfg_path = tmp_path / "opt_config.json"
     with patch.object(DropSortConfig, "load", return_value=cfg), patch.object(
@@ -358,6 +365,90 @@ def test_macos_dock_reopen_and_windows_ui_hotpath_optimizations(tmp_path: Path) 
             win._set_latest_view_mode("table")
             assert spy_tbl.call_count == 1
             assert win._latest_table_dirty is False
+
+        # Cognitive-load reductions: contextual header, compact StatTiles, collapsible Settings & Rule test
+        win._switch_page(0)
+        app.processEvents()
+        assert win.desk_avatar_btn.isHidden() and not win.desk_avatar_btn.icon().isNull()
+        assert win.tile_organized.height() == 118
+        assert win.manage_folders_btn.isVisible() and win.fab_btn.isVisible()
+
+        win._switch_page(5)
+        app.processEvents()
+        assert not win.manage_folders_btn.isVisible()
+        assert not win.fab_btn.isVisible()
+        assert not win._settings_adv_nav_container.isVisible()
+        win.settings_search_input.setText("screenshots folder")
+        app.processEvents()
+        assert win.settings_stack.currentIndex() == 3
+        assert any(p.is_expanded() for p, _ in win._settings_collapsible_map[3])
+        win.settings_search_input.clear()
+        app.processEvents()
+        assert not any(p.is_expanded() for p, _ in win._settings_collapsible_map[3])
+
+        win._switch_page(4)
+        win._switch_rules_section(1)
+        assert not win.rule_quick_test_panel.is_expanded()
+        win.rule_test_filename_input.setText("report.pdf")
+        assert win.rule_quick_test_panel.is_expanded()
+
+        # Drain startup background scan so its signal cannot overwrite our synthetic conflict fixture
+        app.processEvents()
+        if win._scan_worker and win._scan_worker.isRunning():
+            win._scan_worker.wait(5000)
+        app.processEvents()
+
+        # Pending KPI tile & Preview page show exact issue reasons (conflict, review hold, move failure)
+        from dropsort.classifier import ClassificationResult
+        from dropsort.organizer import MovePlan, ReviewItem
+
+        conflict_src = dl / "dup_report.pdf"
+        conflict_src.write_bytes(b"pdf")
+        conflict_dst_dir = dl / "PDFs"
+        conflict_dst_dir.mkdir()
+        conflict_dst = conflict_dst_dir / "dup_report.pdf"
+        conflict_dst.write_bytes(b"other")
+
+        conflict_plan = MovePlan(
+            source_path=conflict_src,
+            dest_path=conflict_dst,
+            classification=ClassificationResult(
+                category="PDFs",
+                subcategory="",
+                relative_folder=Path("PDFs"),
+                method="pdf-rules",
+                confidence=0.9,
+                reason="PDF document",
+            ),
+            file_size=3,
+            mtime=1.0,
+            status="conflict",
+            conflict_existing_path=str(conflict_dst),
+        )
+        win.organizer.last_error_paths = [(dl / "locked_tax.pdf", "File is locked by another process")]
+        win.organizer.last_review_items = [
+            ReviewItem(source_path=dl / ".env.local", action="protect", reason="Protected secrets file")
+        ]
+        win._all_plans = [conflict_plan]
+        win._update_summary_tiles()
+        assert "File is locked" in (win.tile_pending.sub_lbl.toolTip() or win.tile_pending.sub_lbl.text())
+        assert "locked_tax.pdf" in win.tile_pending.toolTip()
+        assert "Protected secrets file" in win.tile_pending.toolTip()
+
+        win._switch_page(1)
+        win._render_dry_run_plans([conflict_plan])
+        app.processEvents()
+        assert win.preview_issues_banner.isVisible()
+        assert "File is locked by another process" in win.preview_issues_lbl.text()
+        assert "Protected secrets file" in win.preview_issues_lbl.text()
+        entry0 = win.preview_list_view.model_ref.entries[0]
+        assert entry0.issue_tone == "error"
+        assert "already exists in destination" in entry0.issue_reason
+        assert "already exists in destination" in entry0.detail_text
+
+        # Even with 0 movable plans, held/error issues explain why on Pending empty state
+        win._render_dry_run_plans([])
+        assert "Protected secrets file" in win.preview_empty_lbl.text()
 
         win._quitting = True
         win.close()

@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (
 )
 
 from dropsort.rules_engine import BUILTIN_RULE_TEMPLATES
-from dropsort.ui.widgets import ChipBar, ChipButton, StatTile
+from dropsort.ui.widgets import ChipBar, ChipButton, CollapsiblePanel, StatTile
 
 if TYPE_CHECKING:
     from dropsort.ui.main_window import DropSortMainWindow
@@ -62,10 +62,10 @@ def build_rules_page(win: DropSortMainWindow) -> QWidget:
 
     kpi_row = QHBoxLayout()
     kpi_row.setSpacing(12)
-    win.rule_kpi_total = StatTile("Total rules", "#1684E8", win.palette, icon_name="rules")
-    win.rule_kpi_active = StatTile("Active rules", "#16805B", win.palette, icon_name="latest")
-    win.rule_kpi_conflicts = StatTile("Conflicts", "#D3A040", win.palette, icon_name="analytics")
-    win.rule_kpi_suggestions = StatTile("Suggestions", "#7867DD", win.palette, icon_name="layers")
+    win.rule_kpi_total = StatTile("Total rules", "#1684E8", win.palette, icon_name="rules", compact=True)
+    win.rule_kpi_active = StatTile("Active rules", "#16805B", win.palette, icon_name="latest", compact=True)
+    win.rule_kpi_conflicts = StatTile("Conflicts", "#D3A040", win.palette, icon_name="analytics", compact=True)
+    win.rule_kpi_suggestions = StatTile("Suggestions", "#7867DD", win.palette, icon_name="layers", compact=True)
     for t in (win.rule_kpi_total, win.rule_kpi_active, win.rule_kpi_conflicts, win.rule_kpi_suggestions):
         kpi_row.addWidget(t, stretch=1)
     ta_lay.addLayout(kpi_row)
@@ -194,15 +194,20 @@ def build_rules_page(win: DropSortMainWindow) -> QWidget:
     save_row.addWidget(save_rules_btn)
     r_lay.addLayout(save_row)
 
-    # Embedded quick tester panel kept right here for backward UI & test compatibility
-    test_box = QFrame()
-    test_box.setObjectName("SubPanel")
-    t_lay = QVBoxLayout(test_box)
-    t_lay.setContentsMargins(16, 14, 16, 14)
+    # Embedded quick tester panel collapsed by default so Tab 1 focuses on editing rules
+    win.rule_quick_test_panel = CollapsiblePanel(
+        "Quick filename & PDF test",
+        win.palette,
+        subtitle="Test where one file goes",
+        expanded=False,
+    )
+    win._collapsible_panels.append(win.rule_quick_test_panel)
+    t_lay = QVBoxLayout()
+    t_lay.setContentsMargins(16, 4, 16, 14)
     t_lay.setSpacing(8)
     t_top = QHBoxLayout()
-    t_title = QLabel("Quick filename & PDF test (dry-run)")
-    t_title.setStyleSheet("font-size: 13.5px; font-weight: 600; background: transparent;")
+    t_title = QLabel("Try a filename or pick a PDF")
+    t_title.setStyleSheet("font-size: 12.5px; font-weight: 600; background: transparent;")
     t_top.addWidget(t_title)
     t_top.addStretch()
     test_pdf_btn = QPushButton("Choose PDF...")
@@ -220,11 +225,12 @@ def build_rules_page(win: DropSortMainWindow) -> QWidget:
     win.rule_test_filename_input.textChanged.connect(win._test_filename_rule)
     t_lay.addWidget(win.rule_test_filename_input)
 
-    win.pdf_test_label = QLabel("Type a filename above or choose a PDF to inspect its exact destination folder.")
+    win.pdf_test_label = QLabel("Type a filename above or choose a PDF to inspect its destination folder.")
     win.pdf_test_label.setObjectName("SectionSub")
     win.pdf_test_label.setWordWrap(True)
     t_lay.addWidget(win.pdf_test_label)
-    r_lay.addWidget(test_box)
+    win.rule_quick_test_panel.content_layout.addLayout(t_lay)
+    r_lay.addWidget(win.rule_quick_test_panel)
     r_lay.addStretch()
     split.addWidget(right_col, stretch=1)
     win.rules_stack.addWidget(tab_cat)

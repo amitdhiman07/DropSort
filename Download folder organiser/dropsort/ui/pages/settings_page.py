@@ -21,7 +21,7 @@ from dropsort import __app_name__, __creators__, __version__
 from dropsort.extension_registry import get_extension_registry
 from dropsort.ui.avatars import AVATAR_SPECS, render_cartoon_avatar_icon
 from dropsort.ui.shortcuts import SHORTCUT_DESCRIPTIONS, shortcut_label, shortcuts_summary
-from dropsort.ui.widgets import HintBadgeButton, MaterialSwitch, SettingRow
+from dropsort.ui.widgets import CollapsiblePanel, HintBadgeButton, MaterialSwitch, SettingRow
 
 if TYPE_CHECKING:
     from dropsort.ui.main_window import DropSortMainWindow
@@ -43,7 +43,12 @@ SETTINGS_SECTION_SPECS: List[Tuple[str, str, str]] = [
 ]
 
 
-def _build_section_scroll(rows: List[SettingRow], extra_widgets: List[QWidget] | None = None) -> QWidget:
+def _build_section_scroll(
+    rows: List[SettingRow],
+    extra_widgets: List[QWidget] | None = None,
+    advanced_rows: List[SettingRow] | None = None,
+    advanced_panel: CollapsiblePanel | None = None,
+) -> QWidget:
     scroll = QScrollArea()
     scroll.setWidgetResizable(True)
     scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -64,6 +69,12 @@ def _build_section_scroll(rows: List[SettingRow], extra_widgets: List[QWidget] |
         for row in rows:
             s_lay.addWidget(row)
         lay.addWidget(sheet)
+
+    if advanced_panel is not None and advanced_rows:
+        for i, row in enumerate(advanced_rows):
+            row.setProperty("is_last", i == len(advanced_rows) - 1)
+            advanced_panel.content_layout.addWidget(row)
+        lay.addWidget(advanced_panel)
 
     for w in extra_widgets or []:
         lay.addWidget(w)
@@ -140,8 +151,30 @@ def build_settings_page(win: DropSortMainWindow) -> QWidget:
     win.settings_nav_buttons = []
     win.settings_stack = QStackedWidget()
     win._settings_section_rows: Dict[int, List[Tuple[SettingRow, str]]] = {}
+    win._settings_collapsible_map: Dict[int, List[Tuple[CollapsiblePanel, List[Tuple[SettingRow, str]]]]] = {}
+    win._settings_adv_indices = (7, 8, 9, 10)
+    win._settings_adv_nav_expanded = False
+    win._settings_adv_user_toggled = False
+
+    win._settings_adv_nav_toggle = QPushButton("▸  Advanced")
+    win._settings_adv_nav_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
+    win._settings_adv_nav_toggle.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+    win._settings_adv_nav_toggle.clicked.connect(
+        lambda: win._set_settings_advanced_nav_expanded(
+            not getattr(win, "_settings_adv_nav_expanded", False), user_triggered=True
+        )
+    )
+    win._settings_adv_nav_container = QWidget()
+    adv_nav_lay = QVBoxLayout(win._settings_adv_nav_container)
+    adv_nav_lay.setContentsMargins(0, 0, 0, 0)
+    adv_nav_lay.setSpacing(4)
+    win._settings_adv_nav_container.setVisible(False)
 
     for idx, (_key, title, _kw) in enumerate(SETTINGS_SECTION_SPECS):
+        if idx == 7:
+            nav_lay.addSpacing(6)
+            nav_lay.addWidget(win._settings_adv_nav_toggle)
+            nav_lay.addWidget(win._settings_adv_nav_container)
         btn = QPushButton(title.replace("&", "&&"))  # "&" is a mnemonic marker in Qt
         btn.setObjectName("SubTabBtn")
         btn.setToolTip(title)
@@ -151,8 +184,12 @@ def build_settings_page(win: DropSortMainWindow) -> QWidget:
         btn.setProperty("active", "false")
         btn.setAccessibleName(title)
         btn.clicked.connect(lambda _c=False, i=idx: win._switch_settings_section(i))
-        nav_lay.addWidget(btn)
+        if idx in win._settings_adv_indices:
+            adv_nav_lay.addWidget(btn)
+        else:
+            nav_lay.addWidget(btn)
         win.settings_nav_buttons.append(btn)
+    win._style_settings_adv_nav_toggle()
     nav_lay.addStretch()
     split.addWidget(nav_panel)
 
@@ -327,6 +364,7 @@ def build_settings_page(win: DropSortMainWindow) -> QWidget:
     # 3. ORGANIZATION
     # =========================================================================
     sec3_rows: List[SettingRow] = []
+    sec3_adv_rows: List[SettingRow] = []
     win.org_mode_combo = win._make_combo()
     win.org_mode_combo.setFixedWidth(250)
     win.org_mode_combo.addItem("Smart review (recommended)", "smart_review")
@@ -335,10 +373,10 @@ def build_settings_page(win: DropSortMainWindow) -> QWidget:
     om_idx = win.org_mode_combo.findData(getattr(win.config, "organization_mode", "smart_review"))
     if om_idx >= 0:
         win.org_mode_combo.setCurrentIndex(om_idx)
-    _add_row(3, sec3_rows, "Sorting mode", "Sort everything automatically, hold files for review when DropSort is unsure, or approve every move yourself.", win.org_mode_combo, "smart review automatic manual")
+    _add_row(3, sec3_rows, "Sorting mode", "Auto-sort confident matches, hold unsure ones for review, or ask every time.", win.org_mode_combo, "smart review automatic manual")
 
     win.sw_nested_category_folders = MaterialSwitch(win.config.nested_category_folders, win.palette)
-    _add_row(3, sec3_rows, "Use subfolders", "Sort into subfolders within each category, for example Documents/Spreadsheets or Images/RAW.", win.sw_nested_category_folders, "subfolders taxonomy nested")
+    _add_row(3, sec3_rows, "Use subfolders", "Sort files into topic subfolders like Documents/Spreadsheets.", win.sw_nested_category_folders, "subfolders taxonomy nested")
 
     win.dup_combo = win._make_combo()
     win.dup_combo.setFixedWidth(232)
@@ -347,7 +385,7 @@ def build_settings_page(win: DropSortMainWindow) -> QWidget:
     idx = win.dup_combo.findData(win.config.duplicate_policy)
     if idx >= 0:
         win.dup_combo.setCurrentIndex(idx)
-    _add_row(3, sec3_rows, "When a file already exists", "What to do when the destination already has a file with the same name.", win.dup_combo, "duplicate collision sha256")
+    _add_row(3, sec3_rows, "When a file already exists", "Choose whether duplicates are numbered or skipped.", win.dup_combo, "duplicate collision sha256")
 
     win.browser_link_combo = win._make_combo()
     win.browser_link_combo.setFixedWidth(160)
@@ -359,13 +397,12 @@ def build_settings_page(win: DropSortMainWindow) -> QWidget:
     win.browser_link_combo.setCurrentIndex(bl_idx if bl_idx >= 0 else 0)
     _add_row(
         3, sec3_rows, "Keep browser downloads openable",
-        "After sorting a new download, leave a hidden link where your browser saved it, so Open in "
-        "Chrome, Safari, Edge, or Firefox still finds the file. 1 hour is recommended; links are then removed automatically.",
+        "Keep recent downloads clickable directly from your browser bar.",
         win.browser_link_combo, "chrome safari edge firefox browser download open link shortcut alias",
     )
 
     win.sw_smart_rename = MaterialSwitch(win.config.smart_pdf_rename, win.palette)
-    _add_row(3, sec3_rows, "Rename generic PDF names", "Rename files like “document(1).pdf” using the title inside the PDF, when it has one.", win.sw_smart_rename, "rename pdf title")
+    _add_row(3, sec3_rows, "Rename generic PDF names", "Use a document's internal title instead of generic names like doc(1).pdf.", win.sw_smart_rename, "rename pdf title")
 
     win.confirm_thresh_combo = win._make_combo()
     win.confirm_thresh_combo.setFixedWidth(232)
@@ -374,7 +411,7 @@ def build_settings_page(win: DropSortMainWindow) -> QWidget:
     ct_idx = win.confirm_thresh_combo.findData(win.config.confirm_large_batch_threshold)
     if ct_idx >= 0:
         win.confirm_thresh_combo.setCurrentIndex(ct_idx)
-    _add_row(3, sec3_rows, "Confirm large batches", "Ask before sorting this many files at once.", win.confirm_thresh_combo, "confirm prompt batch")
+    _add_row(3, sec3_rows, "Confirm large batches", "Ask before sorting many files at once.", win.confirm_thresh_combo, "confirm prompt batch")
 
     win.confirm_large_file_combo = win._make_combo()
     win.confirm_large_file_combo.setFixedWidth(232)
@@ -383,25 +420,25 @@ def build_settings_page(win: DropSortMainWindow) -> QWidget:
     lf_idx = win.confirm_large_file_combo.findData(int(getattr(win.config, "confirm_large_file_mb", 1024)))
     if lf_idx >= 0:
         win.confirm_large_file_combo.setCurrentIndex(lf_idx)
-    _add_row(3, sec3_rows, "Confirm large files", "Ask before moving a single file of this size or larger, such as a disk image or long video.", win.confirm_large_file_combo, "large file iso gigabyte size")
+    _add_row(3, sec3_adv_rows, "Confirm large files", "Ask before moving single oversized files.", win.confirm_large_file_combo, "large file iso gigabyte size")
 
     win.screenshots_dir_input = QLineEdit(win.config.screenshots_folder)
     win.screenshots_dir_input.setFixedSize(210, 32)
-    _add_row(3, sec3_rows, "Screenshots folder", "Name of the folder that screenshots are sorted into.", win.screenshots_dir_input, "screenshots destination")
+    _add_row(3, sec3_adv_rows, "Screenshots folder", "Destination folder name for screenshots.", win.screenshots_dir_input, "screenshots destination")
 
     win.pdfs_dir_input = QLineEdit(win.config.pdfs_folder)
     win.pdfs_dir_input.setFixedSize(210, 32)
-    _add_row(3, sec3_rows, "PDFs folder", "Name of the folder for PDFs. Topic subfolders are created inside it.", win.pdfs_dir_input, "pdfs destination")
+    _add_row(3, sec3_adv_rows, "PDFs folder", "Destination folder name for PDF documents.", win.pdfs_dir_input, "pdfs destination")
 
     win.other_dir_input = QLineEdit(win.config.other_folder)
     win.other_dir_input.setFixedSize(210, 32)
     win.other_dir_input.setPlaceholderText("Leave blank to skip")
-    _add_row(3, sec3_rows, "Folder for other files", "Files DropSort doesn't recognize are moved here. Leave blank to leave them where they are.", win.other_dir_input, "unmatched other")
+    _add_row(3, sec3_adv_rows, "Folder for other files", "Optional folder for unrecognized files.", win.other_dir_input, "unmatched other")
 
     win.ignore_patterns_input = QLineEdit(", ".join(win.config.ignore_filenames))
     win.ignore_patterns_input.setFixedSize(232, 32)
     win.ignore_patterns_input.setPlaceholderText("e.g. *.tmp, *draft*")
-    _add_row(3, sec3_rows, "Never move files named", "Comma-separated names or patterns, such as *.tmp. Matching files are always left in place.", win.ignore_patterns_input, "ignore exclude wildcard")
+    _add_row(3, sec3_adv_rows, "Never move files named", "Comma-separated wildcard patterns left untouched.", win.ignore_patterns_input, "ignore exclude wildcard")
 
     ign_ctrl = QWidget()
     ign_h = QHBoxLayout(ign_ctrl)
@@ -415,12 +452,12 @@ def build_settings_page(win: DropSortMainWindow) -> QWidget:
     clear_ign_btn.clicked.connect(win._clear_ignored_files)
     ign_h.addWidget(win.ignored_lbl)
     ign_h.addWidget(clear_ign_btn)
-    _add_row(3, sec3_rows, "Ignored files", "Files you chose to ignore in Preview. Clear the list to sort them again.", ign_ctrl, "clear ignored")
+    _add_row(3, sec3_adv_rows, "Ignored files", "Clear files you skipped in Preview.", ign_ctrl, "clear ignored")
 
     reg = get_extension_registry()
     pro_enabled = any(win.config.is_category_enabled(cid) for cid in reg.professional_category_ids)
     win.sw_pro_categories = MaterialSwitch(pro_enabled, win.palette)
-    _add_row(3, sec3_rows, "Specialist file types", f"Recognize {len(reg.extensions)} formats in total, adding databases, finance and tax, CAD, 3D models, GIS, virtual disks, scientific data, and backups.", win.sw_pro_categories, "extension database formats")
+    _add_row(3, sec3_adv_rows, "Specialist file types", f"Enable {len(reg.extensions)} formats including design, finance, scientific, and developer files.", win.sw_pro_categories, "extension database formats")
 
     cust_ctrl = QWidget()
     cust_h = QHBoxLayout(cust_ctrl)
@@ -440,10 +477,20 @@ def build_settings_page(win: DropSortMainWindow) -> QWidget:
     cust_h.addWidget(win.custom_ext_input)
     cust_h.addWidget(win.custom_ext_cat_combo)
     cust_h.addWidget(add_ext_btn)
-    _add_row(3, sec3_rows, "Custom file types", "Send any file extension to the category you choose. Extensions already in use are rejected.", cust_ctrl, "custom extension", is_last=True)
+    _add_row(3, sec3_adv_rows, "Custom file types", "Route any custom file extension to a folder.", cust_ctrl, "custom extension", is_last=True)
 
+    sec3_adv_panel = CollapsiblePanel(
+        "Folder names & custom file types",
+        win.palette,
+        subtitle="8 advanced sorting options",
+        expanded=False,
+    )
+    win._collapsible_panels.append(sec3_adv_panel)
+    win._settings_collapsible_map.setdefault(3, []).append(
+        (sec3_adv_panel, win._settings_section_rows[3][-len(sec3_adv_rows):])
+    )
     win._switches.extend([win.sw_nested_category_folders, win.sw_smart_rename, win.sw_pro_categories])
-    win.settings_stack.addWidget(_build_section_scroll(sec3_rows))
+    win.settings_stack.addWidget(_build_section_scroll(sec3_rows, advanced_rows=sec3_adv_rows, advanced_panel=sec3_adv_panel))
 
     # =========================================================================
     # 4. AI & OCR
@@ -453,12 +500,12 @@ def build_settings_page(win: DropSortMainWindow) -> QWidget:
     ass_lay = QHBoxLayout(ai_status_sheet)
     ass_lay.setContentsMargins(16, 12, 16, 12)
     ass_lay.setSpacing(10)
-    win.ai_ocr_live_status_lbl = QLabel("Checking Ollama and Tesseract…")
+    win.ai_ocr_live_status_lbl = QLabel("Checking local AI and text reader…")
     win.ai_ocr_live_status_lbl.setWordWrap(True)
     win.ai_ocr_live_status_lbl.setObjectName("SettingDesc")
     ai_hint_btn = HintBadgeButton(
         "Local AI & Privacy",
-        "Requested vs Available: Ollama & OCR run strictly on this machine unless explicitly authorized.",
+        "AI and text reading stay completely on this computer unless you allow another server.",
         win.palette,
     )
     win._hint_badges.append(ai_hint_btn)
@@ -470,8 +517,24 @@ def build_settings_page(win: DropSortMainWindow) -> QWidget:
     ass_lay.addWidget(ai_probe_btn)
 
     sec4_rows: List[SettingRow] = []
+    sec4_adv_rows: List[SettingRow] = []
     win.sw_ocr = MaterialSwitch(win.config.use_ocr_fallback, win.palette)
-    _add_row(4, sec4_rows, "Read scanned PDFs", "Use Tesseract text recognition (OCR) when a PDF has no selectable text.", win.sw_ocr, "tesseract scanned pdf ocr")
+    _add_row(4, sec4_rows, "Read scanned PDFs", "Extract text from scanned documents and screenshots.", win.sw_ocr, "tesseract scanned pdf ocr")
+
+    win.sw_ollama = MaterialSwitch(win.config.use_ollama_fallback, win.palette)
+    _add_row(4, sec4_rows, "Use local AI when unsure", "Ask your local assistant when filename rules are ambiguous.", win.sw_ollama, "ollama ai fallback")
+
+    win.sw_ai_nesting = MaterialSwitch(win.config.ai_smart_nesting, win.palette)
+    _add_row(4, sec4_rows, "AI subfolders", "Organize files into smart topic subfolders automatically.", win.sw_ai_nesting, "ai nesting")
+
+    win.sw_ai_rename = MaterialSwitch(win.config.ai_smart_rename, win.palette)
+    _add_row(4, sec4_rows, "AI file renaming", "Suggest clean, dated filenames for messy downloads.", win.sw_ai_rename, "ai rename")
+
+    ai_reorg_btn = QPushButton("Choose folder…")
+    ai_reorg_btn.setObjectName("OutlinedBtn")
+    ai_reorg_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+    ai_reorg_btn.clicked.connect(win._ai_reorganize_folder_dialog)
+    _add_row(4, sec4_rows, "Reorganize a folder", "Preview an AI-organized folder structure before moving files.", ai_reorg_btn, "reorganize folder", is_last=True)
 
     ocr_cfg_ctrl = QWidget()
     oc_h = QHBoxLayout(ocr_cfg_ctrl)
@@ -489,13 +552,7 @@ def build_settings_page(win: DropSortMainWindow) -> QWidget:
         win.ocr_page_limit_combo.setCurrentIndex(op_idx)
     oc_h.addWidget(win.ocr_lang_input)
     oc_h.addWidget(win.ocr_page_limit_combo)
-    _add_row(4, sec4_rows, "Language and page limit", "Tesseract language codes, such as eng or eng+deu, and the most pages to read per PDF.", ocr_cfg_ctrl, "language pack pages")
-
-    win.sw_ollama = MaterialSwitch(win.config.use_ollama_fallback, win.palette)
-    _add_row(4, sec4_rows, "Use local AI when unsure", "When the rules can't decide, ask an Ollama model running on this computer.", win.sw_ollama, "ollama ai fallback")
-
-    win.sw_ai_nesting = MaterialSwitch(win.config.ai_smart_nesting, win.palette)
-    _add_row(4, sec4_rows, "AI subfolders", "Let local AI choose detailed subfolders for PDFs, documents, archives, and screenshots.", win.sw_ai_nesting, "ai nesting")
+    _add_row(4, sec4_adv_rows, "Language and page limit", "Language code (e.g. eng) and max PDF pages to read.", ocr_cfg_ctrl, "language pack pages")
 
     win.ai_depth_combo = win._make_combo()
     win.ai_depth_combo.setFixedWidth(232)
@@ -505,10 +562,7 @@ def build_settings_page(win: DropSortMainWindow) -> QWidget:
     d_idx = win.ai_depth_combo.findData(win.config.ai_max_depth)
     if d_idx >= 0:
         win.ai_depth_combo.setCurrentIndex(d_idx)
-    _add_row(4, sec4_rows, "Maximum folder depth", "How many levels of subfolders local AI can create or reuse.", win.ai_depth_combo, "depth levels")
-
-    win.sw_ai_rename = MaterialSwitch(win.config.ai_smart_rename, win.palette)
-    _add_row(4, sec4_rows, "AI file renaming", "Let local AI suggest clear, dated names for files with messy names.", win.sw_ai_rename, "ai rename")
+    _add_row(4, sec4_adv_rows, "Maximum folder depth", "How deep AI can nest subfolders.", win.ai_depth_combo, "depth levels")
 
     ol_ctrl = QWidget()
     ol_h = QHBoxLayout(ol_ctrl)
@@ -525,16 +579,22 @@ def build_settings_page(win: DropSortMainWindow) -> QWidget:
     ol_h.addWidget(win.ollama_url_input)
     ol_h.addWidget(win.ollama_model_input)
     ol_h.addWidget(test_ol_btn)
-    _add_row(4, sec4_rows, "Ollama server and model", "Server address and model name, for example llama3.2.", ol_ctrl, "ollama url model test")
+    _add_row(4, sec4_adv_rows, "Ollama server and model", "Local server address and model name (e.g. llama3.2).", ol_ctrl, "ollama url model test", is_last=True)
 
-    ai_reorg_btn = QPushButton("Choose folder…")
-    ai_reorg_btn.setObjectName("OutlinedBtn")
-    ai_reorg_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-    ai_reorg_btn.clicked.connect(win._ai_reorganize_folder_dialog)
-    _add_row(4, sec4_rows, "Reorganize a folder", "Local AI suggests a new structure for a cluttered folder. Preview it before anything moves.", ai_reorg_btn, "reorganize folder", is_last=True)
-
+    sec4_adv_panel = CollapsiblePanel(
+        "Connection & recognition tuning",
+        win.palette,
+        subtitle="Server URL, model, language",
+        expanded=False,
+    )
+    win._collapsible_panels.append(sec4_adv_panel)
+    win._settings_collapsible_map.setdefault(4, []).append(
+        (sec4_adv_panel, win._settings_section_rows[4][-len(sec4_adv_rows):])
+    )
     win._switches.extend([win.sw_ocr, win.sw_ollama, win.sw_ai_nesting, win.sw_ai_rename])
-    win.settings_stack.addWidget(_build_section_scroll(sec4_rows, [ai_status_sheet]))
+    win.settings_stack.addWidget(
+        _build_section_scroll(sec4_rows, [ai_status_sheet], advanced_rows=sec4_adv_rows, advanced_panel=sec4_adv_panel)
+    )
 
     # =========================================================================
     # 5. NOTIFICATIONS

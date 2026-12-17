@@ -486,6 +486,8 @@ class PreviewEntry:
     detail_text: str
     target_text: str
     size_text: str
+    issue_reason: str = ""
+    issue_tone: str = ""  # "error" | "warning" | ""
 
 
 class PreviewModel(QAbstractListModel):
@@ -510,28 +512,46 @@ class PreviewModel(QAbstractListModel):
         cat = plan.classification.category
         sub = plan.classification.subcategory
         src_name = plan.source_path.parent.name or "Folder"
-        dup_note = " • Exact duplicate (will skip)" if plan.is_exact_duplicate else ""
         rename_note = (
             f" • Renamed from {plan.source_path.name}"
             if plan.dest_path.name != plan.source_path.name and not plan.is_exact_duplicate
             else ""
         )
-        status_note = ""
+        issue_reason = ""
+        issue_tone = ""
         if plan.status == "conflict" and not plan.approved:
-            status_note = " · Conflict"
+            existing_name = (
+                Path(plan.conflict_existing_path).name
+                if plan.conflict_existing_path
+                else plan.dest_path.name
+            )
+            issue_reason = f"Conflict: '{existing_name}' already exists in destination"
+            issue_tone = "error"
         elif plan.status == "needs_review" and not plan.approved:
-            status_note = " · Needs review"
+            issue_reason = f"Needs review: {plan.classification.reason}"
+            issue_tone = "warning"
+        elif plan.is_exact_duplicate:
+            issue_reason = "Exact duplicate already exists in destination (will skip)"
+            issue_tone = "warning"
+
+        if issue_reason:
+            detail_text = f"{src_name} • {issue_reason}{rename_note}"
         elif plan.approved:
-            status_note = " · Approved"
+            detail_text = f"{src_name} • {plan.classification.reason}{rename_note} · Approved"
+        else:
+            detail_text = f"{src_name} • {plan.classification.reason}{rename_note}"
+
         if checked is None:
             checked = (not plan.is_exact_duplicate) and (plan.status != "conflict" or plan.approved)
         return PreviewEntry(
             plan=plan,
             checked=checked,
             title_text=plan.dest_path.name,
-            detail_text=f"{src_name} • {plan.classification.reason}{rename_note}{dup_note}{status_note}",
+            detail_text=detail_text,
             target_text=f"→ {cat} / {sub}" if sub else f"→ {cat}",
             size_text=format_bytes(plan.file_size),
+            issue_reason=issue_reason,
+            issue_tone=issue_tone,
         )
 
     def set_plans(self, plans: List[MovePlan]) -> None:
@@ -629,8 +649,8 @@ class PreviewDelegate(QStyledItemDelegate):
         if r["ignore"].contains(pos):
             return "ignore", r["ignore"], f"Always ignore '{entry.plan.source_path.name}'"
         if r["chk"].adjusted(-6, -8, 6, 8).contains(pos):
-            return "toggle", r["chk"], "Toggle selection"
-        return "toggle", rect, ""
+            return "toggle", r["chk"], entry.issue_reason or "Toggle selection"
+        return "toggle", rect, entry.issue_reason
 
     def paint(self, painter: QPainter, option: QStyleOptionViewItem, index: QModelIndex) -> None:
         entry: Optional[PreviewEntry] = index.data(Qt.ItemDataRole.UserRole)
@@ -683,10 +703,16 @@ class PreviewDelegate(QStyledItemDelegate):
             fm_title.elidedText(entry.title_text, Qt.TextElideMode.ElideRight, tbox.width()),
         )
 
-        sub_font = _make_font(option.font, 11.5, QFont.Weight.Normal)
+        sub_font = _make_font(option.font, 11.5, QFont.Weight.Medium if entry.issue_reason else QFont.Weight.Normal)
         fm_sub = QFontMetrics(sub_font)
         painter.setFont(sub_font)
-        painter.setPen(QColor(self.palette.text_muted))
+        if entry.issue_tone == "error":
+            sub_col = "#F87171" if self.palette.name == "dark" else "#DC2626"
+        elif entry.issue_tone == "warning":
+            sub_col = "#FBBF24" if self.palette.name == "dark" else "#B45309"
+        else:
+            sub_col = self.palette.text_muted
+        painter.setPen(QColor(sub_col))
         sbox = QRect(r["name"].left(), r["name"].top() + 22, r["name"].width(), 17)
         painter.drawText(
             sbox,
