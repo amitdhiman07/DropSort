@@ -348,6 +348,8 @@ def build_stylesheet(p: Palette) -> str:
         profile_bg = "rgba(32, 38, 52, 0.78)"
         profile_border = "#2D3446"
 
+    is_dark = p.name == "dark"
+
     return f"""
     QMainWindow, QDialog, QWidget#CentralRoot {{
         background-color: {p.bg_canvas};
@@ -470,7 +472,65 @@ def build_stylesheet(p: Palette) -> str:
         background-color: {p.accent_hover};
     }}
 
-    /* Primary sidebar action is custom-painted: see widgets.PrimaryActionButton */
+    /* Responsive 6-state Pill CTA (default, hover, focus, pressed, loading, success) */
+    QPushButton#PrimaryActionBtn, QPushButton#PillActionBtn {{
+        background-color: {"#222938" if is_dark else "#EFF3F8"};
+        color: {"#F1F5F9" if is_dark else "#111827"};
+        border: 1px solid {"#333D52" if is_dark else "#DCE3EC"};
+        border-radius: 18px;
+        min-height: 36px;
+        max-height: 46px;
+        padding: 0px 20px;
+        font-size: 13px;
+        font-weight: 600;
+    }}
+    QPushButton#PrimaryActionBtn:hover, QPushButton#PillActionBtn:hover,
+    QPushButton#PrimaryActionBtn[uiState="hover"], QPushButton#PillActionBtn[uiState="hover"] {{
+        background-color: {"#2C354A" if is_dark else "#E3E9F2"};
+        color: {"#FFFFFF" if is_dark else "#0F172A"};
+        border: 1px solid {"#5A6884" if is_dark else "#FFFFFF"};
+    }}
+    QPushButton#PrimaryActionBtn:focus, QPushButton#PillActionBtn:focus,
+    QPushButton#PrimaryActionBtn[uiState="focus"], QPushButton#PillActionBtn[uiState="focus"] {{
+        background-color: {"#5674F4" if is_dark else "#84A0FF"};
+        color: {"#FFFFFF" if is_dark else "#0F172A"};
+        border: 1.5px solid {"#839FFF" if is_dark else "#6889FF"};
+        outline: none;
+    }}
+    QPushButton#PrimaryActionBtn:pressed, QPushButton#PillActionBtn:pressed,
+    QPushButton#PrimaryActionBtn[uiState="pressed"], QPushButton#PillActionBtn[uiState="pressed"] {{
+        background-color: {"#151D2B" if is_dark else "#FFFFFF"};
+        color: {"#F8FAFC" if is_dark else "#111827"};
+        border: 1.5px solid {"#6088FF" if is_dark else "#3B66F5"};
+    }}
+    QPushButton#PrimaryActionBtn[uiState="loading"], QPushButton#PillActionBtn[uiState="loading"] {{
+        background-color: #1FBFA8;
+        color: #FFFFFF;
+        border: 1px solid #18A994;
+    }}
+    QPushButton#PrimaryActionBtn[uiState="success"], QPushButton#PillActionBtn[uiState="success"] {{
+        background-color: {"#192534" if is_dark else "#FFFFFF"};
+        color: {"#F8FAFC" if is_dark else "#0F172A"};
+        border: 1px solid {"#34D399" if is_dark else "#A7F3D0"};
+    }}
+    QPushButton#PrimaryActionBtn:disabled, QPushButton#PillActionBtn:disabled,
+    QPushButton#PrimaryActionBtn[uiState="disabled"], QPushButton#PillActionBtn[uiState="disabled"] {{
+        background-color: {"#181E29" if is_dark else "#DCE2EA"};
+        color: {"#64748B" if is_dark else "#94A3B8"};
+        border: 1px solid {"#252D3D" if is_dark else "#CFD7E2"};
+    }}
+    QPushButton#PrimaryActionBtn[compact="true"], QPushButton#PillActionBtn[compact="true"] {{
+        padding: 0px 14px;
+        font-size: 12.5px;
+    }}
+    QPushButton#PrimaryActionBtn[collapsed="true"], QPushButton#PillActionBtn[collapsed="true"] {{
+        min-width: 40px;
+        max-width: 40px;
+        min-height: 40px;
+        max-height: 40px;
+        padding: 0px;
+        border-radius: 20px;
+    }}
 
     /* OS-Adaptive Editorial Navigation Items */
     QPushButton#NavBtn {{

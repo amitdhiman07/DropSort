@@ -686,8 +686,9 @@ class DropSortMainWindow(QMainWindow):
         hdr.addWidget(self.open_dl_btn)
 
         self.fab_btn = PrimaryActionButton("Organize now", "organize", self.palette)
-        self.fab_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
-        self.fab_btn.setFixedWidth(154)
+        self.fab_btn.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        self.fab_btn.setMinimumWidth(148)
+        self.fab_btn.setMaximumWidth(260)
         self.fab_btn.setToolTip("Organize pending files across all watched folders")
         self.fab_btn.clicked.connect(self._organize_now)
         hdr.addWidget(self.fab_btn)
@@ -2176,6 +2177,8 @@ class DropSortMainWindow(QMainWindow):
         )
 
     def _on_scan_finished(self, plans: List[MovePlan]) -> None:
+        if self._quitting:
+            return
         self.progress_strip.finish()
         self._all_plans = plans
         if self.pages.currentIndex() == 1:
@@ -2307,6 +2310,9 @@ class DropSortMainWindow(QMainWindow):
         self.apply_selected_btn.setEnabled(True)
         self.progress_strip.finish()
         errors = list(getattr(self.organizer, "last_errors", []))
+        if not errors and records:
+            done_lbl = f"Sorted {len(records)}" if len(records) < 100 else "Organized!"
+            self.fab_btn.set_success(True, label=done_lbl, auto_reset_ms=1800)
         stats = dict(getattr(self.organizer, "last_batch_stats", {}))
         skipped = int(stats.get("skipped", 0))
         who = self.config.user_name.strip()
@@ -3164,6 +3170,9 @@ class DropSortMainWindow(QMainWindow):
                 btn.setText(btn.property("short_label" if compact else "full_label"))
         if hasattr(self, "settings_nav_panel"):
             self.settings_nav_panel.setFixedWidth(196 if compact else 214)
+        if hasattr(self, "fab_btn"):
+            self.fab_btn.set_compact(compact)
+            self.fab_btn.setMinimumWidth(124 if compact else 148)
 
     def _on_screen_changed(self, screen=None) -> None:
         """Re-fit type and the minimum size when moved to another display."""
@@ -3176,7 +3185,7 @@ class DropSortMainWindow(QMainWindow):
 
     def _after_text_scale_change(self) -> None:
         if hasattr(self, "fab_btn"):
-            self.fab_btn.updateGeometry()
+            self.fab_btn.refresh_responsive()
         self._reflow_chips()
         self.update()
 

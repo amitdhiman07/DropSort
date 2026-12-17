@@ -336,7 +336,7 @@ def test_macos_dock_reopen_and_windows_ui_hotpath_optimizations(tmp_path: Path) 
     store = HistoryStore(tmp_path / "opt_history.db")
     cfg_path = tmp_path / "opt_config.json"
     with patch.object(DropSortConfig, "load", return_value=cfg), patch.object(
-        DropSortConfig, "save", lambda self: cfg_path.write_text("{}", encoding="utf-8")
+        DropSortConfig, "save", lambda self, path=None: (path or cfg_path).write_text("{}", encoding="utf-8")
     ):
         win = DropSortMainWindow(config=cfg, store=store, start_in_tray=False)
         win._first_show = False
@@ -536,6 +536,136 @@ def test_macos_dock_reopen_and_windows_ui_hotpath_optimizations(tmp_path: Path) 
         app.processEvents()
         assert "Documents/Finance" in win.tester_step_dest_btn.text()
 
+        win._quitting = True
+        win.close()
+        app.processEvents()
+    store.close()
+
+
+def test_responsive_six_state_pill_button_and_css_states(tmp_path: Path) -> None:
+    """Verify all 6 button states (default/hover/focus/pressed/loading/success), QSS CSS rules, and responsiveness."""
+    os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    from PySide6.QtCore import QEvent, Qt
+    from PySide6.QtGui import QFocusEvent
+    from PySide6.QtWidgets import QApplication
+
+    from dropsort.ui import responsive
+    from dropsort.ui.main_window import DropSortMainWindow
+    from dropsort.ui.theme import build_stylesheet, get_palette
+    from dropsort.ui.widgets import PillActionButton, PrimaryActionButton
+
+    app = QApplication.instance() or QApplication([])
+    assert PillActionButton is PrimaryActionButton
+
+    for mode in ("light", "dark"):
+        pal = get_palette(mode)
+        qss = build_stylesheet(pal)
+        assert "QPushButton#PrimaryActionBtn" in qss
+        assert "border-radius: 18px;" in qss
+        assert '[uiState="hover"]' in qss
+        assert '[uiState="focus"]' in qss
+        assert '[uiState="pressed"]' in qss
+        assert '[uiState="loading"]' in qss
+        assert '[uiState="success"]' in qss
+
+        btn = PrimaryActionButton("Organize now", "organize", pal)
+        btn.setStyleSheet(qss)
+        btn.setGeometry(200, 200, btn.sizeHint().width(), btn.sizeHint().height())
+        btn.show()
+        app.processEvents()
+
+        # 1) default
+        assert btn.ui_state() == "default"
+        assert btn.property("uiState") == "default"
+        assert not btn.grab().isNull()
+
+        # 2) hover
+        btn._hover_t = 1.0
+        btn._sync_ui_state()
+        assert btn.ui_state() == "hover"
+        assert btn.property("uiState") == "hover"
+        assert not btn.grab().isNull()
+
+        # 3) focus (keyboard focus-visible)
+        btn._hover_t = 0.0
+        btn.setFocus(Qt.FocusReason.TabFocusReason)
+        btn.focusInEvent(QFocusEvent(QEvent.Type.FocusIn, Qt.FocusReason.TabFocusReason))
+        btn._force_focus_preview = True
+        btn._sync_ui_state()
+        assert btn.ui_state() == "focus"
+        assert btn.property("uiState") == "focus"
+        assert not btn.grab().isNull()
+
+        # 4) pressed
+        btn._force_focus_preview = False
+        btn._press_t = 1.0
+        btn._sync_ui_state()
+        assert btn.ui_state() == "pressed"
+        assert btn.property("uiState") == "pressed"
+        assert not btn.grab().isNull()
+
+        # 5) loading
+        btn._press_t = 0.0
+        btn.set_loading(True)
+        assert btn.ui_state() == "loading"
+        assert btn.property("uiState") == "loading"
+        assert not btn.grab().isNull()
+
+        # 6) success
+        btn.set_success(True, label="Sorted 5", auto_reset_ms=0)
+        assert btn.is_success() is True
+        assert btn.ui_state() == "success"
+        assert btn.property("uiState") == "success"
+        assert btn.accessibleName() == "Sorted 5"
+        assert not btn.grab().isNull()
+        btn.clearFocus()
+        btn.set_success(False)
+        assert btn.ui_state() == "default"
+
+        # Responsive compact + text scale adaptation
+        regular_w = btn.sizeHint().width()
+        btn.set_compact(True)
+        assert btn.property("compact") == "true"
+        assert btn.sizeHint().width() <= regular_w
+        btn.set_compact(False)
+
+        with patch.dict(responsive._state, {"factor": 1.25}):
+            btn.refresh_responsive()
+            assert btn.height() > PrimaryActionButton.EXPANDED_HEIGHT
+            assert btn.sizeHint().height() == btn.height()
+        btn.refresh_responsive()
+        assert btn.height() == PrimaryActionButton.EXPANDED_HEIGHT
+
+        btn.close()
+
+    # MainWindow wiring: organize finish switches fab_btn to transient success state cleanly
+    dl = tmp_path / "Downloads"
+    dl.mkdir()
+    cfg = DropSortConfig(
+        watch_dirs=[str(dl)],
+        onboarding_completed=True,
+        privacy_consent_accepted=True,
+        auto_watch=False,
+        start_at_login=False,
+        auto_check_updates=False,
+    )
+    store = HistoryStore(tmp_path / "btn_hist.db")
+    cfg_path = tmp_path / "btn_cfg.json"
+    with patch.object(DropSortConfig, "load", return_value=cfg), patch.object(
+        DropSortConfig, "save", lambda self, path=None: (path or cfg_path).write_text("{}", encoding="utf-8")
+    ):
+        win = DropSortMainWindow(config=cfg, store=store, start_in_tray=False)
+        img_dst = dl / "Images" / "a.png"
+        img_dst.parent.mkdir(parents=True, exist_ok=True)
+        img_dst.write_bytes(b"img")
+        rec = store.record_move(
+            "a.png", dl / "a.png", img_dst, "Images", None,
+            "extension", 0.95, "Image", 3, "hx", dl,
+        )
+        win._on_organize_finished([rec])
+        assert win.fab_btn.is_success() is True
+        assert win.fab_btn.ui_state() == "success"
+        win.fab_btn._success_timer.stop()
         win._quitting = True
         win.close()
         app.processEvents()

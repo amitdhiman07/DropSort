@@ -1932,11 +1932,11 @@ def _mix(a: QColor, b: QColor, t: float) -> QColor:
 
 
 class PrimaryActionButton(QPushButton):
-    """The sidebar's primary call-to-action, painted by hand so every state is deliberate.
+    """Responsive 6-state pill action button driven by CSS/QSS + crisp Retina painting.
 
-    States: rest, hover, pressed, keyboard focus (focus-visible only), disabled, loading.
-    Expanded it is a 36px pill-cornered button with icon + label; collapsed it is a
-    40px circle, so it never reads as a selected navigation tile.
+    States supported: ``default``, ``hover``, ``focus``, ``pressed``, ``loading``,
+    ``success``, and ``disabled``. Expanded it renders as a pill CTA with fluid
+    width/height scaling; collapsed it becomes a 40px circular button.
     """
 
     EXPANDED_HEIGHT = 36
@@ -1946,33 +1946,104 @@ class PrimaryActionButton(QPushButton):
         super().__init__(parent)
         self._label = text
         self._loading_label = "Organizing…"
+        self._success_label = "Organized!"
         self._icon_name = icon_name
         self._palette = palette
         self._collapsed = False
+        self._compact = False
         self._loading = False
+        self._success = False
         self._focus_visible = False
+        self._force_focus_preview = False
         self._hover_t = 0.0
+        self._hovered = False
         self._press_t = 0.0
         self._spin = 0.0
+        self._last_ui_state = ""
 
         self.setObjectName("PrimaryActionBtn")
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
-        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         self.setFixedHeight(self.EXPANDED_HEIGHT)
         self.setAccessibleName(text)
 
         self._hover_anim = QVariantAnimation(self, duration=140, easingCurve=QEasingCurve.Type.OutCubic)
         self._hover_anim.valueChanged.connect(lambda v: self._set_t("_hover_t", v))
-        self._press_anim = QVariantAnimation(self, duration=90, easingCurve=QEasingCurve.Type.OutCubic)
+        self._press_anim = QVariantAnimation(self, duration=95, easingCurve=QEasingCurve.Type.OutCubic)
         self._press_anim.valueChanged.connect(lambda v: self._set_t("_press_t", v))
         self._spin_anim = QVariantAnimation(self, startValue=0.0, endValue=360.0, duration=900, loopCount=-1)
         self._spin_anim.valueChanged.connect(lambda v: self._set_t("_spin", v))
+        self._success_timer = QTimer(self)
+        self._success_timer.setSingleShot(True)
+        self._success_timer.timeout.connect(lambda: self.set_success(False))
+
+        self._sync_ui_state()
 
     # ---- public API -------------------------------------------------
+    def ui_state(self) -> str:
+        """Return the active semantic state matching CSS [uiState] and painted visual."""
+        if not self.isEnabled():
+            return "disabled"
+        if self._loading:
+            return "loading"
+        if self._success:
+            return "success"
+        if self._press_t > 0.35 or self.isDown():
+            return "pressed"
+        if (self._focus_visible and self.hasFocus()) or self._force_focus_preview:
+            return "focus"
+        if self._hovered or self._hover_t > 0.35:
+            return "hover"
+        return "default"
+
+    def _sync_ui_state(self, force: bool = False) -> None:
+        state = self.ui_state()
+        if not force and state == self._last_ui_state:
+            return
+        self._last_ui_state = state
+        self.setProperty("uiState", state)
+        self.setProperty("collapsed", "true" if self._collapsed else "false")
+        self.setProperty("compact", "true" if self._compact else "false")
+        st = self.style()
+        if st is not None:
+            st.unpolish(self)
+            st.polish(self)
+
+    def _target_height(self) -> int:
+        from dropsort.ui import responsive as _resp
+
+        scaled = int(round(self.EXPANDED_HEIGHT * max(1.0, float(_resp.current_factor()))))
+        return max(self.EXPANDED_HEIGHT, min(46, scaled))
+
     def set_palette(self, palette) -> None:
         self._palette = palette
+        self._sync_ui_state(force=True)
+        self.update()
+
+    def set_text(self, text: str) -> None:
+        self._label = text
+        if not self._loading and not self._success:
+            self.setAccessibleName(text)
+        self.updateGeometry()
+        self.update()
+
+    def set_compact(self, compact: bool) -> None:
+        if self._compact == compact:
+            return
+        self._compact = bool(compact)
+        self._sync_ui_state(force=True)
+        self.updateGeometry()
+        self.update()
+
+    def refresh_responsive(self) -> None:
+        if not self._collapsed:
+            h = self._target_height()
+            self.setMinimumHeight(h)
+            self.setMaximumHeight(h)
+            self.resize(max(self.width(), self.sizeHint().width()), h)
+        self.updateGeometry()
         self.update()
 
     def set_collapsed(self, collapsed: bool) -> None:
@@ -1980,28 +2051,59 @@ class PrimaryActionButton(QPushButton):
         if collapsed:
             self.setFixedSize(self.COLLAPSED_SIZE, self.COLLAPSED_SIZE)
         else:
-            self.setMinimumSize(0, self.EXPANDED_HEIGHT)
-            self.setMaximumSize(16777215, self.EXPANDED_HEIGHT)
+            h = self._target_height()
+            self.setMinimumSize(0, h)
+            self.setMaximumSize(16777215, h)
+            self.resize(max(self.sizeHint().width(), self.minimumWidth()), h)
+        self._sync_ui_state(force=True)
+        self.updateGeometry()
         self.update()
 
     def is_loading(self) -> bool:
         return self._loading
 
+    def is_success(self) -> bool:
+        return self._success
+
     def set_loading(self, loading: bool) -> None:
         if loading == self._loading:
             return
         self._loading = loading
+        if loading:
+            self._success_timer.stop()
+            self._success = False
         self.setAccessibleName(self._loading_label if loading else self._label)
         self.setCursor(Qt.CursorShape.BusyCursor if loading else Qt.CursorShape.PointingHandCursor)
         if loading:
             self._spin_anim.start()
         else:
             self._spin_anim.stop()
+        self._sync_ui_state()
+        self.updateGeometry()
+        self.update()
+
+    def set_success(self, success: bool, label: str = "Organized!", auto_reset_ms: int = 1600) -> None:
+        """Enter or exit the transient ``success`` pill state after action completion."""
+        self._success_timer.stop()
+        self._success = bool(success)
+        if success:
+            self._loading = False
+            self._spin_anim.stop()
+            self._success_label = label or "Organized!"
+            self.setAccessibleName(self._success_label)
+            self.setCursor(Qt.CursorShape.PointingHandCursor)
+            if auto_reset_ms > 0:
+                self._success_timer.start(int(auto_reset_ms))
+        else:
+            self.setAccessibleName(self._loading_label if self._loading else self._label)
+        self._sync_ui_state()
+        self.updateGeometry()
         self.update()
 
     # ---- animation plumbing -----------------------------------------
     def _set_t(self, attr: str, value) -> None:
         setattr(self, attr, float(value))
+        self._sync_ui_state()
         self.update()
 
     def _animate(self, anim: QVariantAnimation, current: float, target: float) -> None:
@@ -2012,12 +2114,16 @@ class PrimaryActionButton(QPushButton):
 
     # ---- events -----------------------------------------------------
     def enterEvent(self, event) -> None:  # noqa: N802
+        self._hovered = True
         self._animate(self._hover_anim, self._hover_t, 1.0)
+        self._sync_ui_state()
         super().enterEvent(event)
 
     def leaveEvent(self, event) -> None:  # noqa: N802
+        self._hovered = False
         self._animate(self._hover_anim, self._hover_t, 0.0)
         self._animate(self._press_anim, self._press_t, 0.0)
+        self._sync_ui_state()
         super().leaveEvent(event)
 
     def mousePressEvent(self, event) -> None:  # noqa: N802
@@ -2026,11 +2132,14 @@ class PrimaryActionButton(QPushButton):
             return
         # Pointer interaction hides the keyboard focus ring (focus-visible semantics)
         self._focus_visible = False
+        self._force_focus_preview = False
         self._animate(self._press_anim, self._press_t, 1.0)
+        self._sync_ui_state()
         super().mousePressEvent(event)
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802
         self._animate(self._press_anim, self._press_t, 0.0)
+        self._sync_ui_state()
         if self._loading:
             event.accept()
             return
@@ -2052,16 +2161,26 @@ class PrimaryActionButton(QPushButton):
             Qt.FocusReason.BacktabFocusReason,
             Qt.FocusReason.ShortcutFocusReason,
         )
+        self._sync_ui_state()
         self.update()
         super().focusInEvent(event)
 
     def focusOutEvent(self, event) -> None:  # noqa: N802
         self._focus_visible = False
+        self._force_focus_preview = False
+        self._sync_ui_state()
         self.update()
         super().focusOutEvent(event)
 
+    def changeEvent(self, event) -> None:  # noqa: N802
+        if event.type() == QEvent.Type.EnabledChange:
+            self._sync_ui_state()
+            self.update()
+        super().changeEvent(event)
+
     def hideEvent(self, event) -> None:  # noqa: N802
         self._spin_anim.stop()
+        self._success_timer.stop()
         super().hideEvent(event)
 
     def showEvent(self, event) -> None:  # noqa: N802
@@ -2072,98 +2191,280 @@ class PrimaryActionButton(QPushButton):
     def sizeHint(self) -> QSize:  # noqa: N802
         if self._collapsed:
             return QSize(self.COLLAPSED_SIZE, self.COLLAPSED_SIZE)
-        return QSize(160, self.EXPANDED_HEIGHT)
+        h = self._target_height()
+        f = QFont(self.font())
+        f.setPixelSize(max(12, int(round(13 * (h / float(self.EXPANDED_HEIGHT))))))
+        f.setWeight(QFont.Weight.DemiBold)
+        fm = QFontMetrics(f)
+        max_text_w = max(
+            fm.horizontalAdvance(self._label),
+            fm.horizontalAdvance(self._loading_label),
+            fm.horizontalAdvance(self._success_label),
+        )
+        # Keep symmetric clearance for the circular hover/loading badge so centered text never clips
+        side_clearance = 54 if not self._compact else 44
+        min_w = 148 if not self._compact else 124
+        return QSize(max(min_w, max_text_w + side_clearance), h)
 
     # ---- painting ---------------------------------------------------
+    def _is_dark(self) -> bool:
+        return QColor(self._palette.bg_surface).lightnessF() < 0.45
+
     def _colors(self):
-        pal = self._palette
-        accent = QColor(pal.accent)
-        hover = QColor(pal.accent_hover)
-        fg = QColor(pal.accent_text_on)
-        # Pressed: coloured accents darken; near-black accents settle back between rest and
-        # hover. Together with the 2% squeeze, the press reads as "deeper" than hover.
-        pressed = accent.darker(118) if accent.lightnessF() > 0.25 else _mix(accent, hover, 0.3)
+        dark = self._is_dark()
+        rest = QColor("#222938" if dark else "#EFF3F8")
+        hover = QColor("#2C354A" if dark else "#E3E9F2")
+        pressed = QColor("#151D2B" if dark else "#FFFFFF")
+        focus = QColor("#5674F4" if dark else "#84A0FF")
+        loading = QColor("#1FBFA8")
+        success = QColor("#192534" if dark else "#FFFFFF")
 
         if not self.isEnabled():
-            surface = QColor(pal.bg_surface)
-            fill = _mix(surface, accent, 0.32)
-            fg = _mix(fill, fg, 0.55)
+            fill = QColor("#181E29" if dark else "#DCE2EA")
+            fg = QColor("#64748B" if dark else "#94A3B8")
             return fill, fg
-        fill = _mix(accent, hover, self._hover_t if not self._loading else 0.0)
-        fill = _mix(fill, pressed, self._press_t if not self._loading else 0.0)
+
+        if self._loading:
+            return loading, QColor("#FFFFFF")
+        if self._success:
+            return success, QColor("#F8FAFC" if dark else "#0F172A")
+
+        fg = QColor("#F1F5F9" if dark else "#111827")
+        fill = _mix(rest, hover, self._hover_t)
+        if (self._focus_visible and self.hasFocus()) or self._force_focus_preview:
+            fill = focus
+            fg = QColor("#FFFFFF" if dark else "#0F172A")
+        if self._press_t > 0.0:
+            fill = _mix(fill, pressed, self._press_t)
+            fg = QColor("#F8FAFC" if dark else "#111827")
         return fill, fg
+
+    def _draw_diamond_icon(self, p: QPainter, center: QPoint, color: QColor, size: float = 9.0) -> None:
+        r = size / 2.0
+        pts = [
+            QPoint(int(center.x()), int(center.y() - r)),
+            QPoint(int(center.x() + r), int(center.y())),
+            QPoint(int(center.x()), int(center.y() + r)),
+            QPoint(int(center.x() - r), int(center.y())),
+        ]
+        p.save()
+        p.setPen(QPen(color, 1.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawPolygon(pts)
+        p.restore()
+
+    def _draw_down_arrow(self, p: QPainter, rect: QRectF, color: QColor) -> None:
+        cx, cy = rect.center().x(), rect.center().y()
+        arm = rect.width() * 0.22
+        stem_top = cy - rect.height() * 0.22
+        stem_bot = cy + rect.height() * 0.22
+        p.save()
+        p.setPen(QPen(color, 1.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        p.drawLine(int(round(cx)), int(round(stem_top)), int(round(cx)), int(round(stem_bot)))
+        p.drawLine(int(round(cx - arm)), int(round(stem_bot - arm)), int(round(cx)), int(round(stem_bot)))
+        p.drawLine(int(round(cx + arm)), int(round(stem_bot - arm)), int(round(cx)), int(round(stem_bot)))
+        p.restore()
 
     def paintEvent(self, event) -> None:  # noqa: N802
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         fill, fg = self._colors()
+        dark = self._is_dark()
+        state = self.ui_state()
 
-        outer = QRectF(self.rect())
-        # Focus ring sits on the outer edge; the body insets to leave a clean gap.
-        inset = 3.0 if self._focus_visible and self.hasFocus() else 0.0
+        outer = QRectF(self.rect()).adjusted(0.75, 0.75, -0.75, -0.75)
+        focus_active = self.isEnabled() and not self._loading and not self._success and (
+            (self._focus_visible and self.hasFocus()) or self._force_focus_preview
+        )
         # Subtle press compression (≈2%), centred.
         squeeze = 0.02 * self._press_t
+        inset = 2.0 if focus_active else 0.0
         body = outer.adjusted(inset, inset, -inset, -inset)
         body = body.adjusted(
-            body.width() * squeeze / 2, body.height() * squeeze / 2,
-            -body.width() * squeeze / 2, -body.height() * squeeze / 2,
+            body.width() * squeeze / 2,
+            body.height() * squeeze / 2,
+            -body.width() * squeeze / 2,
+            -body.height() * squeeze / 2,
         )
-        radius = body.height() / 2 if self._collapsed else 10.0
+        radius = body.height() / 2.0
 
-        if inset:
-            # The app's selection blue: contrasts with both near-black and blue accents
-            ring = QColor(self._palette.text_pill_active)
+        # Outer halo ring on keyboard focus (matches periwinkle focus pill in design)
+        if focus_active:
+            ring = QColor("#8BA4FF" if dark else "#BAC9FF")
+            ring.setAlpha(155)
             p.setPen(QPen(ring, 2.0))
             p.setBrush(Qt.BrushStyle.NoBrush)
-            r = outer.adjusted(1, 1, -1, -1)
-            p.drawRoundedRect(r, radius + inset - 1 if not self._collapsed else r.height() / 2,
-                              radius + inset - 1 if not self._collapsed else r.height() / 2)
+            p.drawRoundedRect(outer, outer.height() / 2.0, outer.height() / 2.0)
 
-        # Body
+        # Pill fill (subtle vertical depth gradient on rest/hover/loading)
         path = QPainterPath()
         path.addRoundedRect(body, radius, radius)
-        p.fillPath(path, fill)
-        # Hairline top highlight for depth (very faint, skipped when disabled)
-        if self.isEnabled():
+        if self._loading and self.isEnabled():
+            grad = QLinearGradient(body.topLeft(), body.bottomRight())
+            grad.setColorAt(0.0, QColor("#25C7B0"))
+            grad.setColorAt(1.0, QColor("#17AE98"))
+            p.fillPath(path, grad)
+        elif focus_active:
+            grad = QLinearGradient(body.topLeft(), body.bottomRight())
+            grad.setColorAt(0.0, QColor("#5F7DF7" if dark else "#8BA6FF"))
+            grad.setColorAt(1.0, QColor("#4C6BEB" if dark else "#7894FF"))
+            p.fillPath(path, grad)
+        else:
+            grad = QLinearGradient(body.topLeft(), body.bottomLeft())
+            top_c = fill.lighter(104) if not dark else fill.lighter(108)
+            grad.setColorAt(0.0, top_c)
+            grad.setColorAt(1.0, fill)
+            p.fillPath(path, grad)
+
+        # Crisp state border
+        if not self.isEnabled():
+            border_c = QColor("#252D3D" if dark else "#CFD7E2")
+            border_w = 1.0
+        elif self._loading:
+            border_c = QColor("#149B87")
+            border_w = 1.0
+        elif self._success:
+            border_c = QColor("#34D399" if dark else "#86EFAC")
+            border_w = 1.25
+        elif self._press_t > 0.35:
+            border_c = QColor("#6088FF" if dark else "#3B66F5")
+            border_w = 1.5
+        elif focus_active:
+            border_c = QColor("#839FFF" if dark else "#6889FF")
+            border_w = 1.2
+        elif self._hover_t > 0.35:
+            border_c = QColor(255, 255, 255, 65 if dark else 230)
+            border_w = 1.2
+        else:
+            border_c = QColor("#333D52" if dark else "#DCE3EC")
+            border_w = 1.0
+
+        p.setPen(QPen(border_c, border_w))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawRoundedRect(body, radius, radius)
+
+        # Hairline inner highlight for frosted elevation
+        if self.isEnabled() and not self._loading:
             p.save()
             p.setClipPath(path)
-            p.setPen(QPen(QColor(255, 255, 255, 34), 1.0))
-            p.drawLine(QPoint(int(body.left() + radius), int(body.top()) + 1),
-                       QPoint(int(body.right() - radius), int(body.top()) + 1))
+            p.setPen(QPen(QColor(255, 255, 255, 36 if dark else 150), 1.0))
+            p.drawLine(
+                QPoint(int(body.left() + radius * 0.6), int(body.top()) + 1),
+                QPoint(int(body.right() - radius * 0.6), int(body.top()) + 1),
+            )
             p.restore()
 
-        # Content: icon or spinner, then label
-        glyph = 18 if self._collapsed else 16
-        show_label = not self._collapsed
-        text = self._loading_label if self._loading else self._label
-        font = self.font()
-        font.setPixelSize(13)
-        font.setWeight(font.Weight.DemiBold)
+        font = QFont(self.font())
+        px = max(12, int(round(13 * (body.height() / float(self.EXPANDED_HEIGHT)))))
+        font.setPixelSize(px)
+        font.setWeight(QFont.Weight.DemiBold)
         p.setFont(font)
-        gap = 8
-        text_w = p.fontMetrics().horizontalAdvance(text) if show_label else 0
-        content_w = glyph + (gap + text_w if show_label else 0)
-        x0 = body.center().x() - content_w / 2
-        gy = body.center().y() - glyph / 2
-        glyph_rect = QRectF(x0, gy, glyph, glyph)
+
+        if self._collapsed:
+            glyph = 18
+            glyph_rect = QRectF(body.center().x() - glyph / 2.0, body.center().y() - glyph / 2.0, glyph, glyph)
+            if self._loading:
+                r = glyph_rect.adjusted(1.5, 1.5, -1.5, -1.5)
+                track = QColor(fg)
+                track.setAlpha(70)
+                p.setPen(QPen(track, 2.0))
+                p.drawEllipse(r)
+                p.setPen(QPen(fg, 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                p.drawArc(r, int(-self._spin * 16), int(105 * 16))
+            elif self._success:
+                pm = render_svg_pixmap("check", color="#10B981" if not dark else "#34D399", size=glyph)
+                p.drawPixmap(glyph_rect.toRect(), pm)
+            else:
+                pm = render_svg_pixmap(self._icon_name, color=fg.name(), size=glyph)
+                p.drawPixmap(glyph_rect.toRect(), pm)
+            p.end()
+            return
+
+        # Expanded 6-state typography + accessory geometry matching design language
+        badge_d = max(22.0, body.height() - 10.0)
+        badge_rect = QRectF(
+            body.right() - badge_d - 5.0,
+            body.center().y() - badge_d / 2.0,
+            badge_d,
+            badge_d,
+        )
 
         if self._loading:
-            track = QColor(fg)
-            track.setAlpha(60)
-            r = glyph_rect.adjusted(1.5, 1.5, -1.5, -1.5)
-            p.setPen(QPen(track, 2.0))
-            p.drawEllipse(r)
-            p.setPen(QPen(fg, 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-            p.drawArc(r, int(-self._spin * 16), int(100 * 16))
-        else:
-            pm = render_svg_pixmap(self._icon_name, color=fg.name(), size=glyph)
-            p.drawPixmap(glyph_rect.toRect(), pm)
-
-        if show_label:
+            text = self._loading_label
+            text_zone = body.adjusted(12.0, 0.0, -(badge_d + 10.0), 0.0)
             p.setPen(fg)
-            text_rect = QRectF(x0 + glyph + gap, body.top(), text_w + 2, body.height())
-            p.drawText(text_rect, int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft), text)
+            p.drawText(text_zone, int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignCenter), text)
+
+            # White circular right badge with spinner arc + downward arrow
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor("#FFFFFF"))
+            p.drawEllipse(badge_rect)
+            spin_r = badge_rect.adjusted(2.5, 2.5, -2.5, -2.5)
+            p.setPen(QPen(QColor(15, 157, 138, 55), 1.6))
+            p.drawEllipse(spin_r)
+            p.setPen(QPen(QColor("#0F9D8A"), 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            p.drawArc(spin_r, int(-self._spin * 16), int(100 * 16))
+            self._draw_down_arrow(p, badge_rect, QColor("#0F9D8A"))
+        elif self._success:
+            text = self._success_label
+            glyph = 15
+            gap = 7
+            tw = p.fontMetrics().horizontalAdvance(text)
+            total_w = glyph + gap + tw
+            x0 = body.center().x() - total_w / 2.0
+            pm = render_svg_pixmap("check", color="#10B981" if not dark else "#34D399", size=glyph)
+            p.drawPixmap(QRectF(x0, body.center().y() - glyph / 2.0, glyph, glyph).toRect(), pm)
+            p.setPen(fg)
+            p.drawText(
+                QRectF(x0 + glyph + gap, body.top(), tw + 4, body.height()),
+                int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft),
+                text,
+            )
+        elif self._press_t > 0.35 and not focus_active:
+            # Pressed state: centered text flanked by left & right crisp icons
+            text = self._label
+            icon_s = 14
+            side_pad = 13.0
+            icon_c = "#6088FF" if dark else "#3B66F5"
+            left_pm = render_svg_pixmap(self._icon_name, color=icon_c, size=icon_s)
+            right_pm = render_svg_pixmap("downloads", color=icon_c, size=icon_s)
+            p.drawPixmap(QRectF(body.left() + side_pad, body.center().y() - icon_s / 2.0, icon_s, icon_s).toRect(), left_pm)
+            p.drawPixmap(QRectF(body.right() - side_pad - icon_s, body.center().y() - icon_s / 2.0, icon_s, icon_s).toRect(), right_pm)
+            p.setPen(fg)
+            p.drawText(
+                body.adjusted(side_pad + icon_s + 4.0, 0.0, -(side_pad + icon_s + 4.0), 0.0),
+                int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignCenter),
+                text,
+            )
+        elif state == "hover" or (self._hover_t > 0.12 and not focus_active and self.isEnabled()):
+            # Hover state: centered label + sliding/fading circular right badge with diamond glyph
+            text = self._label
+            alpha_t = max(0.0, min(1.0, self._hover_t if self._hover_t > 0.12 else 1.0))
+            text_zone = body.adjusted(10.0, 0.0, -(badge_d * alpha_t + 8.0), 0.0)
+            p.setPen(fg)
+            p.drawText(text_zone, int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignCenter), text)
+
+            p.save()
+            p.setOpacity(alpha_t)
+            badge_bg = QColor("#151C2B" if dark else "#FFFFFF")
+            p.setPen(QPen(QColor("#3E4C66" if dark else "#D8E0EB"), 1.0))
+            p.setBrush(badge_bg)
+            p.drawEllipse(badge_rect)
+            self._draw_diamond_icon(p, badge_rect.center().toPoint(), QColor("#E2E8F0" if dark else "#334155"), size=8.5)
+            p.restore()
+        else:
+            # Default / Focus / Disabled: crisp centered label
+            p.setPen(fg)
+            p.drawText(
+                body.adjusted(12.0, 0.0, -12.0, 0.0),
+                int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignCenter),
+                self._label,
+            )
+
         p.end()
+
+
+PillActionButton = PrimaryActionButton
 
 
 class FloatingDropdownPopup(QFrame):

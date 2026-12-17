@@ -23,6 +23,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 APP_DIR = Path(__file__).resolve().parent.parent
@@ -85,11 +86,21 @@ def main() -> None:
     print(f"  Users will see: “{notes}”")
 
     if not args.skip_tests:
-        print("• Running tests…")
+        print("• Running tests…", flush=True)
         venv_py = APP_DIR / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
         py = str(venv_py) if venv_py.exists() else sys.executable
-        env = dict(os.environ, QT_QPA_PLATFORM="offscreen")
-        if subprocess.run([py, "-m", "pytest", "-q", "-p", "no:cacheprovider"], cwd=APP_DIR, env=env).returncode:
+        with tempfile.TemporaryDirectory(prefix="dropsort-release-home-") as test_home:
+            env = dict(
+                os.environ,
+                QT_QPA_PLATFORM="offscreen",
+                PYTHONUNBUFFERED="1",
+                HOME=test_home,
+                USERPROFILE=test_home,
+                APPDATA=test_home,
+                LOCALAPPDATA=test_home,
+            )
+            rc = subprocess.run([py, "-m", "pytest", "-q", "-p", "no:cacheprovider"], cwd=APP_DIR, env=env).returncode
+        if rc:
             sys.exit("✗ Tests failed; nothing was released")
 
     if args.dry_run:
