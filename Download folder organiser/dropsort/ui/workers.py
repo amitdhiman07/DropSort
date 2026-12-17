@@ -293,3 +293,25 @@ class ContentBackfillWorker(QThread):
             if content:
                 indexed += 1
         self.finished_index.emit(indexed)
+
+
+class AIRuleGeneratorWorker(QThread):
+    """Generates a draft AutomationRule from plain English via local Ollama off the UI thread."""
+
+    finished_rule = Signal(object, str)
+
+    def __init__(self, instruction: str, config, existing_folders: Optional[List[str]] = None) -> None:
+        super().__init__()
+        self.instruction = instruction
+        self.config = config
+        self.existing_folders = list(existing_folders or [])
+
+    def run(self) -> None:
+        from dropsort.rules_engine import generate_rule_from_english
+
+        rule, err = generate_rule_from_english(
+            self.instruction,
+            self.config,
+            existing_folders=self.existing_folders,
+        )
+        self.finished_rule.emit(rule, err)

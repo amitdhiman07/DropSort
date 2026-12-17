@@ -288,7 +288,6 @@ def test_module06_settings_sections_privacy_ai_ocr_backups_health_and_shortcuts(
         app.processEvents()
     store2.close()
 
-
 def test_macos_dock_reopen_and_windows_ui_hotpath_optimizations(tmp_path: Path) -> None:
     """Verify Dock reopen recovery, batched scandir existence/size lookups, and UI refresh memoization."""
     import sys
@@ -541,7 +540,6 @@ def test_macos_dock_reopen_and_windows_ui_hotpath_optimizations(tmp_path: Path) 
         app.processEvents()
     store.close()
 
-
 def test_responsive_six_state_pill_button_and_css_states(tmp_path: Path) -> None:
     """Verify all 6 button states (default/hover/focus/pressed/loading/success), QSS CSS rules, and responsiveness."""
     os.environ["QT_QPA_PLATFORM"] = "offscreen"
@@ -666,6 +664,563 @@ def test_responsive_six_state_pill_button_and_css_states(tmp_path: Path) -> None
         assert win.fab_btn.is_success() is True
         assert win.fab_btn.ui_state() == "success"
         win.fab_btn._success_timer.stop()
+        win._quitting = True
+        win.close()
+        app.processEvents()
+    store.close()
+
+def test_ai_few_shot_learning_from_user_corrections(tmp_path: Path) -> None:
+    """Verify AI learns from SQLite user corrections in structured sorting, clustering, and PDF fallback."""
+    import json
+    from dropsort.ai_sorter import classify_with_ollama_structured, propose_folder_taxonomy_with_ollama
+    from dropsort.organizer import Organizer
+    from dropsort.pdf_analyzer import classify_pdf
+
+    dl = tmp_path / "Downloads"
+    dl.mkdir()
+    store = HistoryStore(tmp_path / "learn.db")
+    cfg = DropSortConfig(
+        watch_dirs=[str(dl)],
+        onboarding_completed=True,
+        privacy_consent_accepted=True,
+        auto_watch=False,
+        start_at_login=False,
+        ai_smart_nesting=True,
+        use_ollama_fallback=True,
+        use_ocr_fallback=False,
+    )
+    org = Organizer(cfg, store)
+
+    # Record an AI move, then reclassify manually -> should flip ai_decision to 'corrected' and feed learning memory
+    moved_file = dl / "PDFs" / "General" / "acme_jan_invoice.pdf"
+    moved_file.parent.mkdir(parents=True, exist_ok=True)
+    moved_file.write_bytes(b"%PDF-1.4\n%acme\n")
+    rec = store.record_move(
+        "acme_jan_invoice.pdf",
+        dl / "acme_jan_invoice.pdf",
+        moved_file,
+        "PDFs",
+        "General",
+        "ollama-nested",
+        0.78,
+        "AI",
+        20,
+        "h1",
+        dl,
+        ai_decision="accepted",
+    )
+    ok, _msg = org.reclassify_move(rec.id, "PDFs", "Clients/Acme")
+    assert ok is True
+    updated = store.get_record(rec.id)
+    assert updated is not None and updated.ai_decision == "corrected"
+
+    examples = store.get_ai_learning_examples(limit=10)
+    assert len(examples) == 1
+    assert examples[0]["filename"] == "acme_jan_invoice.pdf"
+    assert examples[0]["dest_folder"] == "PDFs/Clients/Acme"
+
+    # Second note file cached BEFORE a new correction should bypass stale cache once examples change
+    note = dl / "acme_feb_invoice.txt"
+    note.write_text("Acme consulting invoice February retainer", encoding="utf-8")
+
+    prompts_seen: list[str] = []
+
+    def fake_generate(url: str, model: str, prompt: str, timeout: float = 15.0) -> str:
+        prompts_seen.append(prompt)
+        return json.dumps({
+            "category": "PDFs",
+            "nested_path": "PDFs/Clients/Acme",
+            "suggested_filename": "",
+            "confidence": 0.91,
+            "reason": "Matched user Acme client convention",
+            "tags": ["acme", "invoice"],
+        })
+
+    with patch("dropsort.ai_sorter._post_ollama_generate", side_effect=fake_generate):
+        dec, _ = classify_with_ollama_structured(note, cfg, store=store)
+        assert dec is not None
+        assert dec.relative_folder == "PDFs/Clients/Acme"
+        assert "Recent user folder corrections" in prompts_seen[0]
+        assert "acme_jan_invoice.pdf" in prompts_seen[0]
+        assert "PDFs/Clients/Acme" in prompts_seen[0]
+
+        # Re-running with same corrections hits SQLite cache without invoking Ollama again
+        dec_cached, _ = classify_with_ollama_structured(note, cfg, store=store)
+        assert dec_cached is not None and len(prompts_seen) == 1
+
+        # Pass 1 taxonomy clustering also embeds learned user folders
+        tax_prompts: list[str] = []
+
+        def fake_tax(url: str, model: str, prompt: str, timeout: float = 20.0) -> str:
+            tax_prompts.append(prompt)
+            return json.dumps({"folders": ["PDFs/Clients/Acme"]})
+
+        with patch("dropsort.ai_sorter._post_ollama_generate", side_effect=fake_tax):
+            folders = propose_folder_taxonomy_with_ollama(
+                [{"name": "acme_mar_invoice.pdf", "kind": "pdf", "domain": "", "excerpt": "Acme"}],
+                cfg,
+                learning_examples=examples,
+            )
+            assert "PDFs/Clients/Acme" in folders
+            assert "Recent user folder corrections" in tax_prompts[0]
+
+    # Adding another user correction updates examples digest -> new prompt sent instead of stale cache
+    store.record_move(
+        "stripe_payout.csv",
+        dl / "stripe_payout.csv",
+        dl / "Documents" / "Tax/Stripe" / "stripe_payout.csv",
+        "Documents",
+        "Tax/Stripe",
+        "extension",
+        0.9,
+        "Moved manually to Documents / Tax/Stripe",
+        10,
+        "h2",
+        dl,
+    )
+    with patch("dropsort.ai_sorter._post_ollama_generate", side_effect=fake_generate):
+        dec2, _ = classify_with_ollama_structured(note, cfg, store=store)
+        assert dec2 is not None
+        assert len(prompts_seen) == 2
+        assert "stripe_payout.csv" in prompts_seen[1]
+
+    # PDF fallback mode also injects learning hints into its prompt
+    from pypdf import PdfWriter
+
+    ambig_pdf = dl / "mystery_doc.pdf"
+    w = PdfWriter()
+    w.add_blank_page(width=200, height=200)
+    with ambig_pdf.open("wb") as fh:
+        w.write(fh)
+    with patch("dropsort.pdf_analyzer.classify_with_ollama", wraps=None) as mock_fb:
+        mock_fb.return_value = "Finance"
+        res_pdf = classify_pdf(
+            ambig_pdf,
+            cfg.pdf_rules,
+            use_ocr_fallback=False,
+            use_ollama_fallback=True,
+            learning_examples=examples,
+        )
+        assert res_pdf.method == "ollama"
+        assert mock_fb.call_args.kwargs["learning_examples"] == examples
+
+    store.close()
+
+def test_ai_tags_and_summaries_persisted_and_searchable(tmp_path: Path) -> None:
+    """Verify AI tags and summaries persist in SQLite, index into FTS5 search, and display in FileDetailsDialog."""
+    os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    import json
+    from PySide6.QtWidgets import QApplication, QLabel
+
+    from dropsort.organizer import Organizer
+    from dropsort.ui.dialogs import FileDetailsDialog
+    from dropsort.ui.theme import get_palette
+
+    dl = tmp_path / "Downloads"
+    dl.mkdir()
+    store = HistoryStore(tmp_path / "tags.db")
+    cfg = DropSortConfig(
+        watch_dirs=[str(dl)],
+        onboarding_completed=True,
+        privacy_consent_accepted=True,
+        auto_watch=False,
+        start_at_login=False,
+        ai_smart_nesting=True,
+        use_ollama_fallback=True,
+        use_ocr_fallback=False,
+        persistent_content_indexing=True,
+    )
+    org = Organizer(cfg, store)
+
+    generic = dl / "scan_0042.txt"
+    generic.write_text("Serial #9910-B purchase proof", encoding="utf-8")
+
+    with patch(
+        "dropsort.ai_sorter._post_ollama_generate",
+        return_value=json.dumps({
+            "category": "Documents",
+            "nested_path": "Documents/Purchases/Warranties",
+            "suggested_filename": "",
+            "confidence": 0.9,
+            "reason": "Kitchen blender warranty invoice",
+            "tags": ["warranty", "appliance", "receipt"],
+        }),
+    ):
+        rec = org.organize_file(generic, check_stability=False)
+
+    assert rec is not None
+    assert rec.ai_tags == "warranty, appliance, receipt"
+    assert rec.tag_list == ["warranty", "appliance", "receipt"]
+
+    # Search by AI tag and by AI summary word even though filename is scan_0042.txt
+    by_tag = store.get_latest(search="appliance")
+    assert [r.id for r in by_tag] == [rec.id]
+    assert by_tag[0].content_snippet
+
+    by_summary = store.get_latest(search="blender")
+    assert [r.id for r in by_summary] == [rec.id]
+
+    # FileDetailsDialog renders the AI Tags row
+    app = QApplication.instance() or QApplication([])
+    dlg = FileDetailsDialog(
+        None,
+        get_palette("light"),
+        rec,
+        True,
+        "30 B",
+        "Just now",
+        {"pin": lambda: None},
+    )
+    labels = [lbl.text() for lbl in dlg.findChildren(QLabel)]
+    assert "AI Tags" in labels
+    assert "warranty, appliance, receipt" in labels
+    dlg.close()
+    app.processEvents()
+
+    # Privacy toggle (persistent_content_indexing=False): omit file content/summary from FTS while keeping tag search
+    cfg.persistent_content_indexing = False
+    generic2 = dl / "IMG_8812.txt"
+    generic2.write_text("Confidential secret body text", encoding="utf-8")
+    with patch(
+        "dropsort.ai_sorter._post_ollama_generate",
+        return_value=json.dumps({
+            "category": "Documents",
+            "nested_path": "Documents/Finance/Tax",
+            "suggested_filename": "",
+            "confidence": 0.92,
+            "reason": "Annual tax filing voucher",
+            "tags": ["tax", "deduction"],
+        }),
+    ):
+        rec2 = org.organize_file(generic2, check_stability=False)
+    assert rec2 is not None
+    assert rec2.ai_tags == "tax, deduction"
+    assert store.get_latest(search="Confidential") == []
+    by_private_tag = store.get_latest(search="deduction")
+    assert [r.id for r in by_private_tag] == [rec2.id]
+    assert "deduction" in by_private_tag[0].content_snippet
+
+    store.close()
+
+def test_plain_english_ai_rule_generator_and_ui_flow(tmp_path: Path) -> None:
+    """Verify plain-English AI rule generation validates rules, evaluates files, and opens builder UI."""
+    os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    import json
+    from PySide6.QtWidgets import QApplication
+
+    from dropsort.rules_engine import evaluate_custom_rules, generate_rule_from_english, validate_rule
+    from dropsort.ui.main_window import DropSortMainWindow
+
+    dl = tmp_path / "Downloads"
+    dl.mkdir()
+    cfg = DropSortConfig(
+        watch_dirs=[str(dl)],
+        onboarding_completed=True,
+        privacy_consent_accepted=True,
+        auto_watch=False,
+        start_at_login=False,
+        auto_check_updates=False,
+        local_only_ai=True,
+    )
+
+    with patch(
+        "dropsort.ai_sorter._post_ollama_generate",
+        return_value=json.dumps({
+            "name": "Payment Invoices",
+            "priority": 12,
+            "action_type": "move",
+            "dest_template": "PDFs/Finance/Invoices",
+            "rename_template": "",
+            "condition_group": {
+                "match": "ALL",
+                "conditions": [
+                    {"field": "extension", "operator": "is", "value": "pdf"},
+                    {"field": "size_kb", "operator": "gt", "value": "1"},
+                ],
+                "groups": [
+                    {
+                        "match": "ANY",
+                        "conditions": [
+                            {"field": "filename", "operator": "contains", "value": "stripe"},
+                            {"field": "filename", "operator": "contains", "value": "razorpay"},
+                        ],
+                        "groups": [],
+                    }
+                ],
+            },
+            "tags": ["finance", "invoices"],
+        }),
+    ):
+        rule, err = generate_rule_from_english(
+            "Move Stripe or Razorpay PDFs over 1 KB into PDFs/Finance/Invoices",
+            cfg,
+            existing_folders=["PDFs/Finance"],
+        )
+
+    assert err == "" and rule is not None
+    ok, _ = validate_rule(rule, max_depth=4)
+    assert ok is True
+    assert rule.dest_template == "PDFs/Finance/Invoices"
+    assert rule.condition_group.conditions[0].value == ".pdf"
+
+    # Evaluate the drafted rule against a matching file vs non-matching file
+    cfg.custom_rules = [rule.to_dict()]
+    stripe_pdf = dl / "stripe_receipt_aug.pdf"
+    stripe_pdf.write_bytes(b"%PDF-1.4\n" + b"0" * 2200)
+    matched_cls, hold, _why = evaluate_custom_rules(stripe_pdf, cfg, allow_disk_read=True)
+    assert hold is None and matched_cls is not None
+    assert matched_cls.relative_folder == Path("PDFs/Finance/Invoices")
+
+    other_pdf = dl / "random_notes.pdf"
+    other_pdf.write_bytes(b"%PDF-1.4\n" + b"0" * 2200)
+    non_match, _, _ = evaluate_custom_rules(other_pdf, cfg, allow_disk_read=True)
+    assert non_match is None
+
+    # Security/validation guards: remote endpoint blocked and empty condition payload rejected
+    cfg_remote = DropSortConfig(
+        watch_dirs=[str(dl)],
+        local_only_ai=True,
+        ollama_url="https://remote.example.com",
+    )
+    bad_rule, bad_err = generate_rule_from_english("Move PDFs to PDFs", cfg_remote)
+    assert bad_rule is None and "Blocked remote AI endpoint" in bad_err
+
+    with patch("dropsort.ai_sorter._post_ollama_generate", return_value=json.dumps({"condition_group": {"conditions": []}})):
+        empty_rule, empty_err = generate_rule_from_english("Move things", cfg)
+        assert empty_rule is None and empty_err
+
+    # MainWindow Rules UI integration: drafting a rule opens VisualRuleBuilderDialog with the generated draft
+    app = QApplication.instance() or QApplication([])
+    store = HistoryStore(tmp_path / "rule_ui.db")
+    cfg_path = tmp_path / "rule_ui_cfg.json"
+    with patch.object(DropSortConfig, "load", return_value=cfg), patch.object(
+        DropSortConfig, "save", lambda self, path=None: (path or cfg_path).write_text("{}", encoding="utf-8")
+    ):
+        win = DropSortMainWindow(config=cfg, store=store, start_in_tray=False)
+        win._switch_page(4)
+        win._switch_rules_section(0)
+        win.ai_rule_prompt_input.setText("Move Stripe PDFs to PDFs/Finance")
+        with patch.object(win, "_open_visual_rule_builder") as spy_builder:
+            win._on_ai_rule_generated(rule, "")
+            spy_builder.assert_called_once()
+            assert spy_builder.call_args.kwargs["existing_rule"].name == "Payment Invoices"
+            assert win.ai_rule_prompt_input.text() == ""
+        win._quitting = True
+        win.close()
+        app.processEvents()
+    store.close()
+
+def test_local_vision_model_image_classification(tmp_path: Path) -> None:
+    """Verify local Ollama vision encoding, model auto-detection, image routing, and Settings UI controls."""
+    os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    import io
+    import json
+    from PIL import Image
+    from PySide6.QtWidgets import QApplication
+
+    from dropsort.ai_sorter import (
+        _VISION_TAGS_CACHE,
+        encode_image_thumbnail_b64,
+        is_vision_model_name,
+        resolve_vision_model,
+    )
+    from dropsort.organizer import Organizer
+    from dropsort.ui.main_window import DropSortMainWindow
+
+    dl = tmp_path / "Downloads"
+    dl.mkdir()
+    img_path = dl / "IMG_9012.png"
+    Image.new("RGBA", (1200, 900), (45, 110, 210, 255)).save(img_path, format="PNG")
+
+    b64 = encode_image_thumbnail_b64(img_path, max_dim=512)
+    assert b64 and len(b64) > 100
+    assert is_vision_model_name("llama3.2-vision:11b") is True
+    assert is_vision_model_name("llava:latest") is True
+    assert is_vision_model_name("llama3.2") is False
+
+    # 1) /api/tags auto-discovery picks clip/vision family model when primary ollama_model is text-only
+    _VISION_TAGS_CACHE.clear()
+    cfg = DropSortConfig(
+        watch_dirs=[str(dl)],
+        onboarding_completed=True,
+        privacy_consent_accepted=True,
+        auto_watch=False,
+        start_at_login=False,
+        ai_smart_nesting=True,
+        use_ollama_fallback=True,
+        use_ocr_fallback=False,
+        ollama_model="llama3.2",
+        ai_vision_enabled=True,
+        ai_vision_model="",
+    )
+
+    class _FakeResp:
+        def __init__(self, obj):
+            self._raw = json.dumps(obj).encode("utf-8")
+
+        def read(self):
+            return self._raw
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    with patch(
+        "urllib.request.urlopen",
+        return_value=_FakeResp({
+            "models": [
+                {"name": "llama3.2:latest", "details": {"family": "llama"}},
+                {"name": "minicpm-v:8b", "details": {"families": ["llama", "clip"]}},
+            ]
+        }),
+    ):
+        assert resolve_vision_model(cfg) == "minicpm-v:8b"
+
+    # 2) Image with zero OCR text invokes vision model with base64 image payload and indexes visual tags/summary
+    store = HistoryStore(tmp_path / "vision.db")
+    org = Organizer(cfg, store)
+    calls: list[dict] = []
+
+    def fake_vis_generate(url: str, model: str, prompt: str, timeout: float = 15.0, images=None) -> str:
+        calls.append({"model": model, "prompt": prompt, "images": images})
+        return json.dumps({
+            "category": "Images",
+            "nested_path": "Images/UI Mockups",
+            "suggested_filename": "Blue_Dashboard_Mockup.png",
+            "confidence": 0.93,
+            "reason": "Blue interface design mockup",
+            "tags": ["ui", "mockup", "dashboard"],
+        })
+
+    with patch("dropsort.ai_sorter.resolve_vision_model", return_value="llava:13b"), patch(
+        "dropsort.ai_sorter._post_ollama_generate", side_effect=fake_vis_generate
+    ):
+        rec = org.organize_file(img_path, check_stability=False)
+
+    assert rec is not None
+    assert len(calls) == 1
+    assert calls[0]["model"] == "llava:13b"
+    assert isinstance(calls[0]["images"], list) and len(calls[0]["images"]) == 1
+    assert rec.category == "Images"
+    assert rec.subcategory == "UI Mockups"
+    assert rec.ai_tags == "ui, mockup, dashboard"
+    assert [r.id for r in store.get_latest(search="mockup")] == [rec.id]
+
+    # 3) Disabling ai_vision_enabled skips Ollama completely on blank-OCR images and routes cleanly via extension
+    cfg.ai_vision_enabled = False
+    img2 = dl / "vacation_99.png"
+    Image.new("RGB", (64, 64), (10, 180, 90)).save(img2, format="PNG")
+    with patch("dropsort.ai_sorter._post_ollama_generate", side_effect=AssertionError("Should not call Ollama")):
+        rec2 = org.organize_file(img2, check_stability=False)
+    assert rec2 is not None and rec2.category == "Images" and rec2.method == "extension"
+
+    # 4) Settings UI exposes sw_ai_vision and ai_vision_model_input
+    app = QApplication.instance() or QApplication([])
+    cfg_path = tmp_path / "vis_cfg.json"
+    with patch.object(DropSortConfig, "load", return_value=cfg), patch.object(
+        DropSortConfig, "save", lambda self, path=None: (path or cfg_path).write_text("{}", encoding="utf-8")
+    ):
+        win = DropSortMainWindow(config=cfg, store=store, start_in_tray=False)
+        win._switch_page(5)
+        win._switch_settings_section(4)
+        win.sw_ai_vision.setChecked(True)
+        win.ai_vision_model_input.setText("llama3.2-vision")
+        win._save_settings(toast_text="Vision updated")
+        assert cfg.ai_vision_enabled is True
+        assert cfg.ai_vision_model == "llama3.2-vision"
+        win._quitting = True
+        win.close()
+        app.processEvents()
+    store.close()
+
+def test_batch_prompting_and_ai_rename_templates(tmp_path: Path) -> None:
+    """Verify chunked batch Ollama classification speeds up folder reorg and honors rename templates."""
+    os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    import json
+    from PySide6.QtWidgets import QApplication
+
+    from dropsort.organizer import Organizer
+    from dropsort.ui.main_window import DropSortMainWindow
+
+    messy = tmp_path / "MessyFolder"
+    messy.mkdir()
+    names = sorted(["inv_01.txt", "q4_notes.md", "ledger.csv", "deploy.py", "contract.txt"])
+    for nm in names:
+        (messy / nm).write_text(f"Content body for {nm}", encoding="utf-8")
+
+    store = HistoryStore(tmp_path / "batch_ai.db")
+    cfg = DropSortConfig(
+        watch_dirs=[str(messy)],
+        onboarding_completed=True,
+        privacy_consent_accepted=True,
+        auto_watch=False,
+        start_at_login=False,
+        ai_smart_nesting=True,
+        use_ollama_fallback=True,
+        ai_smart_rename=True,
+        ai_rename_template="{YYYY-MM}_{Entity}_{Type}",
+        use_ocr_fallback=False,
+    )
+    org = Organizer(cfg, store)
+
+    ollama_calls: list[str] = []
+
+    def fake_ollama(url: str, model: str, prompt: str, timeout: float = 15.0) -> str:
+        ollama_calls.append(prompt)
+        if '"folders"' in prompt:
+            return json.dumps({"folders": ["Documents/Finance", "Code & Data/Scripts"]})
+        if '"items"' in prompt:
+            return json.dumps({
+                "items": [
+                    {
+                        "index": i,
+                        "category": "Code & Data" if names[i].endswith(".py") else "Documents",
+                        "nested_path": "Code & Data/Scripts" if names[i].endswith(".py") else "Documents/Finance",
+                        "suggested_filename": f"2026-12_Batch_{i}_{names[i]}",
+                        "confidence": 0.9,
+                        "reason": f"Grouped {names[i]}",
+                        "tags": ["batch", "finance" if not names[i].endswith(".py") else "script"],
+                    }
+                    for i in range(len(names))
+                ]
+            })
+        raise AssertionError(f"Unexpected single-item prompt when batch covers all items: {prompt[:120]}")
+
+    with patch("dropsort.ai_sorter._post_ollama_generate", side_effect=fake_ollama):
+        plans = org.plan_ai_folder_reorganization(messy)
+
+    # 1 Pass-1 clustering call + 1 Pass-2 batch call for all 5 files (instead of 1 + 5!)
+    assert len(ollama_calls) == 2
+    assert "{YYYY-MM}_{Entity}_{Type}" in ollama_calls[1]
+    assert len(plans) == 5
+    by_src = {p.source_path.name: p for p in plans}
+    assert by_src["deploy.py"].classification.category == "Code & Data"
+    assert by_src["inv_01.txt"].classification.relative_folder == Path("Documents/Finance")
+    assert by_src["inv_01.txt"].dest_path.name.startswith("2026-12_Batch_")
+
+    # Re-running hits SQLite cache cleanly with 0 Pass-2 batch calls (only Pass-1 taxonomy call)
+    ollama_calls.clear()
+    with patch("dropsort.ai_sorter._post_ollama_generate", side_effect=fake_ollama):
+        plans2 = org.plan_ai_folder_reorganization(messy)
+    assert len(plans2) == 5
+    assert len(ollama_calls) == 1
+
+    # Settings UI exposes ai_rename_template_combo cleanly
+    app = QApplication.instance() or QApplication([])
+    cfg_path = tmp_path / "batch_cfg.json"
+    with patch.object(DropSortConfig, "load", return_value=cfg), patch.object(
+        DropSortConfig, "save", lambda self, path=None: (path or cfg_path).write_text("{}", encoding="utf-8")
+    ):
+        win = DropSortMainWindow(config=cfg, store=store, start_in_tray=False)
+        win._switch_page(5)
+        win._switch_settings_section(4)
+        idx = win.ai_rename_template_combo.findData("{Entity}_{Subject}")
+        assert idx >= 0
+        win.ai_rename_template_combo.setCurrentIndex(idx)
+        win._save_settings(toast_text="Rename format updated")
+        assert cfg.ai_rename_template == "{Entity}_{Subject}"
         win._quitting = True
         win.close()
         app.processEvents()

@@ -164,6 +164,7 @@ from dropsort.ui.widgets import (
 )
 from dropsort.ui.workers import (
     AIFolderReorgWorker,
+    AIRuleGeneratorWorker,
     ContentBackfillWorker,
     DropOrganizeWorker,
     OrganizeWorker,
@@ -236,6 +237,7 @@ class DropSortMainWindow(QMainWindow):
         self._backfill_worker: Optional[ContentBackfillWorker] = None
         self._ai_reorg_worker: Optional[AIFolderReorgWorker] = None
         self._ai_reorg_folder: Optional[Path] = None
+        self._ai_rule_worker: Optional[AIRuleGeneratorWorker] = None
         self._update_check_worker: Optional[UpdateCheckWorker] = None
         self._update_apply_worker: Optional[UpdateApplyWorker] = None
         self._pending_update: Optional[UpdateInfo] = None
@@ -1445,6 +1447,7 @@ class DropSortMainWindow(QMainWindow):
                 self._reset_worker,
                 self._backfill_worker,
                 self._ai_reorg_worker,
+                self._ai_rule_worker,
                 self._update_check_worker,
                 self._update_apply_worker,
             )
@@ -5056,6 +5059,34 @@ class DropSortMainWindow(QMainWindow):
         self._show_toast(f"Saved rule '{dlg.built_rule.name}' v{dlg.built_rule.version} (existing files untouched)")
         self._start_background_scan()
 
+    def _generate_rule_from_english(self) -> None:
+        if self._ai_rule_worker and self._ai_rule_worker.isRunning():
+            return
+        text = self.ai_rule_prompt_input.text().strip() if hasattr(self, "ai_rule_prompt_input") else ""
+        if len(text) < 4:
+            self._show_toast("Describe the files to match and destination folder first", tone="warning")
+            return
+        if hasattr(self, "ai_rule_generate_btn"):
+            self.ai_rule_generate_btn.setEnabled(False)
+            self.ai_rule_generate_btn.setText("Drafting…")
+        folders = self._collect_all_destination_folders() if hasattr(self, "_collect_all_destination_folders") else []
+        self._ai_rule_worker = AIRuleGeneratorWorker(text, self.config, existing_folders=folders)
+        self._ai_rule_worker.finished_rule.connect(self._on_ai_rule_generated)
+        self._ai_rule_worker.start()
+
+    def _on_ai_rule_generated(self, rule_obj: object, err_msg: str) -> None:
+        if hasattr(self, "ai_rule_generate_btn"):
+            self.ai_rule_generate_btn.setEnabled(True)
+            self.ai_rule_generate_btn.setText("AI Draft Rule")
+        if self._quitting:
+            return
+        if rule_obj is None:
+            self._show_toast(err_msg or "Could not draft rule from description", tone="warning")
+            return
+        if hasattr(self, "ai_rule_prompt_input"):
+            self.ai_rule_prompt_input.clear()
+        self._open_visual_rule_builder(existing_rule=rule_obj)
+
     def _toggle_custom_rule(self, rule_id: str) -> None:
         for r in self.config.custom_rules:
             if str(r.get("rule_id")) == rule_id:
@@ -5590,6 +5621,7 @@ class DropSortMainWindow(QMainWindow):
             ("sw_ollama", self.config.use_ollama_fallback),
             ("sw_ai_nesting", self.config.ai_smart_nesting),
             ("sw_ai_rename", self.config.ai_smart_rename),
+            ("sw_ai_vision", getattr(self.config, "ai_vision_enabled", True)),
             ("sw_popup_widget", self.config.show_popup_widget),
             ("sw_quiet_hours", self.config.quiet_hours_enabled),
             ("sw_local_only_ai", self.config.local_only_ai),
@@ -5614,6 +5646,7 @@ class DropSortMainWindow(QMainWindow):
             ("confirm_thresh_combo", self.config.confirm_large_batch_threshold),
             ("confirm_large_file_combo", self.config.confirm_large_file_mb),
             ("ai_depth_combo", self.config.ai_max_depth),
+            ("ai_rename_template_combo", getattr(self.config, "ai_rename_template", "")),
             ("ocr_page_limit_combo", self.config.ocr_page_limit),
             ("restore_prot_combo", self.config.restoration_protection_mode),
             ("browser_link_combo", self.config.browser_link_hours),
@@ -5636,6 +5669,7 @@ class DropSortMainWindow(QMainWindow):
             ("user_name_input", self.config.user_name),
             ("ollama_url_input", self.config.ollama_url),
             ("ollama_model_input", self.config.ollama_model),
+            ("ai_vision_model_input", getattr(self.config, "ai_vision_model", "")),
             ("ocr_lang_input", self.config.ocr_languages),
             ("quiet_start_input", self.config.quiet_hours_start),
             ("quiet_end_input", self.config.quiet_hours_end),
@@ -5958,6 +5992,12 @@ class DropSortMainWindow(QMainWindow):
         self.config.ai_smart_nesting = self.sw_ai_nesting.isChecked()
         self.config.ai_max_depth = int(self.ai_depth_combo.currentData() or 3)
         self.config.ai_smart_rename = self.sw_ai_rename.isChecked()
+        if hasattr(self, "ai_rename_template_combo"):
+            self.config.ai_rename_template = str(self.ai_rename_template_combo.currentData() or "")
+        if hasattr(self, "sw_ai_vision"):
+            self.config.ai_vision_enabled = self.sw_ai_vision.isChecked()
+        if hasattr(self, "ai_vision_model_input"):
+            self.config.ai_vision_model = self.ai_vision_model_input.text().strip()
         self.config.ollama_url = self.ollama_url_input.text().strip() or "http://localhost:11434"
         self.config.ollama_model = self.ollama_model_input.text().strip() or "llama3.2"
         if hasattr(self, "sw_auto_updates"):

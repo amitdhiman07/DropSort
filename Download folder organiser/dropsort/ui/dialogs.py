@@ -369,6 +369,8 @@ class FileDetailsDialog(QDialog):
             ("Method", f"{record.method} ({int(record.confidence * 100)}%)"),
             ("Sorted", time_text),
         ]
+        if getattr(record, "ai_tags", ""):
+            rows.append(("AI Tags", record.ai_tags))
         if getattr(record, "batch_id", ""):
             rows.append(("Batch ID", f"#{record.batch_id}"))
         if getattr(record, "restored_path", ""):

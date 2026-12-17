@@ -90,6 +90,11 @@ class MoveRecord:
     terminal_status: str = "success"
     error_code: str = ""
     error_detail: str = ""
+    ai_tags: str = ""
+
+    @property
+    def tag_list(self) -> List[str]:
+        return [t.strip() for t in (self.ai_tags or "").split(",") if t.strip()]
 
 
 class HistoryStore:
@@ -163,6 +168,7 @@ class HistoryStore:
                 ("terminal_status", "TEXT NOT NULL DEFAULT 'success'"),
                 ("error_code", "TEXT NOT NULL DEFAULT ''"),
                 ("error_detail", "TEXT NOT NULL DEFAULT ''"),
+                ("ai_tags", "TEXT NOT NULL DEFAULT ''"),
             ):
                 if col_name not in cols:
                     self._conn.execute(f"ALTER TABLE move_history ADD COLUMN {col_name} {col_def}")
@@ -365,9 +371,20 @@ class HistoryStore:
         terminal_status: str = "success",
         error_code: str = "",
         error_detail: str = "",
+        ai_tags: str = "",
+        ai_summary: str = "",
     ) -> MoveRecord:
         now_iso = datetime.now(timezone.utc).isoformat()
         root_str = str(source_root or original_path.parent)
+        clean_tags = ", ".join(dict.fromkeys(t.strip().lower() for t in (ai_tags or "").split(",") if t.strip()))[:240]
+        index_parts: List[str] = []
+        if content_text and content_text.strip():
+            index_parts.append(content_text.strip())
+        if ai_summary and ai_summary.strip() and ai_summary.strip() not in (content_text or ""):
+            index_parts.append(f"Summary: {ai_summary.strip()}")
+        if clean_tags and (content_text or ai_summary):
+            index_parts.append(f"Tags: {clean_tags.replace(',', ' ')}")
+        index_payload = " ".join(index_parts).strip()
         with self._lock:
             # Repeated move to identical dest_path supersedes stale active record so counts/storage never double-count
             self._conn.execute(
@@ -380,8 +397,8 @@ class HistoryStore:
                     filename, original_path, dest_path, source_root, category, subcategory,
                     method, confidence, reason, file_size, file_hash, created_at, undone, batch_id,
                     operation_type, previous_operation_id, execution_mode, rule_name,
-                    ai_decision, ai_response_ms, ocr_used, terminal_status, error_code, error_detail
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ai_decision, ai_response_ms, ocr_used, terminal_status, error_code, error_detail, ai_tags
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     filename,
@@ -407,11 +424,12 @@ class HistoryStore:
                     terminal_status,
                     error_code,
                     error_detail,
+                    clean_tags,
                 ),
             )
             row_id = int(cursor.lastrowid)
-            if content_text:
-                self._upsert_content_index_locked(row_id, filename, content_text)
+            if index_payload:
+                self._upsert_content_index_locked(row_id, filename, index_payload)
             self._conn.commit()
         return MoveRecord(
             id=row_id,
@@ -439,6 +457,7 @@ class HistoryStore:
             terminal_status=terminal_status,
             error_code=error_code,
             error_detail=error_detail,
+            ai_tags=clean_tags,
         )
 
     def record_failed_operation(
@@ -549,6 +568,7 @@ class HistoryStore:
             terminal_status=str(row["terminal_status"]) if "terminal_status" in keys else "success",
             error_code=str(row["error_code"]) if "error_code" in keys else "",
             error_detail=str(row["error_detail"]) if "error_detail" in keys else "",
+            ai_tags=str(row["ai_tags"]) if "ai_tags" in keys else "",
         )
 
     def get_latest(
@@ -623,18 +643,18 @@ class HistoryStore:
                 clauses.append(
                     "(filename LIKE ? OR original_path LIKE ? OR dest_path LIKE ? OR batch_id LIKE ? "
                     "OR category LIKE ? OR COALESCE(subcategory, '') LIKE ? "
-                    "OR reason LIKE ? OR source_root LIKE ? "
+                    "OR reason LIKE ? OR source_root LIKE ? OR COALESCE(ai_tags, '') LIKE ? "
                     "OR id IN (SELECT record_id FROM file_content_fts WHERE file_content_fts MATCH ?))"
                 )
-                params.extend([like, like, like, like, like, like, like, like, fts_query])
+                params.extend([like, like, like, like, like, like, like, like, like, fts_query])
             else:
                 clauses.append(
                     "(filename LIKE ? OR original_path LIKE ? OR dest_path LIKE ? OR batch_id LIKE ? "
                     "OR category LIKE ? OR COALESCE(subcategory, '') LIKE ? "
-                    "OR reason LIKE ? OR source_root LIKE ? "
+                    "OR reason LIKE ? OR source_root LIKE ? OR COALESCE(ai_tags, '') LIKE ? "
                     "OR id IN (SELECT record_id FROM file_content_index WHERE content_text LIKE ?))"
                 )
-                params.extend([like, like, like, like, like, like, like, like, like])
+                params.extend([like, like, like, like, like, like, like, like, like, like])
 
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         limit_sql = f"LIMIT {int(limit)}" if limit and limit > 0 else ""
@@ -658,7 +678,10 @@ class HistoryStore:
         records: List[MoveRecord] = []
         for r in rows:
             rec = self._row_to_record(r)
-            rec.content_snippet = snippets_by_id.get(rec.id, "")
+            snip = snippets_by_id.get(rec.id, "")
+            if not snip and query_text and rec.ai_tags and any(t in rec.ai_tags.lower() for t in query_text.lower().split()):
+                snip = f"Tags: {rec.ai_tags}"
+            rec.content_snippet = snip
             records.append(rec)
         return records
 
@@ -1213,13 +1236,18 @@ class HistoryStore:
         new_subcategory: Optional[str],
         new_reason: str,
         operation_type: Optional[str] = None,
+        mark_corrected: bool = False,
     ) -> None:
         with self._lock:
             self._conn.execute(
                 """
                 UPDATE move_history
                 SET filename = ?, dest_path = ?, category = ?, subcategory = ?, reason = ?,
-                    operation_type = COALESCE(?, operation_type)
+                    operation_type = COALESCE(?, operation_type),
+                    ai_decision = CASE
+                        WHEN ? = 1 AND (ai_decision != '' OR method LIKE 'ollama%') THEN 'corrected'
+                        ELSE ai_decision
+                    END
                 WHERE id = ?
                 """,
                 (
@@ -1229,6 +1257,7 @@ class HistoryStore:
                     new_subcategory,
                     new_reason,
                     operation_type,
+                    1 if mark_corrected else 0,
                     record_id,
                 ),
             )
@@ -1995,6 +2024,54 @@ class HistoryStore:
                 (file_hash, model_name, cache_mode, result_json, now_iso),
             )
             self._conn.commit()
+
+    def get_ai_learning_examples(self, limit: int = 10) -> List[Dict[str, str]]:
+        """Return recent user-corrected and manually reclassified file moves for few-shot AI prompts."""
+        cap = max(1, int(limit))
+        with self._lock:
+            if self._closed:
+                return []
+            rows = self._conn.execute(
+                """
+                SELECT filename, category, subcategory, reason, ai_decision
+                FROM move_history
+                WHERE undone = 0
+                  AND (ai_decision = 'corrected' OR reason LIKE 'Moved manually to %')
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (cap * 5,),
+            ).fetchall()
+
+        examples: List[Dict[str, str]] = []
+        seen_names: set = set()
+        folder_counts: Dict[str, int] = {}
+        for row in rows:
+            fname = str(row["filename"] or "").strip()
+            cat = str(row["category"] or "").strip()
+            sub = str(row["subcategory"] or "").strip()
+            if not fname or not cat:
+                continue
+            dest_folder = f"{cat}/{sub}" if sub else cat
+            name_key = fname.lower()
+            if name_key in seen_names:
+                continue
+            # Keep up to 2 examples per folder so diverse user preferences remain represented
+            if folder_counts.get(dest_folder.lower(), 0) >= 2:
+                continue
+            seen_names.add(name_key)
+            folder_counts[dest_folder.lower()] = folder_counts.get(dest_folder.lower(), 0) + 1
+            examples.append(
+                {
+                    "filename": fname,
+                    "dest_folder": dest_folder,
+                    "category": cat,
+                    "subcategory": sub,
+                }
+            )
+            if len(examples) >= cap:
+                break
+        return examples
 
     def close(self) -> None:
         with self._lock:

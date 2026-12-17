@@ -357,6 +357,9 @@ class DropSortConfig:
     ai_max_depth: int = 3
     ai_confidence_threshold: float = 0.72
     ai_smart_rename: bool = False
+    ai_rename_template: str = ""
+    ai_vision_enabled: bool = True
+    ai_vision_model: str = ""
     ollama_url: str = "http://localhost:11434"
     ollama_model: str = "llama3.2"
     use_ocr_fallback: bool = True

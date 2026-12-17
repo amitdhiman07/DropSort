@@ -245,6 +245,7 @@ def classify_with_ollama(
     timeout: float = 12.0,
     local_only_ai: bool = True,
     authorized_endpoints: Optional[List[str]] = None,
+    learning_examples: Optional[List[Dict[str, str]]] = None,
 ) -> Optional[str]:
     """Classify ambiguous PDF text using a local open-source Ollama model."""
     allowed, _reason = _is_endpoint_permitted(ollama_url, local_only_ai, authorized_endpoints)
@@ -252,9 +253,21 @@ def classify_with_ollama(
         return None
     options = categories + [fallback_category]
     excerpt = (text or "").strip()[:1800]
+    hint_lines: List[str] = []
+    for ex in (learning_examples or [])[:8]:
+        fn = str(ex.get("filename") or "").strip()[:60]
+        sub = str(ex.get("subcategory") or ex.get("dest_folder") or "").strip()[:60]
+        if fn and sub:
+            hint_lines.append(f"- '{fn}' -> '{sub}'")
+    hints_block = (
+        "Recent user corrections (follow these preferences for similar files):\n" + "\n".join(hint_lines) + "\n"
+        if hint_lines
+        else ""
+    )
     prompt = (
         "Classify this PDF into exactly ONE category from the list below.\n"
         f"Categories: {', '.join(options)}\n"
+        f"{hints_block}"
         f"Filename: {filename}\n"
         f"Content excerpt:\n{excerpt}\n\n"
         "Respond with ONLY the exact category name from the list."
@@ -328,6 +341,7 @@ def classify_pdf(
     authorized_endpoints: Optional[List[str]] = None,
     ocr_max_pages: int = 2,
     ocr_languages: str = "eng",
+    learning_examples: Optional[List[Dict[str, str]]] = None,
 ) -> PdfClassification:
     """Analyze a PDF safely and determine its content-based subfolder."""
     # Guard 1: Large PDFs (>50 MB) use instant filename matching to avoid UI/watcher stalls
@@ -394,6 +408,7 @@ def classify_pdf(
             model=ollama_model,
             local_only_ai=local_only_ai,
             authorized_endpoints=authorized_endpoints,
+            learning_examples=learning_examples,
         )
         if ai_cat:
             return PdfClassification(

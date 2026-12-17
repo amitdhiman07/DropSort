@@ -90,6 +90,28 @@ def build_rules_page(win: DropSortMainWindow) -> QWidget:
     bar_all.addWidget(exp_btn)
     ta_lay.addLayout(bar_all)
 
+    ai_rule_card = QFrame()
+    ai_rule_card.setObjectName("SubPanel")
+    ar_lay = QHBoxLayout(ai_rule_card)
+    ar_lay.setContentsMargins(12, 8, 12, 8)
+    ar_lay.setSpacing(8)
+    win.ai_rule_prompt_input = QLineEdit()
+    win.ai_rule_prompt_input.setFixedHeight(32)
+    win.ai_rule_prompt_input.setPlaceholderText(
+        "Describe a rule in plain English (e.g. Move Stripe PDFs over 50 KB to PDFs/Finance/Invoices)…"
+    )
+    win.ai_rule_prompt_input.returnPressed.connect(win._generate_rule_from_english)
+    win.ai_rule_generate_btn = QPushButton("AI Draft Rule")
+    win.ai_rule_generate_btn.setObjectName("PrimaryBtn")
+    win.ai_rule_generate_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+    win.ai_rule_generate_btn.setToolTip(
+        "Use local Ollama AI to turn plain English into an editable rule preview"
+    )
+    win.ai_rule_generate_btn.clicked.connect(win._generate_rule_from_english)
+    ar_lay.addWidget(win.ai_rule_prompt_input, stretch=1)
+    ar_lay.addWidget(win.ai_rule_generate_btn)
+    ta_lay.addWidget(ai_rule_card)
+
     all_sheet = QFrame()
     all_sheet.setObjectName("SurfaceSheet")
     as_lay = QVBoxLayout(all_sheet)

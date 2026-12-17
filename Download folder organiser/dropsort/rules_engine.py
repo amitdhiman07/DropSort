@@ -935,3 +935,25 @@ def import_rules_json(input_path: Path, config: DropSortConfig) -> Tuple[int, in
         existing_ids.add(rule.rule_id)
         imported += 1
     return imported, rejected, notes
+
+
+def generate_rule_from_english(
+    instruction: str,
+    config: DropSortConfig,
+    existing_folders: Optional[List[str]] = None,
+) -> Tuple[Optional[AutomationRule], str]:
+    """Generate and validate a deterministic AutomationRule from a plain-English request via local Ollama."""
+    from dropsort.ai_sorter import generate_automation_rule_from_prompt
+
+    rule_dict, err = generate_automation_rule_from_prompt(
+        instruction,
+        config,
+        existing_folders=existing_folders,
+    )
+    if rule_dict is None:
+        return None, err
+    rule = AutomationRule.from_dict(rule_dict)
+    ok, val_err = validate_rule(rule, max_depth=max(4, int(config.ai_max_depth) + 1))
+    if not ok:
+        return None, val_err
+    return rule, ""

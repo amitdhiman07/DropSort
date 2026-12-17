@@ -17,6 +17,7 @@ from typing import Callable, Dict, List, Optional, Tuple, TypeVar
 from dropsort.browser_links import BrowserLinks
 from dropsort.ai_sorter import (
     _SKIP_DIR_NAMES,
+    classify_batch_with_ollama_structured,
     classify_with_ollama_structured,
     discover_existing_folders,
     extract_file_ai_context,
@@ -591,6 +592,11 @@ class Organizer:
         if total_files == 0:
             return []
 
+        learning_examples = (
+            self.store.get_ai_learning_examples(limit=10)
+            if (self.config.ai_smart_nesting or self.config.use_ollama_fallback)
+            else []
+        )
         plans: List[MovePlan] = []
         handled_groups: set = set()
         seen_idx = 0
@@ -615,6 +621,7 @@ class Organizer:
                     self.config,
                     existing_folders=hints,
                     store=self.store,
+                    learning_examples=learning_examples,
                 )
                 if cls is not None:
                     plans.append(self._build_plan_for_classification(entry, root, cls))
@@ -681,10 +688,29 @@ class Organizer:
                 }
             )
 
+        learning_examples = self.store.get_ai_learning_examples(limit=10)
         taxonomy = propose_folder_taxonomy_with_ollama(
             summaries,
             self.config,
             existing_folders=existing_folders,
+            learning_examples=learning_examples,
+        )
+
+        batch_items = [
+            (fp, contexts[fp][0], contexts[fp][1], contexts[fp][2])
+            for fp in files
+        ]
+        batch_decisions = classify_batch_with_ollama_structured(
+            batch_items,
+            self.config,
+            existing_folders=taxonomy,
+            store=self.store,
+            learning_examples=learning_examples,
+            progress_cb=(
+                (lambda c, t, msg: progress_cb(total + c, total * 2, msg))
+                if progress_cb
+                else None
+            ),
         )
 
         plans: List[MovePlan] = []
@@ -692,14 +718,7 @@ class Organizer:
             if progress_cb:
                 progress_cb(total + idx, total * 2, f"Planning {fpath.name}")
             kind, excerpt, domains = contexts[fpath]
-            decision, _ = classify_with_ollama_structured(
-                path=fpath,
-                config=self.config,
-                existing_folders=taxonomy,
-                domains=domains,
-                context_override=(kind, excerpt),
-                store=self.store,
-            )
+            decision = batch_decisions.get(fpath)
             classification: Optional[ClassificationResult] = None
             if decision is not None:
                 classification = ClassificationResult(
@@ -710,7 +729,13 @@ class Organizer:
                     confidence=decision.confidence,
                     reason=decision.reason,
                     suggested_name=decision.suggested_name,
-                    content_text=_combine_content_signals(excerpt, domains),
+                    content_text=_combine_content_signals(
+                        excerpt,
+                        domains,
+                        tags=decision.tags,
+                        summary=decision.reason,
+                    ),
+                    tags=list(decision.tags),
                 )
             else:
                 classification = classify_file(
@@ -886,6 +911,7 @@ class Organizer:
         ai_dec = plan.ai_decision
         if not ai_dec and plan.classification.method.startswith("ollama"):
             ai_dec = "accepted" if execution_mode == "automatic" or plan.approved else "pending"
+        idx_enabled = bool(getattr(self.config, "persistent_content_indexing", True))
         return self.store.record_move(
             filename=final_dest.name,
             original_path=src,
@@ -899,16 +925,18 @@ class Organizer:
             file_hash=file_hash,
             source_root=plan.source_root or src.parent,
             batch_id=batch_id,
-            content_text=(
-                plan.classification.content_text
-                if getattr(self.config, "persistent_content_indexing", True)
-                else ""
-            ),
+            content_text=plan.classification.content_text if idx_enabled else "",
             operation_type="ai_reorg" if plan.classification.method == "ollama-nested" else "move",
             execution_mode=execution_mode,
             rule_name=plan.classification.reason[:60] if plan.classification.reason else plan.classification.method,
             ai_decision=ai_dec,
             ocr_used=("ocr" in plan.classification.method.lower()),
+            ai_tags=", ".join(getattr(plan.classification, "tags", []) or []),
+            ai_summary=(
+                plan.classification.reason
+                if idx_enabled and plan.classification.method.startswith("ollama")
+                else ""
+            ),
         )
 
     # ------------------------------------------------------------------ browser links
@@ -1216,6 +1244,7 @@ class Organizer:
             new_category=new_category,
             new_subcategory=new_subcategory,
             new_reason=f"Moved manually to {dest_label}",
+            mark_corrected=True,
         )
         return True, f"Moved '{final_dest.name}' to {dest_label}"
 

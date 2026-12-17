@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from fnmatch import fnmatch
 from pathlib import Path
 import re
@@ -10,7 +10,11 @@ from typing import Dict, List, Optional, Tuple
 
 from PIL import Image
 
-from dropsort.ai_sorter import classify_with_ollama_structured, extract_file_ai_context
+from dropsort.ai_sorter import (
+    classify_with_ollama_structured,
+    extract_file_ai_context,
+    resolve_vision_model,
+)
 from dropsort.config import DEFAULT_CATEGORY_EXTENSIONS, DropSortConfig
 from dropsort.extension_registry import (
     evaluate_protection,
@@ -62,6 +66,7 @@ class ClassificationResult:
     reason: str
     suggested_name: Optional[str] = None
     content_text: str = ""
+    tags: List[str] = field(default_factory=list)
 
 
 def _is_ignorable_name(path: Path, config: DropSortConfig, allow_disk_metadata: bool = True) -> bool:
@@ -207,10 +212,21 @@ def match_domain_rule(domains: List[str], domain_rules: Dict[str, str]) -> Optio
     return None
 
 
-def _combine_content_signals(base_text: str, domains: List[str]) -> str:
+def _combine_content_signals(
+    base_text: str,
+    domains: List[str],
+    tags: Optional[List[str]] = None,
+    summary: str = "",
+) -> str:
     parts = []
     if base_text.strip():
         parts.append(base_text.strip())
+    if summary.strip() and summary.strip() not in (base_text or ""):
+        parts.append(f"Summary: {summary.strip()}")
+    if tags:
+        clean_tags = [str(t).strip().lower() for t in tags if str(t).strip()]
+        if clean_tags:
+            parts.append("Tags: " + " ".join(clean_tags))
     if domains:
         parts.append("Downloaded from " + ", ".join(domains))
     return " ".join(parts)[:6000]
@@ -473,6 +489,7 @@ def _try_ai_nested_classification(
     context_override: Optional[Tuple[str, str]] = None,
     skip_categories: Optional[set] = None,
     store=None,
+    learning_examples: Optional[List[Dict[str, str]]] = None,
 ) -> Optional[ClassificationResult]:
     """Attempt structured local AI nested classification when ai_smart_nesting is enabled."""
     if not config.ai_smart_nesting:
@@ -484,6 +501,7 @@ def _try_ai_nested_classification(
         domains=domains,
         context_override=context_override,
         store=store,
+        learning_examples=learning_examples,
     )
     if decision is None:
         return None
@@ -499,7 +517,13 @@ def _try_ai_nested_classification(
         confidence=decision.confidence,
         reason=decision.reason,
         suggested_name=decision.suggested_name,
-        content_text=_combine_content_signals(excerpt, domains or []),
+        content_text=_combine_content_signals(
+            excerpt,
+            domains or [],
+            tags=decision.tags,
+            summary=decision.reason,
+        ),
+        tags=list(decision.tags),
     )
 
 
@@ -508,6 +532,7 @@ def inspect_file_route(
     config: DropSortConfig,
     existing_folders: Optional[List[str]] = None,
     store=None,
+    learning_examples: Optional[List[Dict[str, str]]] = None,
 ) -> Tuple[Optional[ClassificationResult], Optional[str], Optional[str]]:
     """Evaluate protections, ambiguity, and routing returning ``(result, hold_action, hold_reason)``."""
     if not path.exists() or path.is_dir():
@@ -546,6 +571,10 @@ def inspect_file_route(
             return c_res, None, None
 
     domains = get_download_origin_domains(path)
+    if learning_examples is None and store is not None and (
+        config.ai_smart_nesting or config.use_ollama_fallback
+    ) and hasattr(store, "get_ai_learning_examples"):
+        learning_examples = store.get_ai_learning_examples(limit=10)
 
     # 1. PDFs -> verify %PDF- header if non-empty (EXT-15), then content-based subfolder
     if path.suffix.lower() == ".pdf":
@@ -569,6 +598,7 @@ def inspect_file_route(
                     domains=domains,
                     context_override=(kind, excerpt),
                     store=store,
+                    learning_examples=learning_examples,
                 )
                 if ai_res is not None:
                     if not ai_res.suggested_name and config.smart_pdf_rename:
@@ -587,6 +617,7 @@ def inspect_file_route(
             authorized_endpoints=list(getattr(config, "authorized_remote_endpoints", [])),
             ocr_max_pages=max(1, int(getattr(config, "ocr_page_limit", 10))),
             ocr_languages=str(getattr(config, "ocr_languages", "eng") or "eng"),
+            learning_examples=learning_examples,
         )
         subcat = pdf_res.subcategory
         method = pdf_res.method
@@ -646,8 +677,9 @@ def inspect_file_route(
             else set()
         )
         kind, excerpt = extract_file_ai_context(path, use_ocr=config.use_ocr_fallback)
-        # Only run AI on non-PDFs when we have textual/archive/OCR context or unmatched file
-        if excerpt or base_res is None:
+        has_vision = kind == "image" and bool(resolve_vision_model(config))
+        # Only run AI on non-PDFs when we have textual/archive/OCR context, visual model, or unmatched file
+        if excerpt or base_res is None or has_vision:
             ai_res = _try_ai_nested_classification(
                 path,
                 config,
@@ -656,6 +688,7 @@ def inspect_file_route(
                 context_override=(kind, excerpt),
                 skip_categories=skip_cats,
                 store=store,
+                learning_examples=learning_examples,
             )
             if ai_res is not None:
                 return ai_res, None, None
@@ -669,6 +702,7 @@ def classify_file(
     config: DropSortConfig,
     existing_folders: Optional[List[str]] = None,
     store=None,
+    learning_examples: Optional[List[Dict[str, str]]] = None,
 ) -> Optional[ClassificationResult]:
     """Determine destination category and folder for a downloaded file."""
     result, _action, _reason = inspect_file_route(
@@ -676,5 +710,6 @@ def classify_file(
         config,
         existing_folders=existing_folders,
         store=store,
+        learning_examples=learning_examples,
     )
     return result

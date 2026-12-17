@@ -599,7 +599,31 @@ def build_settings_page(win: DropSortMainWindow) -> QWidget:
     ol_h.addWidget(win.ollama_url_input)
     ol_h.addWidget(win.ollama_model_input)
     ol_h.addWidget(test_ol_btn)
-    _add_row(4, sec4_adv_rows, "Ollama server and model", "Local server address and model name (e.g. llama3.2).", ol_ctrl, "ollama url model test", is_last=True)
+    _add_row(4, sec4_adv_rows, "Ollama server and model", "Local server address and model name (e.g. llama3.2).", ol_ctrl, "ollama url model test")
+
+    win.sw_ai_vision = MaterialSwitch(win.palette)
+    win.sw_ai_vision.setChecked(bool(getattr(win.config, "ai_vision_enabled", True)))
+    win.ai_vision_model_input = QLineEdit(str(getattr(win.config, "ai_vision_model", "") or ""))
+    win.ai_vision_model_input.setFixedSize(188, 32)
+    win.ai_vision_model_input.setPlaceholderText("auto (e.g. llama3.2-vision)")
+    vis_ctrl = QWidget()
+    vis_h = QHBoxLayout(vis_ctrl)
+    vis_h.setContentsMargins(0, 0, 0, 0)
+    vis_h.setSpacing(8)
+    vis_h.addWidget(win.ai_vision_model_input)
+    vis_h.addWidget(win.sw_ai_vision)
+    _add_row(4, sec4_adv_rows, "Visual image understanding", "Inspect screenshots and photos using a local vision model when available.", vis_ctrl, "vision image llava screenshot")
+
+    win.ai_rename_template_combo = win._make_combo()
+    win.ai_rename_template_combo.setFixedWidth(250)
+    win.ai_rename_template_combo.addItem("Auto (descriptive AI name)", "")
+    win.ai_rename_template_combo.addItem("{YYYY-MM}_{Entity}_{Type}", "{YYYY-MM}_{Entity}_{Type}")
+    win.ai_rename_template_combo.addItem("{Entity}_{Subject}", "{Entity}_{Subject}")
+    win.ai_rename_template_combo.addItem("{YYYY}_{Subject}", "{YYYY}_{Subject}")
+    rt_idx = win.ai_rename_template_combo.findData(str(getattr(win.config, "ai_rename_template", "") or ""))
+    if rt_idx >= 0:
+        win.ai_rename_template_combo.setCurrentIndex(rt_idx)
+    _add_row(4, sec4_adv_rows, "AI rename format", "Optional structured pattern when AI or smart PDF renaming is active.", win.ai_rename_template_combo, "rename template format filename", is_last=True)
 
     sec4_adv_panel = CollapsiblePanel(
         "Connection & recognition tuning",
@@ -611,7 +635,7 @@ def build_settings_page(win: DropSortMainWindow) -> QWidget:
     win._settings_collapsible_map.setdefault(4, []).append(
         (sec4_adv_panel, win._settings_section_rows[4][-len(sec4_adv_rows):])
     )
-    win._switches.extend([win.sw_ocr, win.sw_ollama, win.sw_ai_nesting, win.sw_ai_rename])
+    win._switches.extend([win.sw_ocr, win.sw_ollama, win.sw_ai_nesting, win.sw_ai_rename, win.sw_ai_vision])
     win.settings_stack.addWidget(
         _build_section_scroll(sec4_rows, [ai_status_sheet], advanced_rows=sec4_adv_rows, advanced_panel=sec4_adv_panel)
     )
@@ -1061,6 +1085,9 @@ def build_settings_page(win: DropSortMainWindow) -> QWidget:
     win.confirm_large_file_combo.activated.connect(lambda _i: win._save_settings(toast_text="Large file confirmation updated"))
     win.ollama_url_input.editingFinished.connect(lambda: win._save_settings(toast_text="Ollama URL saved"))
     win.ollama_model_input.editingFinished.connect(lambda: win._save_settings(toast_text="Ollama model saved"))
+    win.sw_ai_vision.toggled.connect(lambda _v: win._save_settings(toast_text="Visual image AI updated"))
+    win.ai_vision_model_input.editingFinished.connect(lambda: win._save_settings(toast_text="Vision model saved"))
+    win.ai_rename_template_combo.activated.connect(lambda _i: win._save_settings(toast_text="AI rename format updated"))
     win.screenshots_dir_input.editingFinished.connect(lambda: win._save_settings(toast_text="Folder name updated"))
     win.pdfs_dir_input.editingFinished.connect(lambda: win._save_settings(toast_text="Folder name updated"))
     win.other_dir_input.editingFinished.connect(lambda: win._save_settings(toast_text="Folder for other files updated"))
