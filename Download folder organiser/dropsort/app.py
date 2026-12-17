@@ -81,12 +81,15 @@ def run_gui(start_in_tray: bool = False) -> int:
     """Launch the PySide6 desktop and system tray application."""
     from pathlib import Path
 
-    from PySide6.QtCore import QEvent, QObject
+    from PySide6.QtCore import QEvent, QObject, QTimer
     from PySide6.QtGui import QIcon
     from PySide6.QtNetwork import QLocalServer, QLocalSocket
     from PySide6.QtWidgets import QApplication
 
-    from dropsort.ui.macos_native import set_macos_process_name
+    from dropsort.ui.macos_native import (
+        install_macos_dock_reopen_handler,
+        set_macos_process_name,
+    )
     from dropsort.ui.main_window import DropSortMainWindow
 
     if sys.platform == "win32":
@@ -133,12 +136,15 @@ def run_gui(start_in_tray: bool = False) -> int:
 
     class _DockReopenFilter(QObject):
         def eventFilter(self, watched, event) -> bool:  # noqa: N802
-            if event.type() == QEvent.Type.ApplicationActivate and not window.isVisible():
+            if event.type() == QEvent.Type.ApplicationActivate and (
+                not window.isVisible() or window.isMinimized()
+            ):
                 window._show_window()
             return False
 
     dock_filter = _DockReopenFilter(app)
     app.installEventFilter(dock_filter)
+    install_macos_dock_reopen_handler(lambda: QTimer.singleShot(0, window._show_window))
 
     def _on_new_connection() -> None:
         conn = instance_server.nextPendingConnection()
@@ -159,7 +165,7 @@ def run_gui(start_in_tray: bool = False) -> int:
 
     app.aboutToQuit.connect(_on_about_to_quit)
 
-    if not start_in_tray:
+    if not window._start_in_tray:
         window.show()
     return app.exec()
 

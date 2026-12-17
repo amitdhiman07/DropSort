@@ -30,6 +30,19 @@ from dropsort.ui.theme import Palette
 from dropsort.ui.widgets import ModernDropdown, draw_glossy_folder_shell, folder_status_colors
 
 
+def _apply_dialog_card_shadow(
+    card: QWidget, blur: int = 32, y_offset: int = 10, alpha: int = 75
+) -> None:
+    """Attach soft shadow outside Windows (win32 skips CPU blur rasterization for snappy dialogs)."""
+    if sys.platform == "win32":
+        return
+    shadow = QGraphicsDropShadowEffect(card)
+    shadow.setBlurRadius(blur)
+    shadow.setOffset(0, y_offset)
+    shadow.setColor(QColor(0, 0, 0, alpha))
+    card.setGraphicsEffect(shadow)
+
+
 class _FolderDialogCard(QFrame):
     """3D glossy folder dialog shell (green for success, red for warning/error, cobalt for info)."""
 
@@ -98,11 +111,7 @@ class ConfirmDialog(QDialog):
 
         self.card = _FolderDialogCard(palette, tone)
         self.card.setStyleSheet("#ConfirmCard { background: transparent; border: none; }")
-        shadow = QGraphicsDropShadowEffect(self.card)
-        shadow.setBlurRadius(32)
-        shadow.setOffset(0, 10)
-        shadow.setColor(QColor(0, 0, 0, 75))
-        self.card.setGraphicsEffect(shadow)
+        _apply_dialog_card_shadow(self.card, blur=32, y_offset=10, alpha=75)
 
         lay = QVBoxLayout(self.card)
         lay.setContentsMargins(24, 46, 24, 22)
@@ -314,11 +323,7 @@ class FileDetailsDialog(QDialog):
         tone = "error" if not exists_on_disk else "info"
         self.card = _FolderDialogCard(palette, tone)
         self.card.setStyleSheet("#ConfirmCard { background: transparent; border: none; }")
-        shadow = QGraphicsDropShadowEffect(self.card)
-        shadow.setBlurRadius(32)
-        shadow.setOffset(0, 10)
-        shadow.setColor(QColor(0, 0, 0, 75))
-        self.card.setGraphicsEffect(shadow)
+        _apply_dialog_card_shadow(self.card, blur=32, y_offset=10, alpha=75)
 
         lay = QVBoxLayout(self.card)
         lay.setContentsMargins(24, 46, 24, 22)
@@ -476,11 +481,7 @@ class NeedsAttentionDialog(QDialog):
         tone = "warning" if issues else "success"
         self.card = _FolderDialogCard(palette, tone)
         self.card.setStyleSheet("#ConfirmCard { background: transparent; border: none; }")
-        shadow = QGraphicsDropShadowEffect(self.card)
-        shadow.setBlurRadius(32)
-        shadow.setOffset(0, 10)
-        shadow.setColor(QColor(0, 0, 0, 75))
-        self.card.setGraphicsEffect(shadow)
+        _apply_dialog_card_shadow(self.card, blur=32, y_offset=10, alpha=75)
 
         lay = QVBoxLayout(self.card)
         lay.setContentsMargins(24, 46, 24, 22)
@@ -595,11 +596,7 @@ class PlanReviewDialog(QDialog):
         self.card = _FolderDialogCard(palette, "info")
         self.card.setMinimumWidth(480)
         self.card.setMaximumWidth(560)
-        shadow = QGraphicsDropShadowEffect(self.card)
-        shadow.setBlurRadius(34)
-        shadow.setOffset(0, 12)
-        shadow.setColor(QColor(0, 0, 0, 80 if palette.name == "light" else 155))
-        self.card.setGraphicsEffect(shadow)
+        _apply_dialog_card_shadow(self.card, blur=34, y_offset=12, alpha=80 if palette.name == "light" else 155)
 
         lay = QVBoxLayout(self.card)
         lay.setContentsMargins(24, 34, 24, 22)
@@ -795,11 +792,7 @@ class ConflictResolutionDialog(QDialog):
         self.card = _FolderDialogCard(palette, "warning")
         self.card.setMinimumWidth(450)
         self.card.setMaximumWidth(530)
-        shadow = QGraphicsDropShadowEffect(self.card)
-        shadow.setBlurRadius(34)
-        shadow.setOffset(0, 12)
-        shadow.setColor(QColor(0, 0, 0, 80 if palette.name == "light" else 155))
-        self.card.setGraphicsEffect(shadow)
+        _apply_dialog_card_shadow(self.card, blur=34, y_offset=12, alpha=80 if palette.name == "light" else 155)
 
         lay = QVBoxLayout(self.card)
         lay.setContentsMargins(24, 34, 24, 22)
@@ -900,11 +893,7 @@ class UndoConflictDialog(QDialog):
         self.card = _FolderDialogCard(palette, "warning")
         self.card.setMinimumWidth(470)
         self.card.setMaximumWidth(560)
-        shadow = QGraphicsDropShadowEffect(self.card)
-        shadow.setBlurRadius(34)
-        shadow.setOffset(0, 12)
-        shadow.setColor(QColor(0, 0, 0, 80 if palette.name == "light" else 155))
-        self.card.setGraphicsEffect(shadow)
+        _apply_dialog_card_shadow(self.card, blur=34, y_offset=12, alpha=80 if palette.name == "light" else 155)
 
         lay = QVBoxLayout(self.card)
         lay.setContentsMargins(24, 34, 24, 22)
@@ -996,11 +985,7 @@ class RestorationProtectionsDialog(QDialog):
         self.card = _FolderDialogCard(palette, "info")
         self.card.setMinimumWidth(480)
         self.card.setMaximumWidth(580)
-        shadow = QGraphicsDropShadowEffect(self.card)
-        shadow.setBlurRadius(34)
-        shadow.setOffset(0, 12)
-        shadow.setColor(QColor(0, 0, 0, 80 if palette.name == "light" else 155))
-        self.card.setGraphicsEffect(shadow)
+        _apply_dialog_card_shadow(self.card, blur=34, y_offset=12, alpha=80 if palette.name == "light" else 155)
 
         lay = QVBoxLayout(self.card)
         lay.setContentsMargins(24, 34, 24, 22)
@@ -1148,11 +1133,7 @@ class VisualRuleBuilderDialog(QDialog):
         self.card = _FolderDialogCard(palette, "info")
         self.card.setMinimumWidth(560)
         self.card.setMaximumWidth(640)
-        shadow = QGraphicsDropShadowEffect(self.card)
-        shadow.setBlurRadius(34)
-        shadow.setOffset(0, 12)
-        shadow.setColor(QColor(0, 0, 0, 80 if palette.name == "light" else 155))
-        self.card.setGraphicsEffect(shadow)
+        _apply_dialog_card_shadow(self.card, blur=34, y_offset=12, alpha=80 if palette.name == "light" else 155)
 
         lay = QVBoxLayout(self.card)
         lay.setContentsMargins(24, 34, 24, 22)

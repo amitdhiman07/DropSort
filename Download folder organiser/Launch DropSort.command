@@ -17,9 +17,12 @@ for arg in "$@"; do
     esac
 done
 
-# Clear Gatekeeper quarantine so DropSort.app opens cleanly on macOS 15+ Sequoia
+# Clear Gatekeeper quarantine so DropSort.app and its Python runtime open cleanly on macOS 15+ Sequoia
 if command -v xattr >/dev/null 2>&1; then
-    xattr -dr com.apple.quarantine "$PROJECT_DIR/DropSort.app" "$PROJECT_DIR/Launch DropSort.command" 2>/dev/null || true
+    xattr -dr com.apple.quarantine "$PROJECT_DIR/DropSort.app" "$PROJECT_DIR/Launch DropSort.command" "$PROJECT_DIR/dropsort" 2>/dev/null || true
+    if [ -d "$PROJECT_DIR/.venv" ]; then
+        xattr -dr com.apple.quarantine "$PROJECT_DIR/.venv" 2>/dev/null || true
+    fi
 fi
 chmod +x "$PROJECT_DIR/DropSort.app/Contents/MacOS/DropSort" 2>/dev/null || true
 chmod +x "$PROJECT_DIR/Launch DropSort.command" 2>/dev/null || true

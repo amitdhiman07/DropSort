@@ -287,3 +287,79 @@ def test_module06_settings_sections_privacy_ai_ocr_backups_health_and_shortcuts(
         win.close()
         app.processEvents()
     store2.close()
+
+
+def test_macos_dock_reopen_and_windows_ui_hotpath_optimizations(tmp_path: Path) -> None:
+    """Verify Dock reopen recovery, batched scandir existence/size lookups, and UI refresh memoization."""
+    import sys
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QApplication, QWidget
+    from dropsort.platform_utils import batch_path_sizes, batch_paths_exist
+    from dropsort.ui.dialogs import _apply_dialog_card_shadow
+    from dropsort.ui.macos_native import install_macos_dock_reopen_handler
+    from dropsort.ui.main_window import DropSortMainWindow
+
+    dl = tmp_path / "Downloads"
+    dl.mkdir()
+    created_paths = []
+    for idx in range(6):
+        fp = dl / f"item_{idx}.txt"
+        fp.write_bytes(b"abc" * (idx + 1))
+        created_paths.append(fp)
+    missing_fp = dl / "missing_item.txt"
+
+    exist_map = batch_paths_exist(created_paths + [missing_fp, created_paths[0]])
+    assert all(exist_map[os.path.normcase(os.path.normpath(str(p)))] for p in created_paths)
+    assert exist_map[os.path.normcase(os.path.normpath(str(missing_fp)))] is False
+
+    size_map = batch_path_sizes(created_paths + [missing_fp])
+    assert size_map[os.path.normcase(os.path.normpath(str(created_paths[2])))] == 9
+    assert size_map[os.path.normcase(os.path.normpath(str(missing_fp)))] is None
+
+    # Safe no-op in offscreen mode without crashing
+    assert install_macos_dock_reopen_handler(lambda: None) is False
+
+    app = QApplication.instance() or QApplication([])
+    sample_card = QWidget()
+    with patch.object(sys, "platform", "win32"):
+        _apply_dialog_card_shadow(sample_card)
+    assert sample_card.graphicsEffect() is None
+
+    cfg = DropSortConfig(watch_dirs=[str(dl)], onboarding_completed=True, privacy_consent_accepted=True)
+    store = HistoryStore(tmp_path / "opt_history.db")
+    cfg_path = tmp_path / "opt_config.json"
+    with patch.object(DropSortConfig, "load", return_value=cfg), patch.object(
+        DropSortConfig, "save", lambda self: cfg_path.write_text("{}", encoding="utf-8")
+    ):
+        win = DropSortMainWindow(config=cfg, store=store, start_in_tray=False)
+        win._first_show = False
+
+        # _show_window restores hidden/minimized/zero-opacity/offscreen windows cleanly
+        win.setWindowOpacity(0.0)
+        win.setWindowState(win.windowState() | Qt.WindowState.WindowMinimized)
+        win.move(-50000, -50000)
+        win._show_window()
+        assert win.isVisible()
+        assert not win.isMinimized()
+        assert win.windowOpacity() == 1.0
+        assert win.x() > -10000 and win.y() > -10000
+
+        # Sidebar folder controls skip unnecessary teardown/rebuild when state is unchanged
+        first_btn = win.sidebar_folders_layout.itemAt(0).widget()
+        win._refresh_folder_controls()
+        assert win.sidebar_folders_layout.itemAt(0).widget() is first_btn
+
+        # Feed mode keeps _latest_table_dirty without running _sync_latest_table until Table view is opened
+        win._set_latest_view_mode("feed")
+        with patch.object(win, "_sync_latest_table", wraps=win._sync_latest_table) as spy_tbl:
+            win._refresh_latest()
+            assert spy_tbl.call_count == 0
+            assert win._latest_table_dirty is True
+            win._set_latest_view_mode("table")
+            assert spy_tbl.call_count == 1
+            assert win._latest_table_dirty is False
+
+        win._quitting = True
+        win.close()
+        app.processEvents()
+    store.close()

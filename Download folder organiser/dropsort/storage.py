@@ -14,7 +14,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-from dropsort.platform_utils import get_app_data_dir
+from dropsort.platform_utils import batch_path_sizes, get_app_data_dir
 
 
 def build_fts_query(raw: str) -> str:
@@ -1628,7 +1628,7 @@ class HistoryStore:
 
         # Current verified inventory (deduplicated across overlapping watched folders + missing files excluded)
         seen_dest_paths: set = set()
-        inv_records: List[MoveRecord] = []
+        candidates: List[Tuple[str, MoveRecord]] = []
         for rec in records:
             if rec.undone or rec.terminal_status != "success" or rec.operation_type == "trash":
                 continue
@@ -1636,14 +1636,15 @@ class HistoryStore:
             if norm_dest in seen_dest_paths:
                 continue
             seen_dest_paths.add(norm_dest)
-            p_dest = Path(rec.dest_path)
-            if not p_dest.exists():
+            candidates.append((norm_dest, rec))
+
+        size_map = batch_path_sizes(rec.dest_path for _k, rec in candidates)
+        inv_records: List[MoveRecord] = []
+        for norm_dest, rec in candidates:
+            actual_sz = size_map.get(norm_dest)
+            if actual_sz is None:
                 continue
-            try:
-                actual_sz = int(p_dest.stat().st_size)
-                rec.file_size = actual_sz
-            except OSError:
-                pass
+            rec.file_size = actual_sz
             inv_records.append(rec)
 
         inv_cat_agg: Dict[str, Tuple[int, int]] = {}

@@ -8,6 +8,12 @@ import sys
 from typing import Optional
 
 _OBJC_LIB = None
+_DOCK_REOPEN_STATE: dict = {
+    "installed": False,
+    "orig_imp": None,
+    "cb_ref": None,
+    "callback": None,
+}
 
 
 def _load_objc():
@@ -22,6 +28,16 @@ def _load_objc():
         lib.objc_getClass.restype = ctypes.c_void_p
         lib.sel_registerName.argtypes = [ctypes.c_char_p]
         lib.sel_registerName.restype = ctypes.c_void_p
+        lib.object_getClass.argtypes = [ctypes.c_void_p]
+        lib.object_getClass.restype = ctypes.c_void_p
+        lib.class_getInstanceMethod.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        lib.class_getInstanceMethod.restype = ctypes.c_void_p
+        lib.method_getImplementation.argtypes = [ctypes.c_void_p]
+        lib.method_getImplementation.restype = ctypes.c_void_p
+        lib.method_setImplementation.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        lib.method_setImplementation.restype = ctypes.c_void_p
+        lib.class_addMethod.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_char_p]
+        lib.class_addMethod.restype = ctypes.c_bool
         _OBJC_LIB = lib
         return lib
     except Exception:
@@ -217,11 +233,76 @@ def activate_macos_app() -> bool:
 
         nsapp_cls = lib.objc_getClass(b"NSApplication")
         sel_shared = lib.sel_registerName(b"sharedApplication")
-        sel_ign = lib.sel_registerName(b"activateIgnoringOtherApps:")
-        if nsapp_cls and sel_shared and sel_ign:
+        sel_resp = lib.sel_registerName(b"respondsToSelector:")
+        if nsapp_cls and sel_shared:
             nsapp = _fn(lib, ctypes.c_void_p)(nsapp_cls, sel_shared)
             if nsapp:
-                _fn(lib, None, ctypes.c_bool)(nsapp, sel_ign, True)
+                sel_activate = lib.sel_registerName(b"activate")
+                sel_ign = lib.sel_registerName(b"activateIgnoringOtherApps:")
+                if sel_resp and sel_activate and _fn(lib, ctypes.c_bool, ctypes.c_void_p)(nsapp, sel_resp, sel_activate):
+                    _fn(lib, None)(nsapp, sel_activate)
+                elif sel_ign:
+                    _fn(lib, None, ctypes.c_bool)(nsapp, sel_ign, True)
+        return True
+    except Exception:
+        return False
+
+
+def install_macos_dock_reopen_handler(on_reopen) -> bool:
+    """Invoke ``on_reopen`` whenever the macOS Dock icon is clicked (applicationShouldHandleReopen:)."""
+    _DOCK_REOPEN_STATE["callback"] = on_reopen
+    if _DOCK_REOPEN_STATE["installed"]:
+        return True
+    lib = _load_objc()
+    if lib is None:
+        return False
+    try:
+        nsapp_cls = lib.objc_getClass(b"NSApplication")
+        sel_shared = lib.sel_registerName(b"sharedApplication")
+        sel_delegate = lib.sel_registerName(b"delegate")
+        sel_reopen = lib.sel_registerName(b"applicationShouldHandleReopen:hasVisibleWindows:")
+        if not (nsapp_cls and sel_shared and sel_delegate and sel_reopen):
+            return False
+        nsapp = _fn(lib, ctypes.c_void_p)(nsapp_cls, sel_shared)
+        if not nsapp:
+            return False
+        delegate = _fn(lib, ctypes.c_void_p)(nsapp, sel_delegate)
+        if not delegate:
+            return False
+        delegate_cls = lib.object_getClass(delegate)
+        if not delegate_cls:
+            return False
+
+        reopen_proto = ctypes.CFUNCTYPE(
+            ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_bool
+        )
+        method = lib.class_getInstanceMethod(delegate_cls, sel_reopen)
+        if method:
+            _DOCK_REOPEN_STATE["orig_imp"] = lib.method_getImplementation(method)
+
+        def _dock_reopen_imp(self_id, sel_id, sender_id, has_visible):
+            orig = _DOCK_REOPEN_STATE.get("orig_imp")
+            if orig:
+                try:
+                    reopen_proto(orig)(self_id, sel_id, sender_id, has_visible)
+                except Exception:
+                    pass
+            cb = _DOCK_REOPEN_STATE.get("callback")
+            if cb is not None:
+                try:
+                    cb()
+                except Exception:
+                    pass
+            return True
+
+        cb_c = reopen_proto(_dock_reopen_imp)
+        _DOCK_REOPEN_STATE["cb_ref"] = cb_c
+        cb_ptr = ctypes.cast(cb_c, ctypes.c_void_p).value
+        if method:
+            lib.method_setImplementation(method, cb_ptr)
+        else:
+            lib.class_addMethod(delegate_cls, sel_reopen, cb_ptr, b"B@:@B")
+        _DOCK_REOPEN_STATE["installed"] = True
         return True
     except Exception:
         return False

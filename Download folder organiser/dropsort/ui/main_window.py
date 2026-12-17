@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+import os
 from pathlib import Path
 import shutil
+import sys
 import time
 from typing import Callable, Dict, List, Optional, Tuple
 
@@ -52,6 +54,7 @@ from dropsort.extension_registry import evaluate_protection, get_extension_regis
 from dropsort.organizer import MovePlan, Organizer, compute_plan_signature, unique_destination_path
 from dropsort.pdf_analyzer import classify_pdf, test_ollama_connection
 from dropsort.platform_utils import (
+    batch_paths_exist,
     create_latest_smart_folder,
     ensure_autostart_registered,
     get_autostart_status,
@@ -207,11 +210,16 @@ class DropSortMainWindow(QMainWindow):
         self._override_signal_counts: Dict[Tuple[str, str, str], int] = {}
         self._sidebar_collapsed = bool(self.config.sidebar_collapsed)
         self._latest_dirty = True
+        self._latest_table_dirty = True
         self._history_dirty = True
         self._preview_dirty = True
         self._analytics_dirty = True
         self._onboarding_palette_dirty = False
         self._managing_folders = False
+        self._folder_controls_sig: Optional[Tuple[object, ...]] = None
+        self._last_styled_palette_name: str = ""
+        self._last_reconcile_ts: float = 0.0
+        self._ocr_which_cache: Optional[Tuple[float, bool]] = None
         self._last_stage_popup_ts = 0.0
         self._last_stage_name = ""
         self._scan_worker: Optional[ScanWorker] = None
@@ -1314,8 +1322,22 @@ class DropSortMainWindow(QMainWindow):
                 self._show_window()
 
     def _show_window(self) -> None:
+        win_fade = getattr(self, "_win_fade", None)
+        if win_fade is not None:
+            win_fade.stop()
+        if self.windowOpacity() < 0.99:
+            self.setWindowOpacity(1.0)
         if self.isMinimized():
+            self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMinimized)
             self.showNormal()
+        screens = QApplication.screens()
+        if screens:
+            fg = self.frameGeometry()
+            if not any(s.availableGeometry().intersects(fg) for s in screens):
+                avail = screens[0].availableGeometry()
+                nx = avail.x() + max(0, (avail.width() - self.width()) // 2)
+                ny = avail.y() + max(0, (avail.height() - self.height()) // 2)
+                self.move(nx, ny)
         self.show()
         self.raise_()
         self.activateWindow()
@@ -1337,13 +1359,17 @@ class DropSortMainWindow(QMainWindow):
         self._apply_breakpoint(force=True)
         if self._first_show:
             self._first_show = False
-            self.setWindowOpacity(0.0)
-            self._win_fade = QPropertyAnimation(self, b"windowOpacity", self)
-            self._win_fade.setDuration(200)
-            self._win_fade.setStartValue(0.0)
-            self._win_fade.setEndValue(1.0)
-            self._win_fade.setEasingCurve(QEasingCurve.Type.OutCubic)
-            self._win_fade.start()
+            reduce_anim = bool(getattr(self.config, "reduce_animations", False))
+            if sys.platform == "win32" or reduce_anim:
+                self.setWindowOpacity(1.0)
+            else:
+                self.setWindowOpacity(0.0)
+                self._win_fade = QPropertyAnimation(self, b"windowOpacity", self)
+                self._win_fade.setDuration(200)
+                self._win_fade.setStartValue(0.0)
+                self._win_fade.setEndValue(1.0)
+                self._win_fade.setEasingCurve(QEasingCurve.Type.OutCubic)
+                self._win_fade.start()
 
     def mousePressEvent(self, event) -> None:  # noqa: N802
         if (
@@ -1945,8 +1971,18 @@ class DropSortMainWindow(QMainWindow):
             self.preview_count_badge.style().unpolish(self.preview_count_badge)
             self.preview_count_badge.style().polish(self.preview_count_badge)
 
-    def _refresh_folder_controls(self) -> None:
+    def _refresh_folder_controls(self, force: bool = False) -> None:
         folder_counts = self.store.get_folder_counts()
+        sig = (
+            tuple(self.config.watch_dirs),
+            tuple(sorted(folder_counts.items())),
+            self._active_folder,
+            self._sidebar_collapsed,
+            self.palette.name,
+        )
+        if not force and sig == self._folder_controls_sig:
+            return
+        self._folder_controls_sig = sig
 
         while self.sidebar_folders_layout.count():
             item = self.sidebar_folders_layout.takeAt(0)
@@ -2790,13 +2826,14 @@ class DropSortMainWindow(QMainWindow):
             self.preview_empty_lbl.setStyleSheet(f"color: {self.palette.text_muted}; font-size: 13px;")
             self.history_empty_lbl.setStyleSheet(f"color: {self.palette.text_muted}; font-size: 13px;")
 
-            self._refresh_nav_styles()
-            self._refresh_chip_styles()
+            self._refresh_nav_styles(force=True)
+            self._refresh_chip_styles(force=True)
             self._refresh_history_chips()
-            self._refresh_folder_controls()
+            self._refresh_folder_controls(force=True)
             self._refresh_profile_ui()
             self._sync_watch_state()
             self._update_tray_icon()
+            self._last_styled_palette_name = self.palette.name
         finally:
             self.setUpdatesEnabled(True)
 
@@ -2925,11 +2962,15 @@ class DropSortMainWindow(QMainWindow):
         else:
             self._refresh_latest()
 
-    def _refresh_nav_styles(self) -> None:
+    def _refresh_nav_styles(self, force: bool = False) -> None:
         current = self.pages.currentIndex()
+        pal_changed = force or (self._last_styled_palette_name != self.palette.name)
         for idx, btn in enumerate(self.nav_buttons):
             active = idx == current
-            btn.setProperty("active", "true" if active else "false")
+            new_state = "true" if active else "false"
+            if not pal_changed and btn.property("active") == new_state:
+                continue
+            btn.setProperty("active", new_state)
             icon_color = (
                 self.palette.text_primary
                 if active
@@ -3272,34 +3313,51 @@ class DropSortMainWindow(QMainWindow):
         self._refresh_chip_styles()
         self._refresh_latest()
 
-    def _refresh_chip_styles(self) -> None:
+    def _refresh_chip_styles(self, force: bool = False) -> None:
+        pal_changed = force or (self._last_styled_palette_name != self.palette.name)
         for cat, btn in self.chip_buttons.items():
             active = (not self._favorites_only) and (cat == self._active_category)
-            btn.setProperty("active", "true" if active else "false")
+            new_state = "true" if active else "false"
+            if not pal_changed and btn.property("active") == new_state:
+                continue
+            btn.setProperty("active", new_state)
             btn.style().unpolish(btn)
             btn.style().polish(btn)
         if hasattr(self, "more_chips_btn"):
             visible_chips = [c for c in self.chip_buttons if c not in getattr(self, "_overflow_chip_cats", [])]
             overflow_active = self._favorites_only or (self._active_category not in visible_chips)
             if self._favorites_only:
-                self.more_chips_btn.setText("Pinned ›")
-                self.more_chips_btn.setToolTip("Showing pinned/favorite files")
-                self.more_chips_btn.setProperty("active", "true")
-                self.more_chips_btn.setIcon(render_svg_icon("latest", color=self.palette.text_pill_active, size=14))
+                state_sig = ("pinned", self.palette.name)
+                if pal_changed or self.more_chips_btn.property("_chip_sig") != state_sig:
+                    self.more_chips_btn.setProperty("_chip_sig", state_sig)
+                    self.more_chips_btn.setText("Pinned ›")
+                    self.more_chips_btn.setToolTip("Showing pinned/favorite files")
+                    self.more_chips_btn.setProperty("active", "true")
+                    self.more_chips_btn.setIcon(render_svg_icon("latest", color=self.palette.text_pill_active, size=14))
+                    self.more_chips_btn.style().unpolish(self.more_chips_btn)
+                    self.more_chips_btn.style().polish(self.more_chips_btn)
             elif overflow_active:
                 lbl = self._active_category
-                short = (lbl[:16] + "…") if len(lbl) > 17 else lbl
-                self.more_chips_btn.setText(f"{short.replace('&', '&&')} ›")
-                self.more_chips_btn.setToolTip(f"Filtering by folder: {lbl}")
-                self.more_chips_btn.setProperty("active", "true")
-                self.more_chips_btn.setIcon(render_svg_icon("folder", color=self.palette.text_pill_active, size=14))
+                state_sig = ("overflow", lbl, self.palette.name)
+                if pal_changed or self.more_chips_btn.property("_chip_sig") != state_sig:
+                    self.more_chips_btn.setProperty("_chip_sig", state_sig)
+                    short = (lbl[:16] + "…") if len(lbl) > 17 else lbl
+                    self.more_chips_btn.setText(f"{short.replace('&', '&&')} ›")
+                    self.more_chips_btn.setToolTip(f"Filtering by folder: {lbl}")
+                    self.more_chips_btn.setProperty("active", "true")
+                    self.more_chips_btn.setIcon(render_svg_icon("folder", color=self.palette.text_pill_active, size=14))
+                    self.more_chips_btn.style().unpolish(self.more_chips_btn)
+                    self.more_chips_btn.style().polish(self.more_chips_btn)
             else:
-                self.more_chips_btn.setText("More ›")
-                self.more_chips_btn.setToolTip("Show more folders & create a new folder")
-                self.more_chips_btn.setProperty("active", "false")
-                self.more_chips_btn.setIcon(render_svg_icon("folder", color=self.palette.text_secondary, size=14))
-            self.more_chips_btn.style().unpolish(self.more_chips_btn)
-            self.more_chips_btn.style().polish(self.more_chips_btn)
+                state_sig = ("more", self.palette.name)
+                if pal_changed or self.more_chips_btn.property("_chip_sig") != state_sig:
+                    self.more_chips_btn.setProperty("_chip_sig", state_sig)
+                    self.more_chips_btn.setText("More ›")
+                    self.more_chips_btn.setToolTip("Show more folders & create a new folder")
+                    self.more_chips_btn.setProperty("active", "false")
+                    self.more_chips_btn.setIcon(render_svg_icon("folder", color=self.palette.text_secondary, size=14))
+                    self.more_chips_btn.style().unpolish(self.more_chips_btn)
+                    self.more_chips_btn.style().polish(self.more_chips_btn)
 
     # ------------------------------------------------------------------ File Details & Context Actions
     def _copy_record_path(self, record_id: int) -> None:
@@ -3422,6 +3480,16 @@ class DropSortMainWindow(QMainWindow):
         popup.popup_at(global_pos, min_width=230)
 
     # ------------------------------------------------------------------ Needs Attention
+    def _ocr_tools_available(self, force: bool = False) -> bool:
+        now = time.monotonic()
+        if not force and self._ocr_which_cache is not None:
+            ts, ok = self._ocr_which_cache
+            if (now - ts) < 20.0:
+                return ok
+        ok = bool(shutil.which("tesseract") and shutil.which("pdftoppm"))
+        self._ocr_which_cache = (now, ok)
+        return ok
+
     def _collect_attention_issues(self) -> List[Dict[str, object]]:
         issues: List[Dict[str, object]] = []
         for d in self.config.watch_dirs:
@@ -3456,7 +3524,7 @@ class DropSortMainWindow(QMainWindow):
                     "action_label": "Review",
                 }
             )
-        if self.config.use_ocr_fallback and not (shutil.which("tesseract") and shutil.which("pdftoppm")):
+        if self.config.use_ocr_fallback and not self._ocr_tools_available():
             issues.append(
                 {
                     "kind": "ocr",
@@ -3974,7 +4042,13 @@ class DropSortMainWindow(QMainWindow):
 
     def _update_summary_tiles(self) -> None:
         folder_filter = "" if self._active_folder == "All" else self._active_folder
-        self.store.reconcile_missing_files(limit=250)
+        now_m = time.monotonic()
+        # Avoid blocking every filter/search click on Windows NTFS with 250 synchronous stat() calls.
+        if self._last_reconcile_ts <= 0.0:
+            self._last_reconcile_ts = now_m
+        elif (now_m - self._last_reconcile_ts) >= 45.0:
+            self._last_reconcile_ts = now_m
+            self.store.reconcile_missing_files(limit=250)
         analytics = self.store.get_analytics_summary(source_root=folder_filter)
         cat_counts = self.store.get_category_counts(source_root=folder_filter)
         total_sorted = sum(cat_counts.values())
@@ -4061,7 +4135,9 @@ class DropSortMainWindow(QMainWindow):
         self._refresh_chip_styles()
         self._refresh_folder_controls()
         self._update_summary_tiles()
-        self._sync_latest_table()
+        self._latest_table_dirty = True
+        if hasattr(self, "latest_mode_stack") and self.latest_mode_stack.currentIndex() == 1:
+            self._sync_latest_table()
 
     def _set_latest_view_mode(self, mode: str) -> None:
         is_table = mode == "table"
@@ -4073,12 +4149,13 @@ class DropSortMainWindow(QMainWindow):
             for b in (self.latest_view_feed_btn, self.latest_view_table_btn):
                 b.style().unpolish(b)
                 b.style().polish(b)
-        if is_table:
+        if is_table and self._latest_table_dirty:
             self._sync_latest_table()
 
     def _sync_latest_table(self) -> None:
         if not hasattr(self, "latest_table"):
             return
+        self._latest_table_dirty = False
         search_q = self.search_bar.text().strip()
         folder_filter = "" if self._active_folder == "All" else self._active_folder
         all_recs = self.store.get_latest(
@@ -4089,12 +4166,16 @@ class DropSortMainWindow(QMainWindow):
             status="all",
             favorites_only=self._favorites_only,
         )
+        exist_map = batch_paths_exist(
+            (rec.dest_path if not rec.undone else rec.original_path) for rec in all_recs
+        )
         rows: List[TableRow] = []
         for rec in all_recs:
             cat_label = f"{rec.category} / {rec.subcategory}" if rec.subcategory else rec.category
             is_sorted = not rec.undone
             folder_name = Path(rec.source_root).name or rec.source_root
-            exists_on_disk = Path(rec.dest_path if is_sorted else rec.original_path).exists()
+            target_key = os.path.normcase(os.path.normpath(rec.dest_path if is_sorted else rec.original_path))
+            exists_on_disk = exist_map.get(target_key, False)
             if not exists_on_disk and is_sorted:
                 status_txt = "Missing"
                 tone = "warning"
@@ -4304,6 +4385,16 @@ class DropSortMainWindow(QMainWindow):
                 if r.batch_id not in batch_ops:
                     batch_ops[r.batch_id] = getattr(r, "operation_type", "move")
 
+        history_check_paths: List[str] = []
+        for rec in records:
+            is_collapsed = bool(rec.batch_id and rec.batch_id in self._collapsed_history_batches)
+            if is_collapsed and batch_counts.get(rec.batch_id, 0) > 1:
+                continue
+            history_check_paths.append(rec.dest_path)
+            if rec.undone:
+                history_check_paths.append(rec.restored_path or rec.original_path)
+        history_exist_map = batch_paths_exist(history_check_paths)
+
         seen_batches = set()
         entries: List[HistoryEntry] = []
         for rec in records:
@@ -4343,9 +4434,9 @@ class DropSortMainWindow(QMainWindow):
 
             src_folder_name = Path(rec.source_root).name or "Downloads"
             dest_txt = f"{rec.category} / {rec.subcategory}" if rec.subcategory else rec.category
-            dest_path = Path(rec.dest_path)
-            orig_path = Path(rec.restored_path or rec.original_path)
-            reveal_target = orig_path if rec.undone else dest_path
+            dest_key = os.path.normcase(os.path.normpath(rec.dest_path))
+            orig_key = os.path.normcase(os.path.normpath(rec.restored_path or rec.original_path))
+            reveal_key = orig_key if rec.undone else dest_key
             route_base = f"{src_folder_name}  →  {dest_txt}  •  {rec.reason}"
             if rec.content_snippet:
                 route_base = f'{src_folder_name}  →  {dest_txt}  •  "{rec.content_snippet}"'
@@ -4355,8 +4446,8 @@ class DropSortMainWindow(QMainWindow):
                     record=rec,
                     time_str=format_clock_time(rec.created_at),
                     route_text=route_base,
-                    reveal_exists=reveal_target.exists(),
-                    undo_exists=dest_path.exists(),
+                    reveal_exists=history_exist_map.get(reveal_key, False),
+                    undo_exists=history_exist_map.get(dest_key, False),
                     in_batch=bool(rec.batch_id) and batch_counts.get(rec.batch_id, 0) > 1,
                 )
             )
@@ -5304,7 +5395,7 @@ class DropSortMainWindow(QMainWindow):
         indexed = self.store.get_content_index_count()
         self.health_search_lbl.setText("1 file" if indexed == 1 else f"{indexed} files")
 
-        ocr_ready = bool(shutil.which("tesseract") and shutil.which("pdftoppm"))
+        ocr_ready = self._ocr_tools_available()
         self.health_ocr_lbl.setText("Ready" if ocr_ready else "Not installed")
 
         if hasattr(self, "health_diagnostics_list_layout"):

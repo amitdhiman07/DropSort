@@ -7,8 +7,84 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Dict, Iterable, List, Optional, Tuple
 from xml.sax.saxutils import escape as xml_escape
+
+
+def _norm_path_key(path: Path | str) -> str:
+    return os.path.normcase(os.path.normpath(str(path)))
+
+
+def batch_paths_exist(paths: Iterable[Path | str], scandir_threshold: int = 4) -> Dict[str, bool]:
+    """Check existence of many paths with minimal filesystem syscalls (batches via os.scandir)."""
+    by_parent: Dict[str, List[Tuple[str, Path]]] = {}
+    unique: Dict[str, Path] = {}
+    for raw in paths:
+        p = Path(raw)
+        key = _norm_path_key(p)
+        if key not in unique:
+            unique[key] = p
+            parent_key = _norm_path_key(p.parent)
+            by_parent.setdefault(parent_key, []).append((key, p))
+
+    results: Dict[str, bool] = {}
+    for entries in by_parent.values():
+        if len(entries) >= scandir_threshold:
+            parent_dir = entries[0][1].parent
+            try:
+                with os.scandir(parent_dir) as it:
+                    present = {os.path.normcase(e.name) for e in it}
+                for key, p in entries:
+                    results[key] = os.path.normcase(p.name) in present
+                continue
+            except OSError:
+                pass
+        for key, p in entries:
+            try:
+                results[key] = p.exists()
+            except OSError:
+                results[key] = False
+    return results
+
+
+def batch_path_sizes(paths: Iterable[Path | str], scandir_threshold: int = 4) -> Dict[str, Optional[int]]:
+    """Return file size in bytes (or None if missing) using os.scandir batching on Windows/POSIX."""
+    by_parent: Dict[str, List[Tuple[str, Path]]] = {}
+    unique: Dict[str, Path] = {}
+    for raw in paths:
+        p = Path(raw)
+        key = _norm_path_key(p)
+        if key not in unique:
+            unique[key] = p
+            parent_key = _norm_path_key(p.parent)
+            by_parent.setdefault(parent_key, []).append((key, p))
+
+    results: Dict[str, Optional[int]] = {}
+    for entries in by_parent.values():
+        if len(entries) >= scandir_threshold:
+            parent_dir = entries[0][1].parent
+            try:
+                wanted = {os.path.normcase(p.name) for _k, p in entries}
+                sizes_by_name: Dict[str, Optional[int]] = {}
+                with os.scandir(parent_dir) as it:
+                    for e in it:
+                        ename = os.path.normcase(e.name)
+                        if ename in wanted:
+                            try:
+                                sizes_by_name[ename] = int(e.stat(follow_symlinks=True).st_size)
+                            except OSError:
+                                sizes_by_name[ename] = 0
+                for key, p in entries:
+                    results[key] = sizes_by_name.get(os.path.normcase(p.name))
+                continue
+            except OSError:
+                pass
+        for key, p in entries:
+            try:
+                results[key] = int(p.stat().st_size)
+            except OSError:
+                results[key] = None
+    return results
 
 
 def get_os_name() -> str:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 from pathlib import Path
 from typing import Callable, List, Optional, Tuple
 
@@ -37,6 +38,7 @@ from PySide6.QtWidgets import (
 )
 
 from dropsort.organizer import MovePlan
+from dropsort.platform_utils import batch_paths_exist
 from dropsort.storage import MoveRecord
 from dropsort.ui.icons import render_svg_pixmap
 from dropsort.ui.theme import Palette, category_color
@@ -196,9 +198,11 @@ class LatestModel(QAbstractListModel):
 
     def set_records(self, records: List[MoveRecord]) -> None:
         self.beginResetModel()
+        exist_map = batch_paths_exist(rec.dest_path for rec in records)
         entries: List[LatestEntry] = []
         for rec in records:
-            exists = Path(rec.dest_path).exists()
+            norm_key = os.path.normcase(os.path.normpath(rec.dest_path))
+            exists = exist_map.get(norm_key, False)
             src_name = Path(rec.source_root).name or "Downloads"
             if rec.content_snippet:
                 sub = f'{src_name} • "{rec.content_snippet}"'
