@@ -569,7 +569,11 @@ class HistoryStore:
         params: List[object] = []
 
         if status == "sorted":
-            clauses.append("undone = 0")
+            clauses.append(
+                "undone = 0 AND COALESCE(terminal_status, 'success') = 'success' "
+                "AND COALESCE(restore_status, '') != 'superseded' "
+                "AND COALESCE(operation_type, 'move') != 'trash'"
+            )
         elif status == "restored":
             clauses.append("undone = 1 AND COALESCE(restore_status, '') NOT IN ('superseded', 'trashed')")
         elif status == "renamed":
@@ -581,7 +585,11 @@ class HistoryStore:
         elif status == "all" or include_undone:
             pass
         else:
-            clauses.append("undone = 0")
+            clauses.append(
+                "undone = 0 AND COALESCE(terminal_status, 'success') = 'success' "
+                "AND COALESCE(restore_status, '') != 'superseded' "
+                "AND COALESCE(operation_type, 'move') != 'trash'"
+            )
 
         if operation_type and operation_type != "All":
             clauses.append("operation_type = ?")
@@ -1054,7 +1062,7 @@ class HistoryStore:
                 tuple(params),
             ).fetchone()
             org_row = self._conn.execute(
-                f"SELECT COUNT(*) AS cnt FROM move_history {and_prefix} operation_type != 'trash'",
+                f"SELECT COUNT(*) AS cnt FROM move_history {and_prefix} undone = 0 AND COALESCE(terminal_status, 'success') = 'success' AND COALESCE(restore_status, '') != 'superseded' AND COALESCE(operation_type, 'move') != 'trash'",
                 tuple(params),
             ).fetchone()
             res_row = self._conn.execute(
@@ -1240,11 +1248,16 @@ class HistoryStore:
             self._conn.commit()
 
     def get_category_counts(self, source_root: str = "") -> Dict[str, int]:
-        clauses = ["undone = 0"]
+        clauses = [
+            "undone = 0",
+            "COALESCE(terminal_status, 'success') = 'success'",
+            "COALESCE(restore_status, '') != 'superseded'",
+            "COALESCE(operation_type, 'move') != 'trash'",
+        ]
         params: List[object] = []
         if source_root and source_root != "All":
-            clauses.append("source_root = ?")
-            params.append(source_root)
+            clauses.append("(source_root = ? OR original_path LIKE ?)")
+            params.extend([source_root, f"{source_root}%"])
         where_sql = f"WHERE {' AND '.join(clauses)}"
         with self._lock:
             rows = self._conn.execute(
@@ -1256,7 +1269,11 @@ class HistoryStore:
     def get_folder_counts(self) -> Dict[str, int]:
         with self._lock:
             rows = self._conn.execute(
-                "SELECT source_root, COUNT(*) AS cnt FROM move_history WHERE undone = 0 GROUP BY source_root ORDER BY cnt DESC"
+                "SELECT source_root, COUNT(*) AS cnt FROM move_history "
+                "WHERE undone = 0 AND COALESCE(terminal_status, 'success') = 'success' "
+                "AND COALESCE(restore_status, '') != 'superseded' "
+                "AND COALESCE(operation_type, 'move') != 'trash' "
+                "GROUP BY source_root ORDER BY cnt DESC"
             ).fetchall()
         return {str(r["source_root"]): int(r["cnt"]) for r in rows}
 

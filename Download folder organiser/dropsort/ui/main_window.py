@@ -90,6 +90,8 @@ from dropsort.ui.coffee_studio import CoffeeSupportDialog
 from dropsort.ui.data_table import FilterableDataTable, TableColumn, TableRow
 from dropsort.rules_engine import (
     AutomationRule,
+    ConditionGroup,
+    RuleCondition,
     build_rule_from_template_entry,
     detect_rule_conflicts,
     export_rules_json,
@@ -220,6 +222,8 @@ class DropSortMainWindow(QMainWindow):
         self._managing_folders = False
         self._folder_controls_sig: Optional[Tuple[object, ...]] = None
         self._last_styled_palette_name: str = ""
+        self._applying_theme = False
+        self._tester_pending_rule_data: Optional[Tuple[str, str, Optional[str]]] = None
         self._last_reconcile_ts: float = 0.0
         self._ocr_which_cache: Optional[Tuple[float, bool]] = None
         self._last_stage_popup_ts = 0.0
@@ -280,6 +284,9 @@ class DropSortMainWindow(QMainWindow):
         app_inst = QApplication.instance()
         if app_inst is not None:
             app_inst.installEventFilter(self.tooltip_manager)
+            hints = app_inst.styleHints() if hasattr(app_inst, "styleHints") else None
+            if hints is not None and hasattr(hints, "colorSchemeChanged"):
+                hints.colorSchemeChanged.connect(self._on_system_color_scheme_changed)
         self.popup_widget = AvatarNotificationWidget(self.palette, host_window=self)
         self.popup_widget.open_app_requested.connect(self._show_window)
         icon_name = "dropsort_icon.ico" if get_os_name() == "windows" else "dropsort_icon.png"
@@ -617,8 +624,10 @@ class DropSortMainWindow(QMainWindow):
         self.theme_toggle_btn.setObjectName("IconCircleBtn")
         self.theme_toggle_btn.setFixedSize(34, 34)
         self.theme_toggle_btn.setIconSize(QSize(18, 18))
-        self.theme_toggle_btn.setToolTip("Switch light / dark theme")
+        self.theme_toggle_btn.setToolTip("Switch Light / Dark theme (right-click for Match system)")
         self.theme_toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.theme_toggle_btn.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.theme_toggle_btn.customContextMenuRequested.connect(self._open_theme_menu)
         self.theme_toggle_btn.clicked.connect(self._toggle_theme_quick)
         top_bar.addWidget(self.theme_toggle_btn)
 
@@ -964,6 +973,12 @@ class DropSortMainWindow(QMainWindow):
         self.preview_issues_lbl = QLabel("")
         self.preview_issues_lbl.setWordWrap(True)
         pib_lay.addWidget(self.preview_issues_lbl, stretch=1)
+        self.preview_quick_fix_btn = QPushButton("Retry")
+        self.preview_quick_fix_btn.setObjectName("PrimaryBtn")
+        self.preview_quick_fix_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.preview_quick_fix_btn.clicked.connect(self._run_top_preview_issue_fix)
+        self.preview_quick_fix_btn.hide()
+        pib_lay.addWidget(self.preview_quick_fix_btn)
         self.preview_issues_btn = QPushButton("Resolve issues…")
         self.preview_issues_btn.setObjectName("OutlinedBtn")
         self.preview_issues_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -1013,6 +1028,8 @@ class DropSortMainWindow(QMainWindow):
         self.preview_list_view.ignore_requested.connect(self._ignore_filename)
         self.preview_list_view.selection_changed.connect(self._update_preview_selection_count)
         self.preview_list_view.edit_plan_requested.connect(self._open_plan_review_dialog)
+        self.preview_list_view.fix_approve_requested.connect(self._inline_fix_approve_plan)
+        self.preview_list_view.edit_dest_requested.connect(self._open_plan_review_dialog)
         self.preview_list_view.context_menu_requested.connect(self._open_preview_context_menu)
         self.preview_body_stack.addWidget(self.preview_list_view)
 
@@ -2745,130 +2762,166 @@ class DropSortMainWindow(QMainWindow):
 
     # ------------------------------------------------------------------ Theme & Views
     def _apply_theme(self) -> None:
-        effective = resolve_effective_theme(self.config.theme)
-        self.palette = get_palette(effective)
-        reduce_anim = bool(getattr(self.config, "reduce_animations", False))
-        if hasattr(self, "root_stack") and hasattr(self.root_stack, "set_animations_enabled"):
-            self.root_stack.set_animations_enabled(not reduce_anim)
-        if hasattr(self, "pages") and hasattr(self.pages, "set_animations_enabled"):
-            self.pages.set_animations_enabled(not reduce_anim)
-        self.setUpdatesEnabled(False)
+        if self._applying_theme:
+            return
+        self._applying_theme = True
         try:
-            app = QApplication.instance()
-            if app is not None:
-                app_pal = app.palette()
-                app_pal.setColor(QPalette.ColorRole.Window, QColor(self.palette.bg_canvas))
-                app_pal.setColor(QPalette.ColorRole.WindowText, QColor(self.palette.text_primary))
-                app_pal.setColor(QPalette.ColorRole.Base, QColor(self.palette.bg_surface))
-                app_pal.setColor(QPalette.ColorRole.AlternateBase, QColor(self.palette.bg_surface_alt))
-                app_pal.setColor(QPalette.ColorRole.Text, QColor(self.palette.text_primary))
-                app_pal.setColor(QPalette.ColorRole.Button, QColor(self.palette.bg_surface))
-                app_pal.setColor(QPalette.ColorRole.ButtonText, QColor(self.palette.text_primary))
-                app_pal.setColor(QPalette.ColorRole.PlaceholderText, QColor(self.palette.text_muted))
-                tip_bg = QColor("#1D1D1F") if self.palette.name == "light" else QColor("#2B303B")
-                app_pal.setColor(QPalette.ColorRole.ToolTipBase, tip_bg)
-                app_pal.setColor(QPalette.ColorRole.ToolTipText, QColor("#FFFFFF"))
-                app.setPalette(app_pal)
-            self.setStyleSheet(build_stylesheet(self.palette))
-            logo_bg = "#0F172A" if self.palette.name == "light" else self.palette.accent
-            self.logo_lbl.setStyleSheet(
-                f"background-color: {logo_bg}; border-radius: 14px; border: none;"
-            )
-            self.logo_lbl.setPixmap(
-                render_svg_pixmap("logo", color="#FFFFFF", size=17, accent="#FFFFFF")
-            )
-            self.fab_btn.set_palette(self.palette)
-            for bar in (getattr(self, "history_chip_bar", None), getattr(self, "rules_chip_bar", None)):
-                if bar is not None:
-                    bar.apply_palette(self.palette)
-            if hasattr(self, "sidebar_hover_pill"):
-                self.sidebar_hover_pill.apply_palette(self.palette)
-            if hasattr(self, "tooltip_manager"):
-                self.tooltip_manager.apply_palette(self.palette)
-            for hb in getattr(self, "_hint_badges", []):
-                hb.apply_palette(self.palette)
-            self._apply_sidebar_collapsed_content(self._sidebar_collapsed)
-            self._apply_header_density(self._breakpoint == Breakpoint.COMPACT)
-            theme_icon = "sun" if self.palette.name == "dark" else "moon"
-            self.theme_toggle_btn.setIcon(render_svg_icon(theme_icon, color=self.palette.text_secondary, size=18))
-            self.search_bar.apply_palette(self.palette)
-            for le in (getattr(self, "settings_search_input", None), getattr(self, "rules_search_input", None)):
-                if le is not None:
-                    sync_lineedit_clear_icon(le, self.palette)
-            self.progress_strip.apply_palette(self.palette)
-            self.toast.apply_palette(self.palette)
-            self.popup_widget.apply_palette(self.palette)
-            if hasattr(self, "drop_overlay"):
-                self.drop_overlay.apply_palette(self.palette)
-
-            for tile in (self.tile_organized, self.tile_pending, self.tile_folders):
-                tile.apply_palette(self.palette)
-            if hasattr(self, "rule_kpi_total"):
-                for tile in (self.rule_kpi_total, self.rule_kpi_active, self.rule_kpi_conflicts, self.rule_kpi_suggestions):
-                    tile.apply_palette(self.palette)
-            for sw in self._switches:
-                sw.set_palette(self.palette)
-            for row in self._setting_rows:
-                row.apply_palette(self.palette)
-            for combo in self._combos:
-                combo.apply_palette(self.palette)
-            for panel in getattr(self, "_collapsible_panels", []):
-                panel.apply_palette(self.palette)
-            if hasattr(self, "_settings_adv_nav_toggle"):
-                self._style_settings_adv_nav_toggle()
-            if hasattr(self, "more_chips_popup"):
-                self.more_chips_popup.apply_palette(self.palette)
-            self._style_preview_issues_banner()
-            self.root_stack.set_transition_bg(self.palette.bg_canvas)
-            self.pages.set_transition_bg(self.palette.bg_canvas)
-            if self._mac_chrome_applied and get_os_name() == "macos":
-                sync_macos_appearance(int(self.winId()), dark_mode=(self.palette.name == "dark"))
-            if hasattr(self, "onboarding_view"):
-                if self.root_stack.currentIndex() == 0:
-                    self.onboarding_view.apply_palette(self.palette)
-                    self.onboarding_view.stack.set_transition_bg(self.palette.bg_canvas)
-                    self._onboarding_palette_dirty = False
+            effective = resolve_effective_theme(self.config.theme)
+            self.palette = get_palette(effective)
+            reduce_anim = bool(getattr(self.config, "reduce_animations", False))
+            if hasattr(self, "root_stack") and hasattr(self.root_stack, "set_animations_enabled"):
+                self.root_stack.set_animations_enabled(not reduce_anim)
+            if hasattr(self, "pages") and hasattr(self.pages, "set_animations_enabled"):
+                self.pages.set_animations_enabled(not reduce_anim)
+            self.setUpdatesEnabled(False)
+            try:
+                app = QApplication.instance()
+                if app is not None:
+                    app_pal = app.palette()
+                    app_pal.setColor(QPalette.ColorRole.Window, QColor(self.palette.bg_canvas))
+                    app_pal.setColor(QPalette.ColorRole.WindowText, QColor(self.palette.text_primary))
+                    app_pal.setColor(QPalette.ColorRole.Base, QColor(self.palette.bg_surface))
+                    app_pal.setColor(QPalette.ColorRole.AlternateBase, QColor(self.palette.bg_surface_alt))
+                    app_pal.setColor(QPalette.ColorRole.Text, QColor(self.palette.text_primary))
+                    app_pal.setColor(QPalette.ColorRole.Button, QColor(self.palette.bg_surface))
+                    app_pal.setColor(QPalette.ColorRole.ButtonText, QColor(self.palette.text_primary))
+                    app_pal.setColor(QPalette.ColorRole.PlaceholderText, QColor(self.palette.text_muted))
+                    tip_bg = QColor("#1D1D1F") if self.palette.name == "light" else QColor("#2B303B")
+                    app_pal.setColor(QPalette.ColorRole.ToolTipBase, tip_bg)
+                    app_pal.setColor(QPalette.ColorRole.ToolTipText, QColor("#FFFFFF"))
+                    app.setPalette(app_pal)
+                self.setStyleSheet(build_stylesheet(self.palette))
+                logo_bg = "#0F172A" if self.palette.name == "light" else self.palette.accent
+                self.logo_lbl.setStyleSheet(
+                    f"background-color: {logo_bg}; border-radius: 14px; border: none;"
+                )
+                self.logo_lbl.setPixmap(
+                    render_svg_pixmap("logo", color="#FFFFFF", size=17, accent="#FFFFFF")
+                )
+                self.fab_btn.set_palette(self.palette)
+                for bar in (getattr(self, "history_chip_bar", None), getattr(self, "rules_chip_bar", None)):
+                    if bar is not None:
+                        bar.apply_palette(self.palette)
+                if hasattr(self, "sidebar_hover_pill"):
+                    self.sidebar_hover_pill.apply_palette(self.palette)
+                if hasattr(self, "tooltip_manager"):
+                    self.tooltip_manager.apply_palette(self.palette)
+                for hb in getattr(self, "_hint_badges", []):
+                    hb.apply_palette(self.palette)
+                self._apply_sidebar_collapsed_content(self._sidebar_collapsed)
+                self._apply_header_density(self._breakpoint == Breakpoint.COMPACT)
+                theme_icon = "sun" if self.palette.name == "dark" else "moon"
+                self.theme_toggle_btn.setIcon(render_svg_icon(theme_icon, color=self.palette.text_secondary, size=18))
+                if (self.config.theme or "").strip().lower() in {"system", "auto"}:
+                    self.theme_toggle_btn.setToolTip(
+                        f"Theme: Match system ({effective.title()}) — click to switch, right-click for options"
+                    )
                 else:
-                    self._onboarding_palette_dirty = True
+                    self.theme_toggle_btn.setToolTip(
+                        f"Theme: {effective.title()} — click to switch, right-click to Match system"
+                    )
+                self.search_bar.apply_palette(self.palette)
+                for le in (getattr(self, "settings_search_input", None), getattr(self, "rules_search_input", None)):
+                    if le is not None:
+                        sync_lineedit_clear_icon(le, self.palette)
+                self.progress_strip.apply_palette(self.palette)
+                self.toast.apply_palette(self.palette)
+                self.popup_widget.apply_palette(self.palette)
+                if hasattr(self, "drop_overlay"):
+                    self.drop_overlay.apply_palette(self.palette)
 
-            self.latest_list_view.apply_palette(self.palette)
-            if hasattr(self, "latest_table"):
-                self.latest_table.apply_palette(self.palette)
-            if hasattr(self, "update_banner"):
-                self.update_banner.apply_palette(self.palette)
-            self.preview_list_view.apply_palette(self.palette)
-            self.history_list_view.apply_palette(self.palette)
-            self.analytics_page.apply_palette(self.palette)
-            self.latest_empty_logo.apply_palette(self.palette)
-            self.latest_empty_title.setStyleSheet(
-                f"color: {self.palette.text_primary}; font-size: 16px; font-weight: 600;"
-            )
-            self.latest_empty_hint.setStyleSheet(f"color: {self.palette.text_muted}; font-size: 12.5px;")
-            self.latest_nomatch_title.setStyleSheet(
-                f"color: {self.palette.text_primary}; font-size: 15px; font-weight: 500;"
-            )
-            self.latest_nomatch_hint.setStyleSheet(f"color: {self.palette.text_muted}; font-size: 12.5px;")
-            self.preview_empty_lbl.setStyleSheet(f"color: {self.palette.text_muted}; font-size: 13px;")
-            self.history_empty_lbl.setStyleSheet(f"color: {self.palette.text_muted}; font-size: 13px;")
+                for tile in (self.tile_organized, self.tile_pending, self.tile_folders):
+                    tile.apply_palette(self.palette)
+                if hasattr(self, "rule_kpi_total"):
+                    for tile in (self.rule_kpi_total, self.rule_kpi_active, self.rule_kpi_conflicts, self.rule_kpi_suggestions):
+                        tile.apply_palette(self.palette)
+                for sw in self._switches:
+                    sw.set_palette(self.palette)
+                for row in self._setting_rows:
+                    row.apply_palette(self.palette)
+                for combo in self._combos:
+                    combo.apply_palette(self.palette)
+                for panel in getattr(self, "_collapsible_panels", []):
+                    panel.apply_palette(self.palette)
+                if hasattr(self, "_settings_adv_nav_toggle"):
+                    self._style_settings_adv_nav_toggle()
+                if hasattr(self, "more_chips_popup"):
+                    self.more_chips_popup.apply_palette(self.palette)
+                for card in getattr(self, "_preset_cards", {}).values():
+                    card.apply_palette(self.palette)
+                self._style_preview_issues_banner()
+                self._style_tester_visual_card()
+                self.root_stack.set_transition_bg(self.palette.bg_canvas)
+                self.pages.set_transition_bg(self.palette.bg_canvas)
+                if self._mac_chrome_applied and get_os_name() == "macos":
+                    sync_macos_appearance(int(self.winId()), dark_mode=(self.palette.name == "dark"))
+                if hasattr(self, "onboarding_view"):
+                    if self.root_stack.currentIndex() == 0:
+                        self.onboarding_view.apply_palette(self.palette)
+                        self.onboarding_view.stack.set_transition_bg(self.palette.bg_canvas)
+                        self._onboarding_palette_dirty = False
+                    else:
+                        self._onboarding_palette_dirty = True
 
-            self._refresh_nav_styles(force=True)
-            self._refresh_chip_styles(force=True)
-            self._refresh_history_chips()
-            self._refresh_folder_controls(force=True)
-            self._refresh_profile_ui()
-            self._sync_watch_state()
-            self._update_tray_icon()
-            self._last_styled_palette_name = self.palette.name
+                self.latest_list_view.apply_palette(self.palette)
+                if hasattr(self, "latest_table"):
+                    self.latest_table.apply_palette(self.palette)
+                if hasattr(self, "update_banner"):
+                    self.update_banner.apply_palette(self.palette)
+                self.preview_list_view.apply_palette(self.palette)
+                self.history_list_view.apply_palette(self.palette)
+                self.analytics_page.apply_palette(self.palette)
+                self.latest_empty_logo.apply_palette(self.palette)
+                self.latest_empty_title.setStyleSheet(
+                    f"color: {self.palette.text_primary}; font-size: 16px; font-weight: 600;"
+                )
+                self.latest_empty_hint.setStyleSheet(f"color: {self.palette.text_muted}; font-size: 12.5px;")
+                self.latest_nomatch_title.setStyleSheet(
+                    f"color: {self.palette.text_primary}; font-size: 15px; font-weight: 500;"
+                )
+                self.latest_nomatch_hint.setStyleSheet(f"color: {self.palette.text_muted}; font-size: 12.5px;")
+                self.preview_empty_lbl.setStyleSheet(f"color: {self.palette.text_muted}; font-size: 13px;")
+                self.history_empty_lbl.setStyleSheet(f"color: {self.palette.text_muted}; font-size: 13px;")
+
+                self._refresh_nav_styles(force=True)
+                self._refresh_chip_styles(force=True)
+                self._refresh_history_chips()
+                self._refresh_folder_controls(force=True)
+                self._refresh_profile_ui()
+                self._sync_watch_state()
+                self._update_tray_icon()
+                self._last_styled_palette_name = self.palette.name
+            finally:
+                self.setUpdatesEnabled(True)
         finally:
-            self.setUpdatesEnabled(True)
+            self._applying_theme = False
+
+    def _on_system_color_scheme_changed(self, _scheme=None) -> None:
+        if (self.config.theme or "").strip().lower() in {"system", "auto"}:
+            self._apply_theme()
+
+    def _set_theme_mode(self, mode: str) -> None:
+        clean = mode if mode in ("light", "dark", "system") else "light"
+        self.config.theme = clean
+        self.config.save()
+        if hasattr(self, "theme_combo"):
+            idx = self.theme_combo.findData(clean)
+            if idx >= 0:
+                self.theme_combo.setCurrentIndex(idx)
+        self._apply_theme()
+
+    def _open_theme_menu(self, _pos=None) -> None:
+        pop = FloatingDropdownPopup(self.palette, parent=self)
+        self._active_action_popup = pop
+        cur = (self.config.theme or "light").strip().lower()
+        for mode, lbl in (("light", "Light"), ("dark", "Dark"), ("system", "Match system")):
+            pop.add_option(lbl, userData=mode, checked=(cur == mode))
+        pop.item_selected.connect(lambda _idx, data: self._set_theme_mode(str(data)))
+        pop.popup_below(self.theme_toggle_btn, min_width=165)
 
     def _toggle_theme_quick(self) -> None:
-        self.config.theme = "dark" if self.config.theme == "light" else "light"
-        self.config.save()
-        idx = self.theme_combo.findData(self.config.theme)
-        if idx >= 0:
-            self.theme_combo.setCurrentIndex(idx)
-        self._apply_theme()
+        next_mode = "dark" if self.palette.name == "light" else "light"
+        self._set_theme_mode(next_mode)
 
     def _on_analytics_tab_changed(self, idx: int) -> None:
         self.config.analytics_active_tab = idx
@@ -4553,12 +4606,45 @@ class DropSortMainWindow(QMainWindow):
                 extra = f" (+{len(lines) - 3} more)" if len(lines) > 3 else ""
                 header = f"{len(lines)} issue{'s' if len(lines) != 1 else ''} needing attention:\n"
                 self.preview_issues_lbl.setText(header + "\n".join(f"• {ln}" for ln in preview_lines) + extra)
+                self._top_preview_attention_issue = issues[0] if issues else None
+                if hasattr(self, "preview_quick_fix_btn"):
+                    if issues and issues[0].get("action_label"):
+                        self.preview_quick_fix_btn.setText(str(issues[0]["action_label"]))
+                        self.preview_quick_fix_btn.show()
+                    else:
+                        self.preview_quick_fix_btn.hide()
                 self.preview_issues_btn.setVisible(bool(issues))
                 self._style_preview_issues_banner()
                 self.preview_issues_banner.show()
             else:
+                self._top_preview_attention_issue = None
+                if hasattr(self, "preview_quick_fix_btn"):
+                    self.preview_quick_fix_btn.hide()
                 self.preview_issues_banner.hide()
         return lines
+
+    def _run_top_preview_issue_fix(self) -> None:
+        issue = getattr(self, "_top_preview_attention_issue", None)
+        if issue is not None:
+            self._resolve_attention_issue(issue)
+            self._render_dry_run_plans(self._all_plans)
+
+    def _inline_fix_approve_plan(self, row_idx: int) -> None:
+        entries = self.preview_list_view.model_ref.entries
+        if not (0 <= row_idx < len(entries)):
+            return
+        plan = entries[row_idx].plan
+        if plan.status == "conflict":
+            plan.dest_path = unique_destination_path(plan.dest_path.parent, plan.dest_path.name)
+        plan.status = "ready"
+        plan.approved = True
+        plan.plan_signature = compute_plan_signature(plan)
+        self.preview_list_view.model_ref.refresh_row(row_idx, checked=True)
+        scoped = self._filtered_plans(self._all_plans)
+        self._sync_preview_issues_banner(scoped)
+        self._update_preview_selection_count()
+        self._update_summary_tiles()
+        self._show_toast(f"Approved move for '{plan.source_path.name}'")
 
     def _render_dry_run_plans(self, plans: List[MovePlan]) -> None:
         self._preview_dirty = False
@@ -5082,12 +5168,106 @@ class DropSortMainWindow(QMainWindow):
         self.config.save()
         self._refresh_custom_rules_ui()
 
+    def _style_tester_visual_card(self) -> None:
+        if not hasattr(self, "tester_visual_card"):
+            return
+        self.tester_step_file.setStyleSheet(
+            f"color: {self.palette.text_primary}; font-size: 12.5px; font-weight: 600; background: transparent; border: none;"
+        )
+        self.tester_step_reason.setStyleSheet(
+            f"color: {self.palette.text_secondary}; font-size: 12px; background: transparent; border: none;"
+        )
+        for arr in (getattr(self, "tester_arrow1", None), getattr(self, "tester_arrow2", None)):
+            if arr is not None:
+                arr.setStyleSheet(f"color: {self.palette.text_muted}; font-weight: 600; background: transparent; border: none;")
+        if hasattr(self, "tester_teach_lbl"):
+            self.tester_teach_lbl.setStyleSheet(
+                f"color: {self.palette.text_pill_active}; font-size: 12px; font-weight: 600; background: transparent; border: none;"
+            )
+
+    def _on_tester_path_changed(self, text: str) -> None:
+        clean = (text or "").strip()
+        if not clean:
+            if hasattr(self, "tester_step_file"):
+                self.tester_step_file.setText("Type a filename above to see where DropSort sends it")
+                for w in (self.tester_arrow1, self.tester_step_reason, self.tester_arrow2, self.tester_step_dest_btn, self.tester_teach_bar):
+                    w.hide()
+            return
+        self._run_rule_tester_simulation()
+
+    def _update_tester_visual_trace(self, res) -> None:
+        if not hasattr(self, "tester_visual_card"):
+            return
+        self.tester_step_file.setText(f"📄 {res.filename}")
+        self.tester_step_reason.setText(res.winning_rule or res.outcome.title())
+        self.tester_step_dest_btn.setText(f"📁 {res.proposed_dest} ▾")
+        for w in (self.tester_arrow1, self.tester_step_reason, self.tester_arrow2, self.tester_step_dest_btn):
+            w.show()
+        self.tester_teach_bar.hide()
+        self._tester_pending_rule_data = None
+        self._style_tester_visual_card()
+
+    def _open_tester_dest_menu(self) -> None:
+        if not hasattr(self, "tester_step_dest_btn"):
+            return
+        pop = FloatingDropdownPopup(self.palette, parent=self)
+        self._active_action_popup = pop
+        for label, value in self._destination_dropdown_options():
+            pop.add_option(label, userData=value, icon_name="folder")
+        pop.item_selected.connect(lambda _idx, data: self._on_tester_dest_picked(str(data)))
+        pop.popup_below(self.tester_step_dest_btn, min_width=210)
+
+    def _on_tester_dest_picked(self, dest_val: str) -> None:
+        raw = self.tester_path_input.text().strip() if hasattr(self, "tester_path_input") else ""
+        if not raw or not dest_val:
+            return
+        parts = dest_val.split("/", 1)
+        cat = parts[0]
+        sub = parts[1] if len(parts) > 1 else None
+        fname = Path(raw).name or raw
+        self._tester_pending_rule_data = (fname, cat, sub)
+        self.tester_step_dest_btn.setText(f"📁 {dest_val} ▾")
+        self.tester_teach_lbl.setText(f"Always send files like '{fname}' to {dest_val}?")
+        self.tester_teach_bar.show()
+
+    def _save_tester_learned_rule(self) -> None:
+        pending = getattr(self, "_tester_pending_rule_data", None)
+        if not pending:
+            return
+        fname, cat, sub = pending
+        stem = Path(fname).stem
+        kw = suggest_keyword_from_filename(stem) or stem.lower()
+        if sub and cat != self.config.pdfs_folder:
+            dest_tmpl = f"{cat}/{sub}"
+            cond = RuleCondition("filename", "contains", kw) if kw else RuleCondition("extension", "is", Path(fname).suffix.lower())
+            rule = AutomationRule(
+                rule_id=f"rule_{int(time.time() * 1000)}",
+                name=f"Send '{kw or Path(fname).suffix}' to {dest_tmpl}",
+                priority=15,
+                enabled=True,
+                condition_group=ConditionGroup("AND", [cond]),
+                action_type="move",
+                dest_template=dest_tmpl,
+                category=cat,
+                subcategory=sub,
+            )
+            self.config.custom_rules.append(rule.to_dict())
+            self.config.save()
+        else:
+            self._learn_rule_keyword(cat, sub, kw)
+        self.tester_teach_bar.hide()
+        self._tester_pending_rule_data = None
+        self._refresh_custom_rules_ui()
+        self._run_rule_tester_simulation()
+        self._show_toast(f"Saved rule for '{kw}'")
+
     def _run_rule_tester_simulation(self) -> None:
         raw = self.tester_path_input.text().strip() if hasattr(self, "tester_path_input") else ""
         if not raw:
             return
         p = Path(raw).expanduser()
         res = simulate_path(p, self.config, allow_disk_read=p.exists())
+        self._update_tester_visual_trace(res)
         lines = [
             f"Simulation Result: {res.outcome.upper()}  (Dry-run only — zero files modified)",
             f"File: {res.filename}",
@@ -5616,6 +5796,105 @@ class DropSortMainWindow(QMainWindow):
         self._refresh_chip_styles()
         self._start_background_scan()
 
+    def _sync_settings_preset_cards(self) -> None:
+        cards = getattr(self, "_preset_cards", None)
+        if not cards:
+            return
+        c = self.config
+        if bool(getattr(c, "ai_smart_nesting", False)) and bool(getattr(c, "use_ollama_fallback", False)):
+            active = "deep_tidy"
+        elif getattr(c, "organization_mode", "smart_review") == "automatic" and bool(getattr(c, "auto_watch", True)):
+            active = "autopilot"
+        elif (
+            getattr(c, "organization_mode", "smart_review") == "smart_review"
+            and bool(getattr(c, "safe_desktop_documents_mode", True))
+            and not bool(getattr(c, "ai_smart_nesting", False))
+        ):
+            active = "careful"
+        else:
+            active = ""
+        for k, card in cards.items():
+            card.set_selected(k == active)
+
+    def _apply_behavior_preset(self, preset_key: str) -> None:
+        presets = {
+            "careful": {
+                "org_mode": "smart_review",
+                "safe": True,
+                "batch": 15,
+                "nested": True,
+                "smart_pdf": True,
+                "ollama": False,
+                "ai_nest": False,
+                "ai_rename": False,
+                "label": "Careful",
+            },
+            "autopilot": {
+                "org_mode": "automatic",
+                "auto_watch": True,
+                "safe": True,
+                "batch": 25,
+                "nested": True,
+                "smart_pdf": True,
+                "ollama": False,
+                "ai_nest": False,
+                "ai_rename": False,
+                "label": "Autopilot",
+            },
+            "deep_tidy": {
+                "org_mode": "smart_review",
+                "safe": True,
+                "batch": 15,
+                "nested": True,
+                "smart_pdf": True,
+                "ollama": True,
+                "ai_nest": True,
+                "ai_rename": True,
+                "label": "Deep Tidy",
+            },
+        }
+        spec = presets.get(preset_key)
+        if not spec:
+            return
+        widgets = [
+            getattr(self, n, None)
+            for n in (
+                "sw_auto_watch", "org_mode_combo", "sw_safe_mode", "confirm_thresh_combo",
+                "sw_nested_category_folders", "sw_smart_rename", "sw_ollama", "sw_ai_nesting", "sw_ai_rename",
+            )
+        ]
+        for w in widgets:
+            if w is not None:
+                w.blockSignals(True)
+        try:
+            if "auto_watch" in spec and hasattr(self, "sw_auto_watch"):
+                self.sw_auto_watch.setChecked(bool(spec["auto_watch"]))
+            if hasattr(self, "org_mode_combo"):
+                idx = self.org_mode_combo.findData(spec["org_mode"])
+                if idx >= 0:
+                    self.org_mode_combo.setCurrentIndex(idx)
+            if hasattr(self, "sw_safe_mode"):
+                self.sw_safe_mode.setChecked(bool(spec["safe"]))
+            if hasattr(self, "confirm_thresh_combo"):
+                idx = self.confirm_thresh_combo.findData(spec["batch"])
+                if idx >= 0:
+                    self.confirm_thresh_combo.setCurrentIndex(idx)
+            if hasattr(self, "sw_nested_category_folders"):
+                self.sw_nested_category_folders.setChecked(bool(spec["nested"]))
+            if hasattr(self, "sw_smart_rename"):
+                self.sw_smart_rename.setChecked(bool(spec["smart_pdf"]))
+            if hasattr(self, "sw_ollama"):
+                self.sw_ollama.setChecked(bool(spec["ollama"]))
+            if hasattr(self, "sw_ai_nesting"):
+                self.sw_ai_nesting.setChecked(bool(spec["ai_nest"]))
+            if hasattr(self, "sw_ai_rename"):
+                self.sw_ai_rename.setChecked(bool(spec["ai_rename"]))
+        finally:
+            for w in widgets:
+                if w is not None:
+                    w.blockSignals(False)
+        self._save_settings(toast_text=f"Switched to {spec['label']} mode")
+
     def _save_settings(self, toast_text: str = "Settings saved") -> None:
         old_autostart = self.config.start_at_login
         old_theme = self.config.theme
@@ -5758,6 +6037,7 @@ class DropSortMainWindow(QMainWindow):
         if self.config.theme != old_theme:
             self._apply_theme()
         self._refresh_profile_ui()
+        self._sync_settings_preset_cards()
         self._refresh_system_health()
         self._mark_views_dirty_and_refresh_active()
         if toast_text in (

@@ -39,6 +39,30 @@ def resolve_effective_theme(theme_name: str) -> str:
     t = (theme_name or "light").strip().lower()
     if t in {"light", "dark"}:
         return t
+    if get_os_name() == "windows":
+        try:
+            import winreg
+
+            subkey = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, subkey, 0, winreg.KEY_READ) as key:
+                val, _ = winreg.QueryValueEx(key, "AppsUseLightTheme")
+                return "light" if int(val) != 0 else "dark"
+        except Exception:
+            pass
+    if get_os_name() == "macos":
+        try:
+            res = subprocess.run(
+                ["defaults", "read", "-g", "AppleInterfaceStyle"],
+                capture_output=True,
+                text=True,
+                timeout=1.5,
+                check=False,
+            )
+            if "dark" in (res.stdout or "").lower():
+                return "dark"
+            return "light"
+        except Exception:
+            pass
     try:
         from PySide6.QtCore import Qt
         from PySide6.QtWidgets import QApplication
@@ -54,19 +78,6 @@ def resolve_effective_theme(theme_name: str) -> str:
                     return "light"
     except Exception:
         pass
-    if get_os_name() == "macos":
-        try:
-            res = subprocess.run(
-                ["defaults", "read", "-g", "AppleInterfaceStyle"],
-                capture_output=True,
-                text=True,
-                timeout=1.5,
-                check=False,
-            )
-            if "dark" in (res.stdout or "").lower():
-                return "dark"
-        except Exception:
-            pass
     return "light"
 
 

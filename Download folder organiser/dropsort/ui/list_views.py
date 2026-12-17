@@ -603,12 +603,24 @@ class PreviewDelegate(QStyledItemDelegate):
     def sizeHint(self, option: QStyleOptionViewItem, index: QModelIndex) -> QSize:
         return QSize(max(400, option.rect.width()), self.ROW_HEIGHT)
 
+    @staticmethod
+    def _inline_fix_label(entry: PreviewEntry) -> str:
+        if not entry.issue_tone or entry.plan.approved:
+            return ""
+        if entry.plan.status == "conflict":
+            return "Keep both"
+        if entry.plan.status == "needs_review":
+            return "Approve"
+        return ""
+
     def _layout_rects(self, rect: QRect, entry: PreviewEntry, font: QFont) -> dict:
         left_pad, right_pad, gap = 20, 18, 12
         chk_w, icon_w, size_w, ign_w = 20, 22, 68, 56
-        fixed = left_pad + right_pad + chk_w + icon_w + size_w + ign_w + (gap * 5)
-        flex = max(255, rect.width() - fixed)
-        dest_w = max(175, int(flex * 0.40))
+        fix_lbl = self._inline_fix_label(entry)
+        fix_w = 78 if fix_lbl else 0
+        fixed = left_pad + right_pad + chk_w + icon_w + size_w + ign_w + (gap * 5) + (fix_w + gap if fix_w else 0)
+        flex = max(230, rect.width() - fixed)
+        dest_w = max(165, int(flex * 0.40))
         name_w = max(80, flex - dest_w)
 
         x = rect.left() + left_pad
@@ -631,6 +643,10 @@ class PreviewDelegate(QStyledItemDelegate):
         size_rect = QRect(x, rect.top(), size_w, rect.height())
         x += size_w + gap
 
+        fix_rect = QRect(x, cy - 13, fix_w, 26) if fix_w else QRect()
+        if fix_w:
+            x += fix_w + gap
+
         ign_rect = QRect(x, cy - 14, ign_w, 28)
         return {
             "chk": chk_rect,
@@ -638,6 +654,7 @@ class PreviewDelegate(QStyledItemDelegate):
             "name": name_rect,
             "dest": dest_rect,
             "size": size_rect,
+            "fix": fix_rect,
             "ignore": ign_rect,
         }
 
@@ -646,6 +663,16 @@ class PreviewDelegate(QStyledItemDelegate):
         if not entry:
             return "", QRect(), ""
         r = self._layout_rects(rect, entry, self.parent().font() if self.parent() else QFont())
+        if r["fix"].isValid() and r["fix"].contains(pos):
+            lbl = self._inline_fix_label(entry)
+            tip = (
+                "Keep both files safely (auto-renames incoming file)"
+                if lbl == "Keep both"
+                else "Approve suggested destination folder"
+            )
+            return "fix_approve", r["fix"], tip
+        if r["dest"].contains(pos):
+            return "edit_dest", r["dest"], "Click to choose destination folder or inspect file"
         if r["ignore"].contains(pos):
             return "ignore", r["ignore"], f"Always ignore '{entry.plan.source_path.name}'"
         if r["chk"].adjusted(-6, -8, 6, 8).contains(pos):
@@ -720,9 +747,12 @@ class PreviewDelegate(QStyledItemDelegate):
             fm_sub.elidedText(entry.detail_text, Qt.TextElideMode.ElideRight, sbox.width()),
         )
 
-        # Target pill
+        # Target pill (subtle hover outline when hovered)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.setPen(Qt.PenStyle.NoPen)
+        if hover_act == "edit_dest":
+            painter.setPen(QPen(QColor("#1680FB"), 1.1))
+        else:
+            painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(QColor(self.palette.bg_input))
         painter.drawRoundedRect(QRectF(r["dest"]), 7.0, 7.0)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
@@ -743,6 +773,27 @@ class PreviewDelegate(QStyledItemDelegate):
         painter.setFont(meta_font)
         painter.setPen(QColor(self.palette.text_muted))
         painter.drawText(r["size"], Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, entry.size_text)
+
+        # Inline 1-click fix pill (only on unresolved issue rows)
+        fix_lbl = self._inline_fix_label(entry)
+        if fix_lbl and r["fix"].isValid():
+            fix_rect = r["fix"]
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            if hover_act == "fix_approve":
+                bg_fix = self.palette.accent
+                fg_fix = "#FFFFFF"
+                border_fix = self.palette.accent
+            else:
+                bg_fix = self.palette.bg_pill_active
+                fg_fix = self.palette.text_pill_active
+                border_fix = self.palette.border
+            painter.setBrush(QColor(bg_fix))
+            painter.setPen(QPen(QColor(border_fix), 1.0))
+            painter.drawRoundedRect(QRectF(fix_rect), 11.0, 11.0)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+            painter.setFont(_make_font(option.font, 11.0, QFont.Weight.DemiBold))
+            painter.setPen(QColor(fg_fix))
+            painter.drawText(fix_rect, Qt.AlignmentFlag.AlignCenter, fix_lbl)
 
         # Ignore action
         ign_rect = r["ignore"]
@@ -766,6 +817,8 @@ class PreviewListView(_InteractiveListView):
     ignore_requested = Signal(str)
     selection_changed = Signal()
     edit_plan_requested = Signal(int)
+    fix_approve_requested = Signal(int)
+    edit_dest_requested = Signal(int)
     context_menu_requested = Signal(int, QPoint)
 
     def __init__(self, palette: Palette, parent: Optional[QWidget] = None) -> None:
@@ -790,7 +843,11 @@ class PreviewListView(_InteractiveListView):
             pos = event.position().toPoint()
             row, act, _, _ = self._hit_at(pos)
             if row >= 0:
-                if act == "ignore":
+                if act == "fix_approve":
+                    self.fix_approve_requested.emit(row)
+                elif act == "edit_dest":
+                    self.edit_dest_requested.emit(row)
+                elif act == "ignore":
                     self.ignore_requested.emit(self.model_ref.entries[row].plan.source_path.name)
                 else:
                     self.model_ref.toggle(row)

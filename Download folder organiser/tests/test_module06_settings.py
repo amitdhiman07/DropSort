@@ -450,6 +450,92 @@ def test_macos_dock_reopen_and_windows_ui_hotpath_optimizations(tmp_path: Path) 
         win._render_dry_run_plans([])
         assert "Protected secrets file" in win.preview_empty_lbl.text()
 
+        # System theme selection & live OS switching + quick-toggle from system mode
+        with patch("dropsort.ui.main_window.resolve_effective_theme", return_value="dark"):
+            win._set_theme_mode("system")
+            assert cfg.theme == "system" and win.palette.name == "dark"
+            assert "Match system (Dark)" in win.theme_toggle_btn.toolTip()
+        with patch("dropsort.ui.main_window.resolve_effective_theme", return_value="light"):
+            win._on_system_color_scheme_changed()
+            assert win.palette.name == "light"
+            assert "Match system (Light)" in win.theme_toggle_btn.toolTip()
+        win._toggle_theme_quick()
+        assert cfg.theme == "dark" and win.palette.name == "dark"
+        win._open_theme_menu()
+        assert win._active_action_popup.isVisible()
+        pop_labels = [
+            win._active_action_popup.list_view.item(i).text()
+            for i in range(win._active_action_popup.list_view.count())
+        ]
+        assert "Match system" in pop_labels
+        win._active_action_popup.hide()
+
+        # Latest & History sorted counts stay identical even after restores & failed attempts
+        count_store = HistoryStore(tmp_path / "counts_sync.db")
+        for idx in range(3):
+            dest_p = dl / "Images" / f"c_{idx}.png"
+            dest_p.parent.mkdir(parents=True, exist_ok=True)
+            dest_p.write_bytes(b"x")
+            count_store.record_move(
+                f"c_{idx}.png", dl / f"c_{idx}.png", dest_p, "Images", None,
+                "extension", 0.9, "Image", 1, f"hc{idx}", dl,
+            )
+        recs_c = count_store.get_latest(limit=10, status="sorted")
+        assert len(recs_c) == 3
+        count_store.mark_undone(recs_c[0].id)
+        count_store.record_failed_operation("bad.pdf", dl / "bad.pdf", "locked", "In use", source_root=dl)
+        assert sum(count_store.get_category_counts(source_root=str(dl)).values()) == 2
+        assert count_store.get_folder_counts()[str(dl)] == 2
+        assert len(count_store.get_latest(limit=50, status="sorted")) == 2
+        cards = count_store.get_history_summary_cards(source_root=str(dl))
+        assert cards["files_organized"] == 2 and cards["files_restored"] == 1
+        count_store.close()
+
+        # Phase 1 UX: Preview inline fix pill, Settings 3 preset cards, Rules 3-step visual trace + Save rule
+        win._switch_page(1)
+        win.organizer.last_error_paths = []
+        win.organizer.last_review_items = []
+        win._all_plans = [conflict_plan]
+        conflict_plan.status = "conflict"
+        conflict_plan.approved = False
+        win._render_dry_run_plans([conflict_plan])
+        row_rect = win.preview_list_view.visualRect(win.preview_list_view.model_ref.index(0, 0))
+        rects = win.preview_list_view.delegate_ref._layout_rects(
+            row_rect, win.preview_list_view.model_ref.entries[0], win.font()
+        )
+        assert rects["fix"].isValid()
+        act_hit, _, _ = win.preview_list_view.delegate_ref.hit_test(
+            row_rect, win.preview_list_view.model_ref.index(0, 0), rects["fix"].center()
+        )
+        assert act_hit == "fix_approve"
+        win.preview_list_view.fix_approve_requested.emit(0)
+        assert conflict_plan.approved is True and conflict_plan.status == "ready"
+        assert not win.preview_issues_banner.isVisible()
+
+        win._switch_page(5)
+        win._switch_settings_section(0)
+        win._apply_behavior_preset("autopilot")
+        assert cfg.organization_mode == "automatic" and cfg.auto_watch is True
+        assert win._preset_cards["autopilot"].is_selected()
+        win._apply_behavior_preset("deep_tidy")
+        assert cfg.ai_smart_nesting is True and cfg.use_ollama_fallback is True
+        assert win._preset_cards["deep_tidy"].is_selected()
+        win._apply_behavior_preset("careful")
+        assert cfg.organization_mode == "smart_review" and cfg.ai_smart_nesting is False
+        assert win._preset_cards["careful"].is_selected()
+
+        win._switch_page(4)
+        win._switch_rules_section(4)
+        win.tester_path_input.setText(str(dl / "acme_quarterly_budget.pdf"))
+        app.processEvents()
+        assert "acme_quarterly_budget.pdf" in win.tester_step_file.text()
+        assert win.tester_step_dest_btn.isVisible()
+        win._on_tester_dest_picked("Documents/Finance")
+        assert win.tester_teach_bar.isVisible()
+        win.tester_teach_save_btn.click()
+        app.processEvents()
+        assert "Documents/Finance" in win.tester_step_dest_btn.text()
+
         win._quitting = True
         win.close()
         app.processEvents()

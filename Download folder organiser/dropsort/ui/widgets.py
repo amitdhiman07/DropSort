@@ -3012,3 +3012,89 @@ class CollapsiblePanel(QFrame):
             f"QPushButton:hover {{ color: {palette.text_primary}; background-color: {palette.bg_hover}; "
             f"border-radius: 10px; }}"
         )
+
+
+class ModePresetCard(QFrame):
+    """Restrained clickable card for Settings behavior presets (Careful, Autopilot, Deep Tidy)."""
+
+    clicked = Signal(str)
+
+    def __init__(
+        self,
+        key: str,
+        title: str,
+        subtitle: str,
+        palette: Palette,
+        selected: bool = False,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self.key = key
+        self._palette = palette
+        self._selected = bool(selected)
+        self.setObjectName("ModePresetCard")
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(14, 11, 14, 11)
+        lay.setSpacing(4)
+
+        top = QHBoxLayout()
+        top.setSpacing(6)
+        self.title_lbl = QLabel(title)
+        self.badge_lbl = QLabel("Active")
+        self.badge_lbl.setVisible(self._selected)
+        top.addWidget(self.title_lbl)
+        top.addStretch()
+        top.addWidget(self.badge_lbl)
+        lay.addLayout(top)
+
+        self.sub_lbl = QLabel(subtitle)
+        self.sub_lbl.setWordWrap(True)
+        lay.addWidget(self.sub_lbl)
+
+        self.apply_palette(palette)
+
+    def set_selected(self, selected: bool) -> None:
+        val = bool(selected)
+        if val != self._selected:
+            self._selected = val
+            self.badge_lbl.setVisible(val)
+            self.apply_palette(self._palette)
+
+    def is_selected(self) -> bool:
+        return self._selected
+
+    def apply_palette(self, palette: Palette) -> None:
+        self._palette = palette
+        dark = palette.name == "dark"
+        if self._selected:
+            bg = palette.bg_pill_active
+            border = palette.text_pill_active if dark else "#1680FB"
+            bw = "1.5px"
+        else:
+            bg = palette.bg_surface
+            border = palette.border
+            bw = "1px"
+        self.setStyleSheet(
+            f"QFrame#ModePresetCard {{ background-color: {bg}; border: {bw} solid {border}; border-radius: 11px; }}"
+            f"QFrame#ModePresetCard:hover {{ background-color: {palette.bg_hover}; }}"
+        )
+        self.title_lbl.setStyleSheet(
+            f"color: {palette.text_primary}; font-size: 13px; font-weight: 700; background: transparent; border: none;"
+        )
+        self.sub_lbl.setStyleSheet(
+            f"color: {palette.text_muted}; font-size: 11.5px; background: transparent; border: none;"
+        )
+        badge_bg = "#1680FB"
+        self.badge_lbl.setStyleSheet(
+            f"background-color: {badge_bg}; color: #FFFFFF; border-radius: 8px; "
+            "padding: 1px 7px; font-size: 10.5px; font-weight: 700; border: none;"
+        )
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit(self.key)
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)

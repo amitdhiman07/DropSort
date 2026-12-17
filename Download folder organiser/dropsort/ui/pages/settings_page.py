@@ -21,7 +21,7 @@ from dropsort import __app_name__, __creators__, __version__
 from dropsort.extension_registry import get_extension_registry
 from dropsort.ui.avatars import AVATAR_SPECS, render_cartoon_avatar_icon
 from dropsort.ui.shortcuts import SHORTCUT_DESCRIPTIONS, shortcut_label, shortcuts_summary
-from dropsort.ui.widgets import CollapsiblePanel, HintBadgeButton, MaterialSwitch, SettingRow
+from dropsort.ui.widgets import CollapsiblePanel, HintBadgeButton, MaterialSwitch, ModePresetCard, SettingRow
 
 if TYPE_CHECKING:
     from dropsort.ui.main_window import DropSortMainWindow
@@ -48,6 +48,7 @@ def _build_section_scroll(
     extra_widgets: List[QWidget] | None = None,
     advanced_rows: List[SettingRow] | None = None,
     advanced_panel: CollapsiblePanel | None = None,
+    top_widgets: List[QWidget] | None = None,
 ) -> QWidget:
     scroll = QScrollArea()
     scroll.setWidgetResizable(True)
@@ -57,6 +58,9 @@ def _build_section_scroll(
     lay = QVBoxLayout(body)
     lay.setContentsMargins(0, 2, 8, 16)
     lay.setSpacing(12)
+
+    for tw in top_widgets or []:
+        lay.addWidget(tw)
 
     if rows:
         for i, row in enumerate(rows):
@@ -204,6 +208,21 @@ def build_settings_page(win: DropSortMainWindow) -> QWidget:
     # =========================================================================
     # 0. GENERAL
     # =========================================================================
+    preset_row_wrap = QWidget()
+    pr_lay = QHBoxLayout(preset_row_wrap)
+    pr_lay.setContentsMargins(0, 0, 0, 0)
+    pr_lay.setSpacing(10)
+    win._preset_cards = {}
+    for pkey, ptitle, psub in (
+        ("careful", "Careful", "Holds unsure files, protects Desktop & Documents, asks on big batches."),
+        ("autopilot", "Autopilot", "Sorts new downloads automatically and quietly in the background."),
+        ("deep_tidy", "Deep Tidy", "Uses local AI for smart topic subfolders and file renaming."),
+    ):
+        card = ModePresetCard(pkey, ptitle, psub, win.palette)
+        card.clicked.connect(win._apply_behavior_preset)
+        pr_lay.addWidget(card, stretch=1)
+        win._preset_cards[pkey] = card
+
     sec0_rows: List[SettingRow] = []
     win.sw_auto_watch = MaterialSwitch(win.config.auto_watch, win.palette)
     _add_row(0, sec0_rows, "Sort new files automatically", "Watch your folders and sort new files as soon as they finish downloading.", win.sw_auto_watch, "watcher background monitor")
@@ -248,7 +267,8 @@ def build_settings_page(win: DropSortMainWindow) -> QWidget:
     _add_row(0, sec0_rows, "Start page", "The page shown when DropSort opens.", win.default_page_combo, "start page view tab", is_last=True)
 
     win._switches.extend([win.sw_auto_watch, win.sw_startup_org, win.sw_autostart, win.sw_launch_tray, win.sw_minimize_tray, win.sw_remember_geometry])
-    win.settings_stack.addWidget(_build_section_scroll(sec0_rows))
+    win.settings_stack.addWidget(_build_section_scroll(sec0_rows, top_widgets=[preset_row_wrap]))
+    win._sync_settings_preset_cards()
 
     # =========================================================================
     # 1. PROFILE & APPEARANCE
