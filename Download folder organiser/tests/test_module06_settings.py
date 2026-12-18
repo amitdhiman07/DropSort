@@ -1225,3 +1225,143 @@ def test_batch_prompting_and_ai_rename_templates(tmp_path: Path) -> None:
         win.close()
         app.processEvents()
     store.close()
+
+
+def test_floating_folder_agent_and_voice_commands(tmp_path: Path) -> None:
+    """Verify Floating Folder Agent UI, wake-phrase commands, drag-drop, pause/resume, and Settings."""
+    os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    import json
+    from PySide6.QtCore import QMimeData, QPointF, Qt, QUrl
+    from PySide6.QtGui import QDropEvent
+    from PySide6.QtWidgets import QApplication
+
+    from dropsort.ui.main_window import DropSortMainWindow
+    from dropsort.ui.shortcuts import shortcut_label
+    from dropsort.ui.theme import get_palette
+    from dropsort.voice_agent import parse_agent_command, parse_agent_command_with_ai
+
+    # 1) Wake-phrase grammar & direct command parsing
+    assert parse_agent_command("drop", require_wake_word=True).action == "activate"
+    assert parse_agent_command("hey drop", require_wake_word=True).action == "activate"
+    assert parse_agent_command("pause", require_wake_word=True).action == "ignored"
+    p1 = parse_agent_command("drop pause", require_wake_word=True)
+    assert p1.action == "pause" and p1.arg_seconds == 0
+    p2 = parse_agent_command("drop pause for 20 minutes", require_wake_word=True)
+    assert p2.action == "pause" and p2.arg_seconds == 1200
+    assert parse_agent_command("drop resume", require_wake_word=True).action == "resume"
+    assert parse_agent_command("drop organize", require_wake_word=True).action == "organize"
+    assert parse_agent_command("drop undo", require_wake_word=True).action == "undo"
+    s1 = parse_agent_command("find stripe invoice", require_wake_word=False)
+    assert s1.action == "search" and s1.query == "stripe invoice"
+
+    # Natural-language Ollama fallback when enabled
+    dl = tmp_path / "Downloads"
+    dl.mkdir()
+    cfg = DropSortConfig(
+        watch_dirs=[str(dl)],
+        onboarding_completed=True,
+        privacy_consent_accepted=True,
+        auto_watch=True,
+        start_at_login=False,
+        auto_check_updates=False,
+        use_ollama_fallback=True,
+        floating_folder_enabled=True,
+        voice_agent_enabled=False,
+    )
+
+    class _FakeResp:
+        def __init__(self, obj):
+            self._raw = json.dumps(obj).encode("utf-8")
+
+        def read(self):
+            return self._raw
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    with patch(
+        "urllib.request.urlopen",
+        return_value=_FakeResp({
+            "response": json.dumps({"action": "pause", "minutes": 30, "query": "", "reply": "Pausing 30m."})
+        }),
+    ):
+        ai_i = parse_agent_command_with_ai("take a break for half an hour", cfg)
+        assert ai_i.action == "pause" and ai_i.arg_seconds == 1800
+
+    assert shortcut_label("activate_agent", "macos")
+    assert shortcut_label("activate_agent", "windows")
+
+    # 2) FloatingFolderAgentWindow rendering, drop handling, and MainWindow wiring
+    app = QApplication.instance() or QApplication([])
+    store = HistoryStore(tmp_path / "agent.db")
+    cfg_path = tmp_path / "agent_cfg.json"
+    with patch.object(DropSortConfig, "load", return_value=cfg), patch.object(
+        DropSortConfig, "save", lambda self, path=None: (path or cfg_path).write_text("{}", encoding="utf-8")
+    ):
+        win = DropSortMainWindow(config=cfg, store=store, start_in_tray=False)
+        ff = win.floating_folder
+        ff.show()
+        app.processEvents()
+        assert not ff.is_expanded()
+        assert not ff.grab().isNull()
+
+        # Saying "drop" activates & expands the Floating Folder Agent
+        res_act = win.execute_agent_command("drop", from_voice=True)
+        assert res_act.action == "activate"
+        assert ff.is_expanded()
+        assert not ff.grab().isNull()
+
+        # Dark palette update works cleanly on floating agent too
+        ff.apply_palette(get_palette("dark"))
+        assert not ff.grab().isNull()
+
+        # Saying "drop pause" pauses watching and flips quick button to "Resume"
+        res_pause = win.execute_agent_command("drop pause", from_voice=True)
+        assert res_pause.action == "pause"
+        assert win.watcher.is_running is False
+        assert ff.pause_resume_btn.text() == "Resume"
+
+        # Saying "drop resume" resumes watching and flips quick button to "Pause"
+        res_res = win.execute_agent_command("drop resume", from_voice=True)
+        assert res_res.action == "resume"
+        assert win.watcher.is_running is True
+        assert ff.pause_resume_btn.text() == "Pause"
+
+        # Status & Search & Collapse commands
+        win.execute_agent_command("drop status", from_voice=True)
+        assert "Active" in ff.reply_lbl.text()
+
+        win.execute_agent_command("drop sleep", from_voice=True)
+        assert not ff.is_expanded()
+
+        # Dropping a file directly onto the floating folder orb calls _organize_dropped_paths
+        dropped_file = tmp_path / "invoice_drop.pdf"
+        dropped_file.write_bytes(b"%PDF-1.4\n%test\n")
+        mime = QMimeData()
+        mime.setUrls([QUrl.fromLocalFile(str(dropped_file))])
+        ev = QDropEvent(
+            QPointF(ff.orb.width() / 2.0, ff.orb.height() / 2.0),
+            Qt.DropAction.CopyAction,
+            mime,
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        with patch.object(win, "_organize_dropped_paths") as spy_drop:
+            ff.orb.dropEvent(ev)
+            spy_drop.assert_called_once()
+            assert spy_drop.call_args[0][0][0] == dropped_file
+
+        # Settings controls persist floating folder & voice agent preferences
+        win._switch_page(5)
+        win._switch_settings_section(0)
+        assert win.sw_floating_folder.isChecked() is True
+        win._on_floating_folder_setting_toggled(False)
+        assert cfg.floating_folder_enabled is False and not ff.isVisible()
+
+        win._quitting = True
+        win.close()
+        app.processEvents()
+    store.close()

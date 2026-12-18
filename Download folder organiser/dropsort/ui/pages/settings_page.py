@@ -254,6 +254,12 @@ def build_settings_page(win: DropSortMainWindow) -> QWidget:
     win.sw_minimize_tray = MaterialSwitch(getattr(win.config, "minimize_to_tray", True), win.palette)
     _add_row(0, sec0_rows, "Keep running when closed", "Closing the window keeps DropSort running in the menu bar or system tray.", win.sw_minimize_tray, "close tray minimize")
 
+    win.sw_floating_folder = MaterialSwitch(getattr(win.config, "floating_folder_enabled", True), win.palette)
+    _add_row(0, sec0_rows, "Floating Folder Agent", "Keep a draggable DropSort folder on your desktop for drop-to-sort and quick commands.", win.sw_floating_folder, "floating folder desktop agent drop")
+
+    win.sw_voice_agent = MaterialSwitch(getattr(win.config, "voice_agent_enabled", False), win.palette)
+    _add_row(0, sec0_rows, "Voice wake commands ('drop …')", "Listen locally on macOS or Windows for 'drop pause', 'drop resume', and 'drop organize'.", win.sw_voice_agent, "voice speech wake drop mic")
+
     win.sw_remember_geometry = MaterialSwitch(getattr(win.config, "remember_window_geometry", True), win.palette)
     _add_row(0, sec0_rows, "Remember window size", "Reopen DropSort at the size you last used.", win.sw_remember_geometry, "window size geometry")
 
@@ -266,7 +272,7 @@ def build_settings_page(win: DropSortMainWindow) -> QWidget:
         win.default_page_combo.setCurrentIndex(dp_idx)
     _add_row(0, sec0_rows, "Start page", "The page shown when DropSort opens.", win.default_page_combo, "start page view tab", is_last=True)
 
-    win._switches.extend([win.sw_auto_watch, win.sw_startup_org, win.sw_autostart, win.sw_launch_tray, win.sw_minimize_tray, win.sw_remember_geometry])
+    win._switches.extend([win.sw_auto_watch, win.sw_startup_org, win.sw_autostart, win.sw_launch_tray, win.sw_minimize_tray, win.sw_floating_folder, win.sw_voice_agent, win.sw_remember_geometry])
     win.settings_stack.addWidget(_build_section_scroll(sec0_rows, top_widgets=[preset_row_wrap]))
     win._sync_settings_preset_cards()
 
@@ -1052,6 +1058,8 @@ def build_settings_page(win: DropSortMainWindow) -> QWidget:
 
     # Auto-save signals for legacy & new controls
     win.sw_auto_watch.toggled.connect(lambda _v: win._save_settings(toast_text="Automatic sorting updated"))
+    win.sw_floating_folder.toggled.connect(lambda v: win._on_floating_folder_setting_toggled(v))
+    win.sw_voice_agent.toggled.connect(lambda v: win._on_voice_agent_setting_toggled(v))
     win.org_mode_combo.activated.connect(lambda _i: win._save_settings(toast_text="Sorting mode updated"))
     win.sw_safe_mode.toggled.connect(lambda _v: win._save_settings(toast_text="Desktop and Documents protection updated"))
     win.sw_nested_category_folders.toggled.connect(lambda _v: win._save_settings(toast_text="Subfolders updated"))

@@ -30,6 +30,7 @@ _TABLE: Dict[str, Tuple[List[str], List[str], List[str]]] = {
     "find": (["Ctrl+F"], ["Ctrl+F"], ["Ctrl+F"]),
     "toggle_sidebar": (["Ctrl+\\"], ["Ctrl+\\"], ["Ctrl+\\"]),
     "toggle_theme": (["Ctrl+Shift+D"], ["Ctrl+Shift+D"], ["Ctrl+Shift+D"]),
+    "activate_agent": (["Ctrl+Shift+Space"], ["Ctrl+Shift+Space"], ["Ctrl+Shift+Space"]),
     # Cmd+M / Cmd+Y are macOS conventions with no Windows/Linux equivalent
     # (Ctrl+Y means Redo there), so they're Mac-only.
     "minimize": (["Ctrl+M"], [], []),
@@ -97,6 +98,7 @@ SHORTCUT_DESCRIPTIONS: Dict[str, str] = {
     "find": "Focus global search",
     "toggle_sidebar": "Toggle sidebar",
     "toggle_theme": "Toggle Light / Dark theme",
+    "activate_agent": "Activate Floating Folder Agent",
     "settings": "Open Settings",
     "close_window": "Close window (keep running if tray active)",
     "quit": "Quit DropSort",

@@ -112,6 +112,7 @@ from dropsort.ui.dialogs import (
 )
 from dropsort.ui.drop_overlay import DropOverlay
 from dropsort.ui.duplicate_radar import DuplicateRadarDialog
+from dropsort.ui.floating_agent import FloatingFolderAgentWindow
 from dropsort.ui.icons import render_svg_icon, render_svg_pixmap
 from dropsort.ui.list_views import (
     HistoryEntry,
@@ -135,6 +136,12 @@ from dropsort.ui.shortcuts import (
 )
 from dropsort.ui.pages import build_rules_page, build_settings_page
 from dropsort.ui.popup_widget import AvatarNotificationWidget
+from dropsort.voice_agent import (
+    AgentIntent,
+    VoiceCommandListener,
+    parse_agent_command,
+    parse_agent_command_with_ai,
+)
 from dropsort.ui.theme import build_stylesheet, category_color, get_palette
 from dropsort.ui import responsive
 from dropsort.ui.responsive import Breakpoint, ElidedLabel, FittingLabel, ResizeWatcher
@@ -291,6 +298,22 @@ class DropSortMainWindow(QMainWindow):
                 hints.colorSchemeChanged.connect(self._on_system_color_scheme_changed)
         self.popup_widget = AvatarNotificationWidget(self.palette, host_window=self)
         self.popup_widget.open_app_requested.connect(self._show_window)
+        self.floating_folder = FloatingFolderAgentWindow(self.palette)
+        self.floating_folder.place_default_or_saved(getattr(self.config, "floating_folder_pos", ""))
+        self.floating_folder.command_submitted.connect(lambda txt: self.execute_agent_command(txt, from_voice=False))
+        self.floating_folder.files_dropped.connect(self._organize_dropped_paths)
+        self.floating_folder.voice_toggled.connect(self._on_voice_agent_setting_toggled)
+        self.floating_folder.pause_resume_requested.connect(
+            lambda: self._snooze_watching(0) if self.watcher.is_running else self._resume_watching()
+        )
+        self.floating_folder.organize_requested.connect(self._organize_now)
+        self.floating_folder.undo_requested.connect(self._undo_last_action)
+        self.floating_folder.ai_organize_requested.connect(self._ai_reorganize_from_agent)
+        self.floating_folder.open_app_requested.connect(self._show_window)
+        self.floating_folder.position_changed.connect(self._on_floating_folder_moved)
+        self.voice_listener = VoiceCommandListener(self)
+        self.voice_listener.command_heard.connect(lambda txt: self.execute_agent_command(txt, from_voice=True))
+        self.voice_listener.state_changed.connect(self._on_voice_state_changed)
         icon_name = "dropsort_icon.ico" if get_os_name() == "windows" else "dropsort_icon.png"
         icon_file = Path(__file__).resolve().parent / icon_name
         if icon_file.exists():
@@ -311,6 +334,10 @@ class DropSortMainWindow(QMainWindow):
         self._setup_shortcuts()
         self._build_tray()
         self._apply_theme()
+        if getattr(self.config, "floating_folder_enabled", True) and os.environ.get("QT_QPA_PLATFORM") != "offscreen":
+            self.floating_folder.show()
+        if getattr(self.config, "voice_agent_enabled", False) and os.environ.get("QT_QPA_PLATFORM") != "offscreen":
+            self.voice_listener.start()
         self._refresh_latest()
         self._history_dirty = True
 
@@ -1264,6 +1291,7 @@ class DropSortMainWindow(QMainWindow):
             ("find", "Find", self._focus_search),
             ("toggle_sidebar", "Toggle Sidebar", self._toggle_sidebar),
             ("toggle_theme", "Toggle Dark / Light Appearance", self._toggle_theme_quick),
+            ("activate_agent", "Activate Floating Folder Agent", self._activate_floating_folder_agent),
             ("minimize", "Minimize", self.showMinimized),
             ("preview", "Quick Look", self._preview_selected_latest),
             ("quit", f"Quit {__app_name__}", self._quit_app),
@@ -1293,6 +1321,13 @@ class DropSortMainWindow(QMainWindow):
         self.tray_watch_act = QAction("Pause Auto-Sort", self)
         self.tray_watch_act.triggered.connect(lambda: self._snooze_watching(0) if self.watcher.is_running else self._resume_watching())
         menu.addAction(self.tray_watch_act)
+
+        self.tray_floating_act = QAction(
+            "Hide Floating Folder" if getattr(self.config, "floating_folder_enabled", True) else "Show Floating Folder",
+            self,
+        )
+        self.tray_floating_act.triggered.connect(self._toggle_floating_folder_from_tray)
+        menu.addAction(self.tray_floating_act)
 
         snooze_menu = menu.addMenu("Pause for…")
         snooze_menu.addAction("15 minutes").triggered.connect(lambda: self._snooze_watching(15 * 60))
@@ -1435,6 +1470,10 @@ class DropSortMainWindow(QMainWindow):
             self._backfill_timer.stop()
         if hasattr(self, "popup_widget"):
             self.popup_widget.shutdown()
+        if hasattr(self, "voice_listener"):
+            self.voice_listener.stop()
+        if hasattr(self, "floating_folder"):
+            self.floating_folder.shutdown()
         if hasattr(self, "onboarding_view"):
             self.onboarding_view.stop_background()
         workers = [
@@ -2292,6 +2331,8 @@ class DropSortMainWindow(QMainWindow):
         if self._org_worker and self._org_worker.isRunning():
             return
         self.fab_btn.set_loading(True)
+        if hasattr(self, "floating_folder"):
+            self.floating_folder.set_agent_state(organizing=True)
         self.apply_selected_btn.setEnabled(False)
         self.progress_strip.update_progress("Organizing folders", 0, 0, "")
         self._org_worker = OrganizeWorker(
@@ -2310,6 +2351,8 @@ class DropSortMainWindow(QMainWindow):
 
     def _on_organize_finished(self, records: List[MoveRecord]) -> None:
         self.fab_btn.set_loading(False)
+        if hasattr(self, "floating_folder"):
+            self.floating_folder.set_agent_state(organizing=False)
         self.apply_selected_btn.setEnabled(True)
         self.progress_strip.finish()
         errors = list(getattr(self.organizer, "last_errors", []))
@@ -2836,6 +2879,8 @@ class DropSortMainWindow(QMainWindow):
                 self.progress_strip.apply_palette(self.palette)
                 self.toast.apply_palette(self.palette)
                 self.popup_widget.apply_palette(self.palette)
+                if hasattr(self, "floating_folder"):
+                    self.floating_folder.apply_palette(self.palette)
                 if hasattr(self, "drop_overlay"):
                     self.drop_overlay.apply_palette(self.palette)
 
@@ -3701,7 +3746,115 @@ class DropSortMainWindow(QMainWindow):
         self.toggle_watch_btn.setIcon(render_svg_icon(icon_name, color=self.palette.text_secondary, size=18))
         if hasattr(self, "tray_watch_act"):
             self.tray_watch_act.setText("Pause Auto-Sort" if running else "Resume Auto-Sort")
+        if hasattr(self, "floating_folder"):
+            pending = len(self._filtered_plans(self._all_plans))
+            self.floating_folder.set_agent_state(
+                watching=running,
+                pending_count=pending,
+                voice_active=bool(getattr(self, "voice_listener", None) and self.voice_listener.is_listening),
+            )
         self._update_tray_icon()
+
+    def _on_floating_folder_moved(self, x: int, y: int) -> None:
+        self.config.floating_folder_pos = f"{x},{y}"
+        self.config.safe_save()
+
+    def _activate_floating_folder_agent(self) -> None:
+        if not self.floating_folder.isVisible():
+            self.floating_folder.show()
+        self.floating_folder.activate_expanded("Folder agent active — type or speak a command, or drop files here.")
+
+    def _toggle_floating_folder_from_tray(self) -> None:
+        next_val = not bool(getattr(self.config, "floating_folder_enabled", True))
+        self._on_floating_folder_setting_toggled(next_val)
+        if hasattr(self, "sw_floating_folder"):
+            self.sw_floating_folder.blockSignals(True)
+            self.sw_floating_folder.setChecked(next_val)
+            self.sw_floating_folder.blockSignals(False)
+
+    def _on_floating_folder_setting_toggled(self, enabled: bool) -> None:
+        self.config.floating_folder_enabled = bool(enabled)
+        if hasattr(self, "sw_floating_folder"):
+            self.sw_floating_folder.blockSignals(True)
+            self.sw_floating_folder.setChecked(bool(enabled))
+            self.sw_floating_folder.blockSignals(False)
+        if enabled:
+            self.floating_folder.place_default_or_saved(getattr(self.config, "floating_folder_pos", ""))
+            self.floating_folder.show()
+        else:
+            self.floating_folder.hide()
+        if hasattr(self, "tray_floating_act"):
+            self.tray_floating_act.setText("Hide Floating Folder" if enabled else "Show Floating Folder")
+        self._save_settings(toast_text="Floating Folder Agent enabled" if enabled else "Floating Folder Agent hidden")
+
+    def _on_voice_agent_setting_toggled(self, enabled: bool) -> None:
+        self.config.voice_agent_enabled = bool(enabled)
+        if hasattr(self, "sw_voice_agent"):
+            self.sw_voice_agent.blockSignals(True)
+            self.sw_voice_agent.setChecked(bool(enabled))
+            self.sw_voice_agent.blockSignals(False)
+        if enabled:
+            if not self.floating_folder.isVisible() and os.environ.get("QT_QPA_PLATFORM") != "offscreen":
+                self.floating_folder.show()
+            ok = self.voice_listener.start()
+            if not ok:
+                self._show_toast("Voice commands ready when macOS/Windows speech access is active", tone="warning")
+        else:
+            self.voice_listener.stop()
+        self._save_settings(toast_text="Voice wake commands updated")
+
+    def _on_voice_state_changed(self, active: bool, detail: str) -> None:
+        if hasattr(self, "floating_folder"):
+            self.floating_folder.set_agent_state(voice_active=active, voice_detail=detail)
+
+    def _ai_reorganize_from_agent(self) -> None:
+        target = Path(self.config.watch_dirs[0]).expanduser() if self.config.watch_dirs else None
+        if target and target.exists():
+            self._start_ai_folder_reorg(target)
+        else:
+            self._ai_reorganize_folder_dialog()
+
+    def execute_agent_command(self, raw_text: str, from_voice: bool = False) -> AgentIntent:
+        """Execute a typed or voice-triggered command against the DropSort desktop agent."""
+        intent = (
+            parse_agent_command(raw_text, require_wake_word=True)
+            if from_voice
+            else parse_agent_command_with_ai(raw_text, self.config)
+        )
+        if intent.action == "ignored":
+            return intent
+
+        reply = intent.reply
+        if intent.action == "activate":
+            self.floating_folder.activate_expanded(reply)
+        elif intent.action == "pause":
+            self._snooze_watching(intent.arg_seconds)
+            if from_voice:
+                self.floating_folder.activate_expanded(reply)
+        elif intent.action == "resume":
+            self._resume_watching()
+            if from_voice:
+                self.floating_folder.activate_expanded(reply)
+        elif intent.action == "organize":
+            self._organize_now()
+        elif intent.action == "ai_organize":
+            self._ai_reorganize_from_agent()
+        elif intent.action == "undo":
+            self._undo_last_action()
+        elif intent.action == "open_window":
+            self._show_window()
+        elif intent.action == "hide_agent":
+            self.floating_folder.set_expanded(False)
+        elif intent.action == "search":
+            self._show_window()
+            self._switch_page(0)
+            self.search_bar.input.setText(intent.query)
+        elif intent.action == "status":
+            pending = len(self._filtered_plans(self._all_plans))
+            state_txt = "Active" if self.watcher.is_running else "Paused"
+            reply = f"Auto-sort is {state_txt} • {pending} pending file(s)."
+        self.floating_folder.set_reply_text(reply)
+        return intent
 
     def _on_file_organized(self, record: MoveRecord) -> None:
         dest = f"{record.category} / {record.subcategory}" if record.subcategory else record.category
@@ -5612,6 +5765,8 @@ class DropSortMainWindow(QMainWindow):
             ("sw_autostart", self.config.start_at_login),
             ("sw_launch_tray", self.config.launch_in_tray),
             ("sw_minimize_tray", self.config.minimize_to_tray),
+            ("sw_floating_folder", getattr(self.config, "floating_folder_enabled", True)),
+            ("sw_voice_agent", getattr(self.config, "voice_agent_enabled", False)),
             ("sw_remember_geometry", self.config.remember_window_geometry),
             ("sw_reduce_animations", self.config.reduce_animations),
             ("sw_safe_mode", self.config.safe_desktop_documents_mode),
@@ -6008,6 +6163,10 @@ class DropSortMainWindow(QMainWindow):
             self.config.launch_in_tray = self.sw_launch_tray.isChecked()
         if hasattr(self, "sw_minimize_tray"):
             self.config.minimize_to_tray = self.sw_minimize_tray.isChecked()
+        if hasattr(self, "sw_floating_folder"):
+            self.config.floating_folder_enabled = self.sw_floating_folder.isChecked()
+        if hasattr(self, "sw_voice_agent"):
+            self.config.voice_agent_enabled = self.sw_voice_agent.isChecked()
         if hasattr(self, "sw_remember_geometry"):
             self.config.remember_window_geometry = self.sw_remember_geometry.isChecked()
         if hasattr(self, "default_page_combo"):
@@ -6228,6 +6387,8 @@ class DropSortMainWindow(QMainWindow):
         if not paths or (self._drop_worker and self._drop_worker.isRunning()):
             return
         self.fab_btn.set_loading(True)
+        if hasattr(self, "floating_folder"):
+            self.floating_folder.set_agent_state(organizing=True)
         self.progress_strip.update_progress("Sorting dropped files", 0, 0, "")
         self._drop_worker = DropOrganizeWorker(
             self.organizer,

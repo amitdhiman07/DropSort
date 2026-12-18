@@ -270,6 +270,9 @@ class DropSortConfig:
     coffee_date: str = field(default_factory=lambda: date.today().isoformat())
     coffee_url: str = ""
     show_popup_widget: bool = True
+    floating_folder_enabled: bool = True
+    floating_folder_pos: str = ""
+    voice_agent_enabled: bool = False
     auto_watch: bool = True
     auto_sort_paused: bool = False  # "Pause until resumed" survives a restart
     # When auto-sort last stopped (paused or switched off); files that arrive after this
