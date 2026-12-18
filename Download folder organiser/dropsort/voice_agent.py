@@ -12,8 +12,6 @@ import sys
 import tempfile
 import threading
 import time
-import urllib.request
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
@@ -23,6 +21,10 @@ from dropsort.config import DropSortConfig
 
 WAKE_PHRASES: Tuple[str, ...] = (
     "drop",
+    "drops",
+    "drop folder",
+    "drop a folder",
+    "drop an folder",
     "hey drop",
     "dropsort",
     "drop pause",
@@ -43,152 +45,152 @@ WAKE_PHRASES: Tuple[str, ...] = (
     "drop sleep",
 )
 
-_WAKE_PREFIXES = ("hey dropsort ", "hey drop ", "dropsort ", "drop ")
-_BARE_WAKES = {"drop", "hey drop", "dropsort", "hey dropsort"}
 
-
-@dataclass
-class AgentIntent:
-    """Structured action parsed from typed text or spoken wake-phrase command."""
-
-    action: str  # activate | pause | resume | organize | ai_organize | undo | open_window | status | search | hide_agent | ignored | unknown
-    arg_seconds: int = 0
-    query: str = ""
-    reply: str = ""
+from dropsort.agent import rules_nlu as _rules_nlu  # noqa: E402
+from dropsort.agent.rules_nlu import AgentIntent  # noqa: E402,F401  (re-exported for callers)
 
 
 def _parse_duration_seconds(text: str) -> int:
-    m_hr = re.search(r"(\d+)\s*(?:hour|hours|hr|hrs|h)\b", text)
-    if m_hr:
-        return max(60, int(m_hr.group(1)) * 3600)
-    m_min = re.search(r"(\d+)\s*(?:minute|minutes|min|mins|m)\b", text)
-    if m_min:
-        return max(60, int(m_min.group(1)) * 60)
-    if "tomorrow" in text:
-        return 8 * 3600
-    return 0
+    return _rules_nlu.parse_duration_seconds(text)
 
 
-def parse_agent_command(raw_text: str, require_wake_word: bool = False) -> AgentIntent:
-    """Deterministically parse a natural or voice-grammar agent command."""
-    norm = " ".join(re.sub(r"[^\w\s]", " ", (raw_text or "").lower()).split()).strip()
-    if not norm:
-        return AgentIntent("ignored" if require_wake_word else "unknown")
-
-    if norm in _BARE_WAKES:
-        return AgentIntent("activate", reply="Folder agent active — say or type a command, or drop files here.")
-
-    cmd = norm
-    had_wake = False
-    for pref in _WAKE_PREFIXES:
-        if cmd.startswith(pref):
-            cmd = cmd[len(pref) :].strip()
-            had_wake = True
-            break
-
-    if require_wake_word and not had_wake:
-        return AgentIntent("ignored")
-
-    if not cmd:
-        return AgentIntent("activate", reply="Folder agent active — ready.")
-
-    if cmd.startswith(("ai organize", "ai sort", "smart sort", "deep tidy", "ai clean")):
-        return AgentIntent("ai_organize", reply="Starting smart AI folder organization…")
-
-    if cmd.startswith(("pause", "stop", "snooze", "hold", "wait")):
-        secs = _parse_duration_seconds(cmd)
-        if secs > 0:
-            mins = max(1, secs // 60)
-            return AgentIntent("pause", arg_seconds=secs, reply=f"Paused auto-sorting for {mins} min.")
-        return AgentIntent("pause", arg_seconds=0, reply="Paused auto-sorting until you resume.")
-
-    if cmd.startswith(("resume", "start", "unpause", "continue", "wake", "watch", "go")):
-        return AgentIntent("resume", reply="Resumed auto-sorting.")
-
-    if cmd.startswith(("organize", "sort", "clean", "tidy", "run")):
-        return AgentIntent("organize", reply="Organizing pending files now…")
-
-    if cmd.startswith(("undo", "revert", "restore last")):
-        return AgentIntent("undo", reply="Undoing last action…")
-
-    if cmd.startswith(("open", "show", "dashboard", "window", "preview")):
-        return AgentIntent("open_window", reply="Opening DropSort window…")
-
-    if cmd.startswith(("status", "how many", "pending", "info", "check")):
-        return AgentIntent("status")
-
-    if cmd.startswith(("sleep", "collapse", "hide", "close agent", "minimize")):
-        return AgentIntent("hide_agent", reply="Collapsed back to floating folder.")
-
-    for search_kw in ("find ", "search ", "locate ", "look for "):
-        if cmd.startswith(search_kw):
-            q = cmd[len(search_kw) :].strip()
-            if q:
-                return AgentIntent("search", query=q, reply=f"Searching for '{q}'…")
-
-    return AgentIntent("unknown", query=raw_text.strip(), reply="Didn't catch that command — try pause, resume, organize, undo, or find <term>.")
+def parse_agent_command(raw_text: str, require_wake_word: bool = False, categories: Tuple[str, ...] = ()) -> AgentIntent:
+    """Deterministically parse a natural or voice command (fuzzy wake word, slots, no LLM)."""
+    return _rules_nlu.parse(raw_text, require_wake_word=require_wake_word, categories=categories)
 
 
 def parse_agent_command_with_ai(raw_text: str, config: DropSortConfig, timeout: float = 8.0) -> AgentIntent:
-    """Resolve user agent command deterministically first, falling back to local Ollama if permitted."""
+    """Resolve a command with rules first, falling back to local Ollama tool-calling if permitted."""
     fast = parse_agent_command(raw_text, require_wake_word=False)
     if fast.action != "unknown":
         return fast
+    llm = make_ollama_parser(config, timeout=timeout)
+    if llm is None:
+        return fast
+    res = llm(raw_text)
+    return res if res is not None else fast
 
+
+def make_ollama_parser(config: DropSortConfig, timeout: float = 8.0) -> Optional[Callable[..., Optional[AgentIntent]]]:
+    """Return a callable that asks local Ollama to pick an agent tool, or None if not allowed."""
     allowed, _reason = config.is_ai_endpoint_allowed(config.ollama_url)
     if not allowed or not (config.use_ollama_fallback or config.ai_smart_nesting):
-        return fast
+        return None
+    from dropsort.agent.llm_nlu import parse_with_ollama
 
-    prompt = (
-        "Map the user's command for the DropSort desktop folder agent into ONE JSON object.\n"
-        "Allowed actions: activate, pause, resume, organize, ai_organize, undo, open_window, status, search, hide_agent\n"
-        'Return ONLY JSON: {"action": "...", "minutes": 0, "query": "", "reply": "short confirmation"}\n\n'
-        f"Command: {raw_text.strip()}"
-    )
-    payload = json.dumps(
-        {
-            "model": config.ollama_model,
-            "prompt": prompt,
-            "format": "json",
-            "stream": False,
-            "keep_alive": "10m",
-            "options": {"temperature": 0.0},
-        }
-    ).encode("utf-8")
-    req = urllib.request.Request(
-        config.ollama_url.rstrip("/") + "/api/generate",
-        data=payload,
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            parsed = json.loads(str(data.get("response") or "{}"))
-            action = str(parsed.get("action") or "").strip().lower()
-            valid = {
-                "activate",
-                "pause",
-                "resume",
-                "organize",
-                "ai_organize",
-                "undo",
-                "open_window",
-                "status",
-                "search",
-                "hide_agent",
-            }
-            if action in valid:
-                mins = max(0, int(parsed.get("minutes") or 0))
-                return AgentIntent(
-                    action=action,
-                    arg_seconds=mins * 60,
-                    query=str(parsed.get("query") or "").strip(),
-                    reply=str(parsed.get("reply") or "").strip(),
-                )
-    except Exception:
-        pass
-    return fast
+    def _call(text: str, categories=(), state_summary: str = "", history=()) -> Optional[AgentIntent]:
+        return parse_with_ollama(
+            text,
+            url=config.ollama_url,
+            model=config.ollama_model,
+            categories=categories,
+            state_summary=state_summary,
+            history=history,
+            timeout=timeout,
+        )
+
+    return _call
+
+
+def make_ollama_summarizer(config: DropSortConfig) -> Optional[Callable[[str, str], Optional[str]]]:
+    """Return a document summarizer backed by local Ollama, or None if not allowed."""
+    allowed, _reason = config.is_ai_endpoint_allowed(config.ollama_url)
+    if not allowed or not (config.use_ollama_fallback or config.ai_smart_nesting):
+        return None
+    from dropsort.agent.llm_nlu import summarize_with_ollama
+
+    return lambda text, filename: summarize_with_ollama(text, filename, url=config.ollama_url, model=config.ollama_model)
+
+
+class UtteranceSegmenter:
+    """Turn a stream of growing partial transcripts into complete utterances, each emitted once.
+
+    Speech engines re-send the whole session transcript on every partial ("drop", "drop un",
+    "drop undo", "drop undo", ...). Acting on partials fires commands early and repeatedly.
+    The segmenter waits until the words stop changing (``stable_secs``) or the engine marks a
+    result final, emits only the words not yet consumed in this session, then remembers them.
+    """
+
+    def __init__(self, stable_secs: float = 0.9) -> None:
+        self.stable_secs = stable_secs
+        self._session: object = None
+        self._words: List[str] = []
+        self._consumed = 0
+        self._last_change = 0.0
+
+    def reset(self) -> None:
+        self._words = []
+        self._consumed = 0
+
+    def discard_pending(self) -> None:
+        """Forget anything heard so far (e.g. the agent's own voice while it was speaking)."""
+        self._consumed = len(self._words)
+
+    def pending_text(self) -> str:
+        return " ".join(self._words[self._consumed :])
+
+    def _looks_like_restart(self, words: List[str]) -> bool:
+        """Engines without session ids: a transcript that no longer starts like the consumed one."""
+        if len(words) < self._consumed:
+            return True
+        if not self._consumed:
+            return False
+        import difflib
+
+        old = " ".join(self._words[: self._consumed]).lower()
+        new = " ".join(words[: self._consumed]).lower()
+        return difflib.SequenceMatcher(None, old, new).ratio() < 0.6
+
+    def feed(self, text: str, final: bool, now: float, session: object = None) -> Optional[str]:
+        words = (text or "").split()
+        if session is not None and session != self._session:
+            self._session = session
+            self._consumed = 0
+        elif self._looks_like_restart(words):
+            self._consumed = 0
+        if words != self._words:
+            self._words = words
+            self._last_change = now
+        if final:
+            out = self.pending_text().strip()
+            self._consumed = len(self._words)  # repeats of this final text are ignored
+            return out or None
+        return None
+
+    def tick(self, now: float) -> Optional[str]:
+        if self._consumed >= len(self._words):
+            return None
+        if now - self._last_change < self.stable_secs:
+            return None
+        out = self.pending_text().strip()
+        self._consumed = len(self._words)
+        return out or None
+
+
+def build_voice_vocabulary(categories: Tuple[str, ...] = ()) -> List[str]:
+    """Phrases to bias the recognizer toward (commands + the user's own folder names)."""
+    verbs = [
+        "pause", "resume", "sort", "organize", "undo", "status", "open", "find", "search", "move",
+        "show", "help", "recap", "duplicates", "review", "always put", "yes", "no", "cancel",
+        "screenshots", "PDFs", "invoices", "downloads", "last week", "today", "yesterday",
+        "summarize", "total", "collect", "zip", "trash", "rename", "email it", "open it in Preview",
+        "how much space", "tell me when", "older than", "then", "when I say",
+    ]
+    out: List[str] = ["drop", "hey drop", "dropsort", "drop folder"]
+    for c in categories:  # the user's own folder names matter most
+        for part in str(c).split("/"):
+            part = part.strip()
+            if part and part not in out:
+                out.append(part)
+    for v in verbs[:20]:
+        out.append(f"drop {v}")
+    for v in verbs:
+        if v not in out:
+            out.append(v)
+    for ph in WAKE_PHRASES:
+        if ph not in out:
+            out.append(ph)
+    return out[:100]
 
 
 def get_macos_host_app_name() -> str:
@@ -426,7 +428,9 @@ class VoiceCommandListener(QObject):
     Uses macOS AppKit NSSpeechRecognizer or Windows .NET System.Speech without extra pip dependencies.
     """
 
-    command_heard = Signal(str)
+    command_heard = Signal(str)  # one complete utterance (full text, wake word included)
+    partial_heard = Signal(str)  # live caption of what is being said right now
+    hearing_changed = Signal(bool, float)
     state_changed = Signal(bool, str)
 
     def __init__(self, parent: Optional[QObject] = None) -> None:
@@ -442,6 +446,10 @@ class VoiceCommandListener(QObject):
         self._mac_log_path: Optional[Path] = None
         self._mac_gen: int = 0
         self._mac_reader_thread: Optional[threading.Thread] = None
+        self._suppressed = False
+        self._suppress_until = 0.0
+        self._discard_flag = False
+        self._vocab: List[str] = list(WAKE_PHRASES)
 
     @property
     def is_listening(self) -> bool:
@@ -450,6 +458,24 @@ class VoiceCommandListener(QObject):
     @property
     def last_detail(self) -> str:
         return self._last_detail
+
+    def set_vocabulary(self, phrases: List[str]) -> None:
+        """Extra words (folder names, commands) to bias recognition; applied on next start()."""
+        self._vocab = [p for p in phrases if p]
+
+    def set_suppressed(self, suppressed: bool) -> None:
+        """Ignore the microphone (e.g. while the agent itself is speaking)."""
+        self._suppressed = bool(suppressed)
+        self._discard_flag = True
+        if not suppressed:
+            self._suppress_until = time.monotonic() + 0.7
+
+    def _is_muted(self) -> bool:
+        return self._suppressed or time.monotonic() < self._suppress_until
+
+    def _emit_utterance(self, text: str) -> None:
+        if text and self._running and not self._is_muted():
+            self.command_heard.emit(text)
 
     @staticmethod
     def is_supported_platform() -> Tuple[bool, str]:
@@ -469,7 +495,7 @@ class VoiceCommandListener(QObject):
             self.state_changed.emit(False, desc)
             return False
 
-        vocab = tuple(phrases or WAKE_PHRASES)
+        vocab = tuple(phrases or self._vocab or WAKE_PHRASES)
         if sys.platform == "darwin":
             started, detail = self._start_macos(vocab)
         elif sys.platform == "win32":
@@ -529,6 +555,11 @@ class VoiceCommandListener(QObject):
         os.close(fd)
         log_path = Path(raw_path)
         self._mac_log_path = log_path
+        vocab_path = log_path.with_suffix(".vocab.txt")
+        try:
+            vocab_path.write_text("\n".join(phrases), encoding="utf-8")
+        except OSError:
+            pass
 
         try:
             subprocess.Popen(
@@ -536,13 +567,14 @@ class VoiceCommandListener(QObject):
                     "open",
                     "-n",
                     "-g",
-                    "-a",
                     str(helper_app),
                     "--args",
                     "--out",
                     str(log_path),
                     "--parent-pid",
                     str(os.getpid()),
+                    "--vocab",
+                    str(vocab_path),
                 ],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
@@ -556,8 +588,8 @@ class VoiceCommandListener(QObject):
 
         def _reader() -> None:
             offset = 0
-            last_cmd = ""
-            last_cmd_ts = 0.0
+            seg = UtteranceSegmenter()
+            last_caption = ""
             while gen == self._mac_gen and log_path.exists():
                 try:
                     with open(log_path, "r", encoding="utf-8", errors="ignore") as fh:
@@ -600,23 +632,53 @@ class VoiceCommandListener(QObject):
                                     self.state_changed.emit(False, self._last_detail)
                                 status_ready.set()
                                 return
+                        elif etype == "hearing" and self._running:
+                            self.hearing_changed.emit(bool(ev.get("active")), float(ev.get("level") or 0.0))
                         elif etype == "transcript" and self._running:
-                            matched = self._match_wake_phrase(str(ev.get("text") or ""), phrases)
-                            if matched:
-                                now = time.monotonic()
-                                if matched != last_cmd or (now - last_cmd_ts) >= 1.5:
-                                    last_cmd = matched
-                                    last_cmd_ts = now
-                                    self.command_heard.emit(matched)
+                            if self._discard_flag:
+                                self._discard_flag = False
+                                seg.discard_pending()
+                            if self._is_muted():
+                                seg.feed(str(ev.get("text") or ""), False, time.monotonic(), ev.get("session"))
+                                seg.discard_pending()
+                                continue
+                            self.hearing_changed.emit(True, 0.85)
+                            done = seg.feed(
+                                str(ev.get("text") or ""),
+                                bool(ev.get("final")),
+                                time.monotonic(),
+                                ev.get("session"),
+                            )
+                            if done:
+                                self._emit_utterance(done)
+                                last_caption = ""
+                                self.partial_heard.emit("")
+                            else:
+                                cap = seg.pending_text()
+                                if cap != last_caption:
+                                    last_caption = cap
+                                    self.partial_heard.emit(cap)
+                        elif etype == "utterance" and self._running:
+                            # newer helper builds segment on-device; trust them directly
+                            seg.reset()
+                            self._emit_utterance(str(ev.get("text") or "").strip())
+                            last_caption = ""
+                            self.partial_heard.emit("")
+                    done = seg.tick(time.monotonic())
+                    if done:
+                        self._emit_utterance(done)
+                        if last_caption:
+                            last_caption = ""
+                            self.partial_heard.emit("")
                 except OSError:
                     break
-                time.sleep(0.12)
+                time.sleep(0.08)
 
         t = threading.Thread(target=_reader, daemon=True)
         self._mac_reader_thread = t
         t.start()
 
-        status_ready.wait(timeout=2.2)
+        status_ready.wait(timeout=3.5)
         if status_ready.is_set():
             if not bool(init_result["ok"]):
                 self._stop_macos()
@@ -773,11 +835,16 @@ class VoiceCommandListener(QObject):
                 f"$choices = New-Object System.Speech.Recognition.Choices(@({escaped})); "
                 "$gb = New-Object System.Speech.Recognition.GrammarBuilder($choices); "
                 "$gram = New-Object System.Speech.Recognition.Grammar($gb); "
+                "$gram.Name = 'cmd'; $gram.Weight = 1.0; $gram.Priority = 1; "
                 "$eng.LoadGrammar($gram); "
+                # Free dictation so 'drop pause for 20 minutes' / 'drop find invoice' are heard in full.
+                "try { $dict = New-Object System.Speech.Recognition.DictationGrammar; $dict.Name = 'dict'; "
+                "$dict.Weight = 0.6; $eng.LoadGrammar($dict) } catch {} ; "
                 "$eng.RecognizeAsync([System.Speech.Recognition.RecognizeMode]::Multiple); "
                 "Register-ObjectEvent -InputObject $eng -EventName SpeechRecognized -Action { "
-                "  $t = $EventArgs.Result.Text; "
-                "  if ($EventArgs.Result.Confidence -ge 0.55) { [Console]::Out.WriteLine($t); [Console]::Out.Flush() } "
+                "  $r = $EventArgs.Result; $t = $r.Text; "
+                "  $min = 0.55; if ($r.Grammar.Name -eq 'dict') { $min = 0.30 }; "
+                "  if ($r.Confidence -ge $min) { [Console]::Out.WriteLine($t); [Console]::Out.Flush() } "
                 "} | Out-Null; "
                 "while ($true) { Start-Sleep -Milliseconds 300 }"
             )
@@ -798,7 +865,7 @@ class VoiceCommandListener(QObject):
                         break
                     txt = line.strip()
                     if txt:
-                        self.command_heard.emit(txt)
+                        self._emit_utterance(txt)
 
             t = threading.Thread(target=_reader, daemon=True, name="DropSortWinVoice")
             t.start()

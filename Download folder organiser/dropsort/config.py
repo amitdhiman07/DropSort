@@ -273,6 +273,13 @@ class DropSortConfig:
     floating_folder_enabled: bool = False
     floating_folder_pos: str = ""
     voice_agent_enabled: bool = False
+    voice_replies_enabled: bool = True  # agent answers voice commands out loud (offline OS voice)
+    voice_followup_seconds: int = 8  # after "drop …", accept follow-ups without the wake word
+    agent_confirm_risky: bool = True  # ask "yes/no" before the agent moves files or adds rules
+    agent_phrase_aliases: Dict[str, str] = field(default_factory=dict)  # taught phrases -> commands
+    agent_weekly_recap: bool = True  # Monday-morning recap from the floating agent
+    agent_last_weekly_recap: str = ""  # ISO date of the last recap shown
+    agent_global_hotkey: bool = True  # Ctrl+Shift+Space anywhere = talk to the agent
     auto_watch: bool = True
     auto_sort_paused: bool = False  # "Pause until resumed" survives a restart
     # When auto-sort last stopped (paused or switched off); files that arrive after this

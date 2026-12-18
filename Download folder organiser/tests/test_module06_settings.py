@@ -1592,7 +1592,41 @@ def test_macos_speech_pack_download_progress_indicator(tmp_path: Path) -> None:
 
         assert VoiceCommandListener._match_wake_phrase("please drop pause right now", WAKE_PHRASES) == "drop pause"
         assert VoiceCommandListener._match_wake_phrase("drop sort now", WAKE_PHRASES) == "drop sort now"
+        assert VoiceCommandListener._match_wake_phrase("drop", WAKE_PHRASES) == "drop"
+        assert VoiceCommandListener._match_wake_phrase("drop folder", WAKE_PHRASES) == "drop folder"
         assert VoiceCommandListener._match_wake_phrase("completely unrelated words", WAKE_PHRASES) == ""
+
+        from dropsort.voice_agent import parse_agent_command
+
+        assert parse_agent_command("drop", require_wake_word=True).action == "activate"
+        assert parse_agent_command("drop folder", require_wake_word=True).action == "activate"
+        assert parse_agent_command("okay please drop pause for 10 min", require_wake_word=True).action == "pause"
+
+        # Cartoon folder mascot stays visible when expanded on wake word & reacts/blinks when hearing
+        from PySide6.QtGui import QPixmap
+
+        ff.set_expanded(False)
+        win.execute_agent_command("drop", from_voice=True)
+        assert ff.is_expanded()
+        assert not ff.orb.isHidden()
+        ff.set_hearing_state(True, 0.8)
+        assert ff.orb._hearing is True
+        assert ff.emblem._hearing is True
+        ff.orb.render(QPixmap(ff.orb.size()))
+        ff.emblem.render(QPixmap(ff.emblem.size()))
+        ff.set_hearing_state(False, 0.0)
+        assert ff.orb._hearing is False
+
+        # Minimizing main window reveals the collapsed cartoonish folder orb and restoring hides it again
+        ff.hide()
+        cfg.floating_folder_enabled = False
+        win._show_cartoon_for_minimize()
+        assert not ff.isHidden()
+        assert not ff.is_expanded()
+        assert win._floating_shown_by_minimize is True
+        win._restore_cartoon_after_unminimize()
+        assert ff.isHidden()
+        assert win._floating_shown_by_minimize is False
 
         if sys.platform == "darwin":
             import plistlib
@@ -1622,7 +1656,7 @@ def test_macos_speech_pack_download_progress_indicator(tmp_path: Path) -> None:
         ):
             win._start_voice_with_feedback(auto_expand_on_issue=True)
             app.processEvents()
-            assert "Mic Off" in ff.reply_lbl.text()
+            assert "microphone access" in ff.reply_lbl.text()
             assert "Antigravity IDE" in ff.voice_progress_lbl.text()
             assert ff.reply_lbl.text() != ff.voice_progress_lbl.text()
             assert not ff.mic_settings_btn.isHidden()

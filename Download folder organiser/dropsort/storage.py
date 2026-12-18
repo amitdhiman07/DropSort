@@ -685,6 +685,14 @@ class HistoryStore:
             records.append(rec)
         return records
 
+    def get_content_text(self, record_id: int) -> str:
+        """Indexed text extracted from a sorted file ('' when the file had no readable text)."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT content_text FROM file_content_index WHERE record_id = ?", (record_id,)
+            ).fetchone()
+        return str(row["content_text"]) if row is not None and row["content_text"] else ""
+
     def get_record(self, record_id: int) -> Optional[MoveRecord]:
         with self._lock:
             row = self._conn.execute(

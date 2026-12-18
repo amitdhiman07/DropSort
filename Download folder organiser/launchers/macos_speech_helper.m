@@ -9,6 +9,7 @@
 
 #include <dispatch/dispatch.h>
 #include <errno.h>
+#include <math.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -23,9 +24,17 @@
 @property (nonatomic, copy) NSString *outPath;
 @property (nonatomic, assign) pid_t parentPid;
 @property (nonatomic, assign) BOOL stopping;
+@property (nonatomic, assign) BOOL isHearing;
+@property (nonatomic, assign) double noiseFloor;
+@property (nonatomic, assign) NSTimeInterval lastHearingEmitTs;
+@property (nonatomic, assign) NSTimeInterval lastLoudTs;
 @property (nonatomic, strong) NSTimer *rotateTimer;
 @property (nonatomic, strong) NSTimer *watchdogTimer;
 @property (nonatomic, strong) dispatch_queue_t writeQueue;
+@property (nonatomic, copy) NSArray<NSString *> *vocab;
+@property (nonatomic, assign) NSInteger sessionId;
+@property (nonatomic, assign) NSTimeInterval sessionStartTs;
+@property (nonatomic, assign) NSTimeInterval lastTranscriptTs;
 @end
 
 @implementation DropSortSpeechController
@@ -159,8 +168,45 @@
     [inputNode removeTapOnBus:0];
     [inputNode installTapOnBus:0 bufferSize:1024 format:format block:^(AVAudioPCMBuffer * _Nonnull buffer, AVAudioTime * _Nonnull when) {
         __strong typeof(weakSelf) s = weakSelf;
-        if (s && s.request && !s.stopping) {
+        if (!s || s.stopping) {
+            return;
+        }
+        if (s.request) {
             [s.request appendAudioPCMBuffer:buffer];
+        }
+        // Adaptive ambient noise-floor calibration so room fan stays calm and only speech triggers hearing blinks
+        AVAudioFrameCount frames = buffer.frameLength;
+        float *const *chData = buffer.floatChannelData;
+        if (frames > 0 && chData && chData[0]) {
+            float *samples = chData[0];
+            double sumSq = 0.0;
+            for (AVAudioFrameCount i = 0; i < frames; i++) {
+                double v = (double)samples[i];
+                sumSq += v * v;
+            }
+            double rms = sqrt(sumSq / (double)frames);
+            if (s.noiseFloor <= 0.0) {
+                s.noiseFloor = fmax(0.008, fmin(0.045, rms));
+            }
+            double thresh = fmax(0.030, s.noiseFloor * 1.90);
+            NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+            BOOL loud = rms >= thresh;
+            if (!loud) {
+                s.noiseFloor = fmax(0.008, fmin(0.045, s.noiseFloor * 0.94 + rms * 0.06));
+            } else {
+                s.lastLoudTs = now;
+            }
+            BOOL active = loud || (now - s.lastLoudTs) < 0.40;
+            if (active != s.isHearing || (active && (now - s.lastHearingEmitTs) >= 0.16)) {
+                s.isHearing = active;
+                s.lastHearingEmitTs = now;
+                double norm = active ? fmin(1.0, (rms - thresh * 0.6) / fmax(0.02, thresh * 1.6)) : 0.0;
+                [s emitJSON:@{
+                    @"type": @"hearing",
+                    @"active": @(active),
+                    @"level": @(fmax(0.0, norm)),
+                }];
+            }
         }
     }];
 
@@ -179,10 +225,18 @@
               detail:@"Listening offline for 'drop …' commands"
             onDevice:self.recognizer.supportsOnDeviceRecognition];
 
+    // Recognition sessions are limited to ~1 minute. Rotate only while the room is quiet so a
+    // sentence is never cut in half; force a rotation at 58 s as a last resort.
     [self.rotateTimer invalidate];
-    self.rotateTimer = [NSTimer scheduledTimerWithTimeInterval:52.0 repeats:YES block:^(NSTimer * _Nonnull timer) {
+    self.rotateTimer = [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer * _Nonnull timer) {
         __strong typeof(weakSelf) s = weakSelf;
-        if (s && !s.stopping) {
+        if (!s || s.stopping) {
+            return;
+        }
+        NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+        NSTimeInterval age = now - s.sessionStartTs;
+        BOOL quiet = !s.isHearing && (now - s.lastTranscriptTs) > 1.5;
+        if ((age >= 45.0 && quiet) || age >= 58.0) {
             [s startRecognitionSession];
         }
     }];
@@ -209,11 +263,22 @@
     if (@available(macOS 13.0, *)) {
         req.addsPunctuation = NO;
     }
-    req.contextualStrings = @[
-        @"drop", @"drop sort", @"drop pause", @"drop resume",
-        @"drop organize", @"drop undo", @"drop status", @"drop open", @"drop clean"
+    NSArray<NSString *> *base = @[
+        @"drop", @"drop folder", @"hey drop", @"dropsort",
+        @"drop sort", @"drop pause", @"drop resume", @"drop organize", @"drop undo",
+        @"drop status", @"drop open", @"drop clean", @"drop find", @"drop move", @"drop help"
     ];
+    NSMutableArray<NSString *> *ctx = [base mutableCopy];
+    for (NSString *v in self.vocab) {
+        if (v.length > 0 && ![ctx containsObject:v] && ctx.count < 100) {
+            [ctx addObject:v];
+        }
+    }
+    req.contextualStrings = ctx;
     self.request = req;
+    self.sessionId += 1;
+    self.sessionStartTs = [[NSDate date] timeIntervalSince1970];
+    NSInteger sid = self.sessionId;
 
     __weak typeof(self) weakSelf = self;
     self.task = [self.recognizer recognitionTaskWithRequest:req resultHandler:^(SFSpeechRecognitionResult * _Nullable result, NSError * _Nullable error) {
@@ -225,18 +290,23 @@
             if (result) {
                 NSString *txt = result.bestTranscription.formattedString ?: @"";
                 if (txt.length > 0) {
+                    if (sid != s.sessionId) {
+                        return;  // late result from a session we already rotated away from
+                    }
+                    s.lastTranscriptTs = [[NSDate date] timeIntervalSince1970];
                     [s emitJSON:@{
                         @"type": @"transcript",
                         @"text": txt,
                         @"final": @(result.isFinal),
+                        @"session": @(sid),
                     }];
                 }
-                if (result.isFinal) {
+                if (result.isFinal && sid == s.sessionId) {
                     [s startRecognitionSession];
                     return;
                 }
             }
-            if (error && !s.stopping) {
+            if (error && !s.stopping && sid == s.sessionId) {
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                     __strong typeof(weakSelf) ss = weakSelf;
                     if (ss && !ss.stopping) {
@@ -266,10 +336,13 @@ static void handleSignal(int sig) {
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
         NSString *outPath = nil;
+        NSString *vocabPath = nil;
         pid_t parentPid = 0;
         for (int i = 1; i < argc; i++) {
             if (strcmp(argv[i], "--out") == 0 && i + 1 < argc) {
                 outPath = [NSString stringWithUTF8String:argv[++i]];
+            } else if (strcmp(argv[i], "--vocab") == 0 && i + 1 < argc) {
+                vocabPath = [NSString stringWithUTF8String:argv[++i]];
             } else if (strcmp(argv[i], "--parent-pid") == 0 && i + 1 < argc) {
                 parentPid = (pid_t)atoi(argv[++i]);
             }
@@ -284,6 +357,17 @@ int main(int argc, const char *argv[]) {
         gController = [[DropSortSpeechController alloc] init];
         gController.outPath = outPath;
         gController.parentPid = parentPid;
+        if (vocabPath.length > 0) {
+            NSString *raw = [NSString stringWithContentsOfFile:vocabPath encoding:NSUTF8StringEncoding error:nil];
+            NSMutableArray<NSString *> *items = [NSMutableArray array];
+            for (NSString *line in [raw componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]]) {
+                NSString *t = [line stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+                if (t.length > 0) {
+                    [items addObject:t];
+                }
+            }
+            gController.vocab = items;
+        }
         [gController start];
         [[NSRunLoop mainRunLoop] run];
     }

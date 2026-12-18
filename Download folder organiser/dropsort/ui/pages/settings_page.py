@@ -279,7 +279,19 @@ def build_settings_page(win: DropSortMainWindow) -> QWidget:
     vc_h.addWidget(win.voice_pack_bar)
     vc_h.addWidget(win.voice_pack_restart_btn)
     vc_h.addWidget(win.sw_voice_agent)
-    _add_row(0, sec0_rows, "Enable Voice Agent ('drop …')", "Turn on or off offline 'drop pause', 'drop resume', and 'drop organize' voice commands.", voice_ctrl, "voice agent speech wake drop mic enable disable")
+    _add_row(0, sec0_rows, "Enable Voice Agent ('drop …')", "Say “drop” followed by a request, for example “drop, find the Stripe invoice”. Speech is processed on this device.", voice_ctrl, "voice agent speech wake drop mic enable disable")
+
+    win.sw_voice_replies = MaterialSwitch(getattr(win.config, "voice_replies_enabled", True), win.palette)
+    _add_row(0, sec0_rows, "Spoken replies", "Read replies aloud using the system voice. The microphone is ignored while DropSort is speaking.", win.sw_voice_replies, "voice speak reply tts talk back sound")
+
+    win.sw_agent_confirm = MaterialSwitch(getattr(win.config, "agent_confirm_risky", True), win.palette)
+    win.sw_agent_hotkey = MaterialSwitch(getattr(win.config, "agent_global_hotkey", True), win.palette)
+    _add_row(0, sec0_rows, "Talk hotkey (Ctrl+Shift+Space)", "Press Ctrl+Shift+Space in any app, then speak. No wake word needed. Recommended in noisy rooms.", win.sw_agent_hotkey, "hotkey push to talk shortcut global agent voice")
+
+    win.sw_agent_recap = MaterialSwitch(getattr(win.config, "agent_weekly_recap", True), win.palette)
+    _add_row(0, sec0_rows, "Weekly recap", "Show a summary of the past week every Monday, with cleanup suggestions.", win.sw_agent_recap, "weekly recap summary report agent")
+
+    _add_row(0, sec0_rows, "Ask before moving files", "Confirm before the agent moves files, creates bundles or adds rules. Moving to the Trash always asks.", win.sw_agent_confirm, "agent confirm ask move rule safety")
 
     win.sw_remember_geometry = MaterialSwitch(getattr(win.config, "remember_window_geometry", True), win.palette)
     _add_row(0, sec0_rows, "Remember window size", "Reopen DropSort at the size you last used.", win.sw_remember_geometry, "window size geometry")
@@ -293,7 +305,7 @@ def build_settings_page(win: DropSortMainWindow) -> QWidget:
         win.default_page_combo.setCurrentIndex(dp_idx)
     _add_row(0, sec0_rows, "Start page", "The page shown when DropSort opens.", win.default_page_combo, "start page view tab", is_last=True)
 
-    win._switches.extend([win.sw_auto_watch, win.sw_startup_org, win.sw_autostart, win.sw_launch_tray, win.sw_minimize_tray, win.sw_floating_folder, win.sw_voice_agent, win.sw_remember_geometry])
+    win._switches.extend([win.sw_auto_watch, win.sw_startup_org, win.sw_autostart, win.sw_launch_tray, win.sw_minimize_tray, win.sw_floating_folder, win.sw_voice_agent, win.sw_voice_replies, win.sw_agent_confirm, win.sw_agent_hotkey, win.sw_agent_recap, win.sw_remember_geometry])
     win.settings_stack.addWidget(_build_section_scroll(sec0_rows, top_widgets=[preset_row_wrap]))
     win._sync_settings_preset_cards()
 

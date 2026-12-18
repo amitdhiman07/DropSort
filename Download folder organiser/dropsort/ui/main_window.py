@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 import os
 from pathlib import Path
 import shutil
@@ -136,13 +136,17 @@ from dropsort.ui.shortcuts import (
 )
 from dropsort.ui.pages import build_rules_page, build_settings_page
 from dropsort.ui.popup_widget import AvatarNotificationWidget
+from dropsort.agent import AgentSession
+from dropsort.agent.hotkey import GlobalHotkey
+from dropsort.agent.tts import AgentSpeaker
 from dropsort.voice_agent import (
     AgentIntent,
     VoiceCommandListener,
+    build_voice_vocabulary,
     inspect_macos_speech_pack_status,
+    make_ollama_parser,
+    make_ollama_summarizer,
     open_voice_privacy_settings,
-    parse_agent_command,
-    parse_agent_command_with_ai,
 )
 from dropsort.ui.theme import build_stylesheet, category_color, get_palette
 from dropsort.ui import responsive
@@ -253,6 +257,7 @@ class DropSortMainWindow(QMainWindow):
         self._update_apply_worker: Optional[UpdateApplyWorker] = None
         self._pending_update: Optional[UpdateInfo] = None
         self._relaunch_on_quit = False
+        self._floating_shown_by_minimize = False
         self.setAcceptDrops(True)
 
         self._snooze_remaining_secs = 0
@@ -308,18 +313,42 @@ class DropSortMainWindow(QMainWindow):
         self.floating_folder.files_dropped.connect(self._organize_dropped_paths)
         self.floating_folder.voice_toggled.connect(self._on_voice_agent_setting_toggled)
         self.floating_folder.pause_resume_requested.connect(
-            lambda: self._snooze_watching(0) if self.watcher.is_running else self._resume_watching()
+            lambda: (
+                self._agent_learn("pause" if self.watcher.is_running else "resume"),
+                self._snooze_watching(0) if self.watcher.is_running else self._resume_watching(),
+            )
         )
-        self.floating_folder.organize_requested.connect(self._organize_now)
-        self.floating_folder.undo_requested.connect(self._undo_last_action)
-        self.floating_folder.ai_organize_requested.connect(self._ai_reorganize_from_agent)
-        self.floating_folder.open_app_requested.connect(self._show_window)
+        self.floating_folder.organize_requested.connect(lambda: (self._agent_learn("organize"), self._organize_now()))
+        self.floating_folder.undo_requested.connect(lambda: (self._agent_learn("undo"), self.execute_agent_command("undo")))
+        self.floating_folder.ai_organize_requested.connect(lambda: (self._agent_learn("ai organize"), self._ai_reorganize_from_agent()))
+        self.floating_folder.open_app_requested.connect(lambda: (self._agent_learn("open"), self._show_window()))
         self.floating_folder.restart_requested.connect(self._relaunch_app)
         self.floating_folder.mic_settings_requested.connect(open_voice_privacy_settings)
         self.floating_folder.position_changed.connect(self._on_floating_folder_moved)
         self.voice_listener = VoiceCommandListener(self)
         self.voice_listener.command_heard.connect(lambda txt: self.execute_agent_command(txt, from_voice=True))
+        self.voice_listener.partial_heard.connect(self.floating_folder.set_caption)
+        self.voice_listener.hearing_changed.connect(self.floating_folder.set_hearing_state)
         self.voice_listener.state_changed.connect(self._on_voice_state_changed)
+        # Agent brain: rules first, local Ollama tool-calling when allowed (re-read each call
+        # so Settings changes apply immediately).
+        self.agent_session = AgentSession(self, llm=self._agent_llm, summarizer=self._agent_summarize)
+        self.agent_speaker = AgentSpeaker(self)
+        self.agent_speaker.speaking_changed.connect(self.voice_listener.set_suppressed)
+        self._agent_nudge_timer = QTimer(self)
+        self._agent_nudge_timer.setInterval(20 * 60 * 1000)
+        self._agent_nudge_timer.timeout.connect(self._agent_proactive_nudge)
+        self._agent_nudge_timer.start()
+        self._agent_recap_timer = QTimer(self)
+        self._agent_recap_timer.setInterval(60 * 60 * 1000)
+        self._agent_recap_timer.timeout.connect(self._agent_weekly_recap)
+        self._agent_recap_timer.start()
+        QTimer.singleShot(90 * 1000, self._agent_weekly_recap)
+        # System-wide push-to-talk: Ctrl+Shift+Space from any app
+        self.agent_hotkey = GlobalHotkey(self)
+        self.agent_hotkey.activated.connect(self._agent_push_to_talk)
+        if getattr(self.config, "agent_global_hotkey", True):
+            self.agent_hotkey.register()
         self._voice_pack_timer = QTimer(self)
         self._voice_pack_timer.setInterval(1500)
         self._voice_pack_timer.timeout.connect(self._poll_voice_pack_status)
@@ -1436,9 +1465,35 @@ class DropSortMainWindow(QMainWindow):
         self.show()
         self.raise_()
         self.activateWindow()
+        self._restore_cartoon_after_unminimize()
         if get_os_name() == "macos":
             activate_macos_app()
         self._refresh_active_data_view()
+
+    def _show_cartoon_for_minimize(self) -> None:
+        if self._quitting or not hasattr(self, "floating_folder"):
+            return
+        if not self.floating_folder.isVisible():
+            self._floating_shown_by_minimize = True
+        self.floating_folder.show_minimized_cartoon()
+
+    def _restore_cartoon_after_unminimize(self) -> None:
+        if getattr(self, "_floating_shown_by_minimize", False):
+            self._floating_shown_by_minimize = False
+            if (
+                not getattr(self.config, "floating_folder_enabled", False)
+                and hasattr(self, "floating_folder")
+                and not self.floating_folder.is_expanded()
+            ):
+                self.floating_folder.hide()
+
+    def changeEvent(self, event) -> None:  # noqa: N802
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.WindowStateChange and not self._quitting:
+            if self.isMinimized():
+                self._show_cartoon_for_minimize()
+            else:
+                self._restore_cartoon_after_unminimize()
 
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
@@ -1538,6 +1593,7 @@ class DropSortMainWindow(QMainWindow):
         ):
             event.ignore()
             self.hide()
+            self._show_cartoon_for_minimize()
             if not self._tray_hint_shown:
                 self._tray_hint_shown = True
                 self.tray.showMessage(
@@ -1567,6 +1623,10 @@ class DropSortMainWindow(QMainWindow):
             if app_inst is not None:
                 app_inst.removeEventFilter(self.tooltip_manager)
         self.watcher.stop()
+        if hasattr(self, "agent_hotkey"):
+            self.agent_hotkey.unregister()
+        if hasattr(self, "agent_speaker"):
+            self.agent_speaker.stop()
         self.tray.hide()
         QApplication.quit()
 
@@ -3783,9 +3843,22 @@ class DropSortMainWindow(QMainWindow):
         self.config.safe_save()
 
     def _activate_floating_folder_agent(self) -> None:
+        self._agent_push_to_talk()
+
+    def _agent_push_to_talk(self) -> None:
+        """Hotkey: open the agent and listen right away — no need to say "drop" first."""
         if not self.floating_folder.isVisible():
             self.floating_folder.show()
-        self.floating_folder.activate_expanded("Folder agent active — type or speak a command, or drop files here.")
+        voice_on = bool(getattr(self, "voice_listener", None) and self.voice_listener.is_listening)
+        if voice_on:
+            self.agent_speaker.stop()
+            self.agent_session.followup_until = max(self.agent_session.followup_until, time.monotonic() + 12)
+            self.agent_speaker.play_cue("wake")
+            msg = "Listening. Speak your request, no wake word needed."
+        else:
+            msg = "Type a request, or drop files on the folder."
+        self.floating_folder.activate_expanded(msg)
+        self.floating_folder.command_input.setFocus()
 
     def _toggle_floating_folder_from_tray(self) -> None:
         next_val = not bool(getattr(self.config, "floating_folder_enabled", False))
@@ -3811,6 +3884,10 @@ class DropSortMainWindow(QMainWindow):
         self._save_settings(toast_text="Floating Folder Agent enabled" if enabled else "Floating Folder Agent hidden")
 
     def _start_voice_with_feedback(self, auto_expand_on_issue: bool = True) -> None:
+        try:
+            self.voice_listener.set_vocabulary(build_voice_vocabulary(tuple(self.agent_session.categories())))
+        except Exception:
+            pass
         ok = self.voice_listener.start()
         pack = inspect_macos_speech_pack_status()
         if ok:
@@ -3821,13 +3898,13 @@ class DropSortMainWindow(QMainWindow):
                 self._apply_voice_pack_indicator(pack, auto_expand=False, show_ready_restart=False)
             else:
                 self._apply_voice_pack_indicator(pack, auto_expand=False, show_ready_restart=False)
-                self.floating_folder.set_reply_text("Voice Agent listening — say 'drop pause' or 'drop resume'.")
+                self.floating_folder.set_reply_text("Voice is on. Say “drop”, then your request.")
             return
 
         detail = self.voice_listener.last_detail or str(pack.get("detail") or "Microphone or OS Speech Recognition unavailable.")
         is_downloading = pack.get("status") == "downloading"
         pct = int(pack.get("percent", -1)) if is_downloading else 0
-        self.floating_folder.set_reply_text("Mic Off — macOS voice setup needed.")
+        self.floating_folder.set_reply_text("Voice needs microphone access.")
         self.floating_folder.set_voice_download_state(
             True,
             detail,
@@ -3851,7 +3928,7 @@ class DropSortMainWindow(QMainWindow):
                 )
             self.voice_pack_restart_btn.setVisible(True)
         if auto_expand_on_issue:
-            self.floating_folder.activate_expanded("Mic Off — macOS voice setup needed.")
+            self.floating_folder.activate_expanded("Voice needs microphone access.")
             self._show_toast(detail, tone="warning")
 
     def _on_voice_agent_setting_toggled(self, enabled: bool) -> None:
@@ -3930,7 +4007,7 @@ class DropSortMainWindow(QMainWindow):
             self.floating_folder.activate_expanded(
                 "macOS is downloading the ~390 MB offline speech pack silently. Restart DropSort when done."
                 if is_downloading
-                else "Mic Off — macOS voice setup needed."
+                else "Voice needs microphone access."
             )
         self.floating_folder.set_voice_download_state(
             True,
@@ -3960,7 +4037,7 @@ class DropSortMainWindow(QMainWindow):
             self.floating_folder.set_agent_state(voice_active=active, voice_detail=detail)
             if active:
                 self.floating_folder.set_voice_download_state(False)
-                self.floating_folder.set_reply_text("Voice Agent listening — say 'drop pause' or 'drop resume'.")
+                self.floating_folder.set_reply_text("Voice is on. Say “drop”, then your request.")
                 if hasattr(self, "voice_pack_status_lbl"):
                     self.voice_pack_status_lbl.setText("Listening offline")
                     self.voice_pack_bar.setVisible(False)
@@ -3973,49 +4050,127 @@ class DropSortMainWindow(QMainWindow):
         else:
             self._ai_reorganize_folder_dialog()
 
+    def _agent_llm(self, text: str, **kwargs):
+        parser = make_ollama_parser(self.config)
+        return parser(text, **kwargs) if parser is not None else None
+
     def execute_agent_command(self, raw_text: str, from_voice: bool = False) -> AgentIntent:
-        """Execute a typed or voice-triggered command against the DropSort desktop agent."""
-        intent = (
-            parse_agent_command(raw_text, require_wake_word=True)
-            if from_voice
-            else parse_agent_command_with_ai(raw_text, self.config)
-        )
-        if intent.action == "ignored":
+        """Execute a typed or voice command through the agent (understand → confirm → act → reply)."""
+        intent, result = self.agent_session.handle(raw_text, from_voice=from_voice)
+        if result is None:
             return intent
 
-        reply = intent.reply
-        if intent.action == "activate":
+        reply = result.reply
+        if intent.action == "hide_agent":
+            return intent  # the tool already collapsed the panel
+        if from_voice or intent.action in ("activate", "confirm_needed"):
             self.floating_folder.activate_expanded(reply)
-        elif intent.action == "pause":
-            self._snooze_watching(intent.arg_seconds)
-            if from_voice:
-                self.floating_folder.activate_expanded(reply)
-        elif intent.action == "resume":
-            self._resume_watching()
-            if from_voice:
-                self.floating_folder.activate_expanded(reply)
-        elif intent.action == "organize":
-            self._organize_now()
-        elif intent.action == "ai_organize":
-            self._ai_reorganize_from_agent()
-        elif intent.action == "undo":
-            self._undo_last_action()
-        elif intent.action == "open_window":
-            self._show_window()
-        elif intent.action == "hide_agent":
-            self.floating_folder.set_expanded(False)
-        elif intent.action == "search":
-            self._show_window()
-            self._switch_page(0)
-            self.search_bar.input.setText(intent.query)
-        elif intent.action == "status":
-            pending = len(self._filtered_plans(self._all_plans))
-            state_txt = "Active" if self.watcher.is_running else "Paused"
-            reply = f"Auto-sort is {state_txt} • {pending} pending file(s)."
         self.floating_folder.set_reply_text(reply)
+        self.floating_folder.set_suggestions(
+            result.suggestions, primary_first=intent.action == "confirm_needed"
+        )
+
+        if from_voice:
+            speak = bool(getattr(self.config, "voice_replies_enabled", True)) and self.agent_speaker.available()
+            if intent.action == "activate":
+                self.agent_speaker.play_cue("wake")
+            spoken = result.speak if result.speak is not None else reply
+            if speak and spoken:
+                self.agent_speaker.speak(spoken)
+            elif intent.action != "activate":
+                self.agent_speaker.play_cue("ok" if result.ok else "error")
         return intent
 
+    def _agent_summarize(self, text: str, filename: str):
+        summarizer = make_ollama_summarizer(self.config)
+        return summarizer(text, filename) if summarizer is not None else None
+
+    def _agent_learn(self, command: str) -> None:
+        """A button click right after a phrase the agent didn't understand teaches it that phrase."""
+        msg = self.agent_session.learn_from_ui(command)
+        if msg:
+            self.floating_folder.set_reply_text(msg)
+            self._show_toast(msg)
+
+    def _agent_announce(
+        self, title: str, message: str, speak: bool = True, suggestions: Optional[List[Tuple[str, str]]] = None
+    ) -> None:
+        self.floating_folder.activate_expanded(message)
+        self.floating_folder.set_reply_text(message)
+        self.floating_folder.set_suggestions(suggestions or [])
+        if (
+            speak
+            and bool(getattr(self.config, "voice_replies_enabled", True))
+            and getattr(self.config, "voice_agent_enabled", False)
+            and self.agent_speaker.available()
+        ):
+            self.agent_speaker.speak(message)
+        self._show_avatar_popup("happy", title, message.replace("\n", " "), force=True)
+
+    def _agent_check_watches(self, record: MoveRecord) -> None:
+        try:
+            msg = self.agent_session.check_new_file(record)
+        except Exception:
+            msg = None
+        if msg:
+            from dropsort.agent.tools import _reveal_label
+
+            reveal = _reveal_label()
+            self._agent_announce("File arrived", msg, suggestions=[("Open", "open it"), (reveal, "show it in finder")])
+
+    def _agent_weekly_recap(self) -> None:
+        """Once a week (Mondays, or 7+ days since the last one) show a recap of what was sorted."""
+        if self._quitting or not getattr(self.config, "agent_weekly_recap", True):
+            return
+        today = date.today()
+        last = str(getattr(self.config, "agent_last_weekly_recap", "") or "")
+        try:
+            days_since = (today - date.fromisoformat(last)).days if last else 999
+        except ValueError:
+            days_since = 999
+        if days_since < 7 and not (today.weekday() == 0 and days_since >= 1 and last != today.isoformat()):
+            return
+        if days_since < 1:
+            return
+        from dropsort.agent.tools import run_recent_activity
+
+        res = run_recent_activity(self, AgentIntent("recent_activity", args={"days": 7, "label": "this week"}), self.agent_session)
+        if not res.records:
+            self.config.agent_last_weekly_recap = today.isoformat()
+            self.config.safe_save()
+            return
+        extra = ""
+        chips: List[Tuple[str, str]] = [("Free Up Space", "how much space can i free")]
+        try:
+            clusters = self.organizer.find_duplicate_clusters(source_root="")
+            if clusters:
+                n_dup = sum(len(c.redundant_records) for c in clusters)
+                extra = f"\n{n_dup} duplicate {'copy' if n_dup == 1 else 'copies'} found."
+                chips = [("Review Duplicates", "clear out duplicates")] + chips
+        except Exception:
+            pass
+        self.agent_session.last_records = list(res.records)
+        self.config.agent_last_weekly_recap = today.isoformat()
+        self.config.safe_save()
+        self._agent_announce("Weekly summary", "This week\n" + res.reply.replace("\n", " ") + extra, speak=False, suggestions=chips)
+
+    def _agent_proactive_nudge(self) -> None:
+        """Offer to sort when files pile up while auto-sort is paused (answer by voice or typing 'yes')."""
+        if self._quitting or not getattr(self.config, "floating_folder_enabled", False):
+            return
+        if self.watcher.is_running or self.agent_session.pending is not None:
+            return
+        pending = len(self._filtered_plans(self._all_plans))
+        if pending < 10:
+            return
+        question = f"{pending} files are waiting while auto-sort is paused. Sort them now?"
+        self.agent_session.offer(AgentIntent("organize"), question)
+        self.floating_folder.activate_expanded(question)
+        self.floating_folder.set_reply_text(question)
+        self.floating_folder.set_suggestions([("Sort Now", "yes"), ("Not Now", "no")], primary_first=True)
+
     def _on_file_organized(self, record: MoveRecord) -> None:
+        self._agent_check_watches(record)
         dest = f"{record.category} / {record.subcategory}" if record.subcategory else record.category
         undo_cb = lambda rid=record.id: self._undo_move_direct(rid)
         self._show_toast(
@@ -6020,6 +6175,10 @@ class DropSortMainWindow(QMainWindow):
             ("sw_floating_folder", getattr(self.config, "floating_folder_enabled", False)),
             ("sw_voice_agent", getattr(self.config, "voice_agent_enabled", False)),
             ("sw_voice_agent_ai", getattr(self.config, "voice_agent_enabled", False)),
+            ("sw_voice_replies", getattr(self.config, "voice_replies_enabled", True)),
+            ("sw_agent_confirm", getattr(self.config, "agent_confirm_risky", True)),
+            ("sw_agent_hotkey", getattr(self.config, "agent_global_hotkey", True)),
+            ("sw_agent_recap", getattr(self.config, "agent_weekly_recap", True)),
             ("sw_remember_geometry", self.config.remember_window_geometry),
             ("sw_reduce_animations", self.config.reduce_animations),
             ("sw_safe_mode", self.config.safe_desktop_documents_mode),
@@ -6422,6 +6581,19 @@ class DropSortMainWindow(QMainWindow):
             self.config.voice_agent_enabled = self.sw_voice_agent.isChecked()
         elif hasattr(self, "sw_voice_agent_ai"):
             self.config.voice_agent_enabled = self.sw_voice_agent_ai.isChecked()
+        if hasattr(self, "sw_voice_replies"):
+            self.config.voice_replies_enabled = self.sw_voice_replies.isChecked()
+        if hasattr(self, "sw_agent_confirm"):
+            self.config.agent_confirm_risky = self.sw_agent_confirm.isChecked()
+        if hasattr(self, "sw_agent_recap"):
+            self.config.agent_weekly_recap = self.sw_agent_recap.isChecked()
+        if hasattr(self, "sw_agent_hotkey"):
+            self.config.agent_global_hotkey = self.sw_agent_hotkey.isChecked()
+            if hasattr(self, "agent_hotkey"):
+                if self.config.agent_global_hotkey:
+                    self.agent_hotkey.register()
+                else:
+                    self.agent_hotkey.unregister()
         if hasattr(self, "sw_remember_geometry"):
             self.config.remember_window_geometry = self.sw_remember_geometry.isChecked()
         if hasattr(self, "default_page_combo"):
