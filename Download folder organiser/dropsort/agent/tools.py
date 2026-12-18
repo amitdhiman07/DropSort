@@ -14,7 +14,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 
-from dropsort.agent.rules_nlu import FILE_TYPES, HELP_TEXT, AgentIntent, file_type_label
+from dropsort.agent.rules_nlu import FILE_TYPES, HELP_TEXT, AgentIntent, file_type_label, normalize
 
 if TYPE_CHECKING:  # pragma: no cover
     from dropsort.storage import MoveRecord
@@ -116,6 +116,14 @@ TOOL_SPECS: Dict[str, ToolSpec] = {
         ToolSpec("open_with", "Open a file in a specific application.", {"query": {"type": "string"}, **_P_TYPE, "app": {"type": "string"}}, ("app",)),
         ToolSpec("share_file", "Start an email with the file attached.", {"query": {"type": "string"}, **_P_TYPE}),
         ToolSpec("watch_for", "Notify the user when a matching file is downloaded.", {"query": {"type": "string"}, **_P_TYPE}),
+        ToolSpec(
+            "count_files",
+            "Answer 'how many files' questions: count organized files, optionally filtered by type, period, keyword or folder.",
+            {"query": {"type": "string"}, **_P_TYPE, **_P_DAYS, **_P_MONTH, "folder": {"type": "string", "description": "Category or watched folder name"}},
+        ),
+        ToolSpec("mute_replies", "Turn off spoken replies (answers appear on screen only)."),
+        ToolSpec("unmute_replies", "Turn spoken replies back on."),
+        ToolSpec("stop_speaking", "Stop reading the current reply aloud."),
     )
 }
 
@@ -610,7 +618,127 @@ def run_pending_review(host: Any, intent: AgentIntent, session: Any) -> ToolResu
     return ToolResult(f"{_plural(pending, 'file')} pending in Preview. Opened Preview.")
 
 
+def _fmt_size(n_bytes: float) -> str:
+    mb = n_bytes / (1024 * 1024)
+    if mb >= 1024:
+        return f"{mb / 1024:.1f} GB"
+    return f"{mb:.1f} MB" if mb < 10 else f"{mb:.0f} MB"
+
+
+def _watch_root_for(host: Any, place: str) -> str:
+    """'downloads' -> the watched folder whose name matches, else ''."""
+    want = normalize(place)
+    for d in list(getattr(host.config, "watch_dirs", []) or []):
+        name = normalize(Path(d).name)
+        if want in (name, name.rstrip("s"), name + "s"):
+            return str(d)
+    return ""
+
+
+def run_count_files(host: Any, intent: AgentIntent, session: Any) -> ToolResult:
+    a = dict(intent.args or {})
+    category = str(a.get("category") or "")
+    sub = a.get("subcategory")
+    place = str(a.get("place") or "")
+    root = _watch_root_for(host, place) if place else ""
+    if place and not root:  # unknown folder name: treat it as a keyword
+        a["query"] = " ".join(x for x in (str(a.get("query") or ""), place) if x)
+    has_filter = any(a.get(k) for k in ("query", "file_type", "days", "start", "older_than_days")) or category or root
+    pending = len(host._filtered_plans(host._all_plans)) if hasattr(host, "_filtered_plans") else 0
+    pending_line = f"{_plural(pending, 'file')} waiting to be sorted." if pending else ""
+    chips = [("This Week", "what did you sort this week"), ("Free Up Space", "how much space can i free")]
+
+    if not has_filter:
+        counts = host.store.get_category_counts()
+        total = sum(counts.values())
+        if not total:
+            reply = "No files organized yet." + (f"\n{pending_line}" if pending else "")
+            return ToolResult(reply, suggestions=[("Sort Now", "sort now")] if pending else [])
+        ranked = sorted(counts.items(), key=lambda kv: -kv[1])
+        top = ", ".join(f"{c} ({n:,})" for c, n in ranked[:3])
+        lines = [f"{total:,} {'file' if total == 1 else 'files'} organized", f"Top folders: {top}."]
+        if pending_line:
+            lines.append(pending_line)
+        speak = f"{total} files organized, mostly {ranked[0][0]}." + (f" {pending} waiting to be sorted." if pending else "")
+        return ToolResult("\n".join(lines), speak=speak, suggestions=chips)
+
+    recs = filter_records(host, a, None, limit=100000)
+    if category:
+        recs = [
+            r for r in recs
+            if (r.category or "").lower() == category.lower() and (not sub or (r.subcategory or "").lower() == str(sub).lower())
+        ]
+    if root:
+        rp = str(Path(root))
+        recs = [r for r in recs if str(r.source_root or "") == rp or str(r.original_path or "").startswith(rp)]
+    n = len(recs)
+    desc = _describe_filter(str(a.get("query") or ""), str(a.get("file_type") or ""), str(a.get("period_label") or ""), n or 2)
+    where = f" in {category}{' / ' + str(sub) if sub else ''}" if category else (f" from {Path(root).name}" if root else "")
+    if not n:
+        return ToolResult(f"No {desc}{where}.", speak=f"None. No {desc}{where}.", ok=True)
+    size = sum(int(getattr(r, "file_size", 0) or 0) for r in recs)
+    lines = [f"{n:,} {desc}{where}"]
+    detail = []
+    if not category:
+        cats = Counter(_dest_label(r) for r in recs)
+        if len(cats) > 1:
+            detail.append("Mostly in " + ", ".join(f"{c} ({k:,})" for c, k in cats.most_common(2)))
+        else:
+            detail.append(f"All in {next(iter(cats))}")
+    if size:
+        detail.append(_fmt_size(size))
+    if detail:
+        lines.append(". ".join(detail) + ".")
+    return ToolResult(
+        "\n".join(lines),
+        records=recs[:500],
+        speak=f"{n} {desc}{where}.",
+        suggestions=[("Show All", "show all"), ("Create Zip", "zip them up")],
+    )
+
+
+def _set_voice_replies(host: Any, enabled: bool) -> None:
+    host.config.voice_replies_enabled = bool(enabled)
+    try:
+        host.config.safe_save()
+    except Exception:
+        pass
+    sw = getattr(host, "sw_voice_replies", None)
+    if sw is not None:
+        sw.blockSignals(True)
+        sw.setChecked(bool(enabled))
+        sw.blockSignals(False)
+
+
+def run_mute_replies(host: Any, intent: AgentIntent, session: Any) -> ToolResult:
+    speaker = getattr(host, "agent_speaker", None)
+    if speaker is not None:
+        speaker.stop()
+    _set_voice_replies(host, False)
+    return ToolResult(
+        "Spoken replies off\nAnswers will appear here only. Say “drop, unmute” to turn them back on.",
+        speak="",
+        suggestions=[("Unmute", "unmute")],
+    )
+
+
+def run_unmute_replies(host: Any, intent: AgentIntent, session: Any) -> ToolResult:
+    _set_voice_replies(host, True)
+    return ToolResult("Spoken replies on.", suggestions=[("Mute", "mute")])
+
+
+def run_stop_speaking(host: Any, intent: AgentIntent, session: Any) -> ToolResult:
+    speaker = getattr(host, "agent_speaker", None)
+    if speaker is not None:
+        speaker.stop()
+    return ToolResult("Stopped.", speak="", suggestions=[("Mute Replies", "mute")])
+
+
 HANDLERS: Dict[str, Callable[[Any, AgentIntent, Any], ToolResult]] = {
+    "count_files": run_count_files,
+    "mute_replies": run_mute_replies,
+    "unmute_replies": run_unmute_replies,
+    "stop_speaking": run_stop_speaking,
     "pause": run_pause,
     "resume": run_resume,
     "organize": run_organize,

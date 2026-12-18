@@ -152,6 +152,14 @@ _SVG_PATHS = {
         <rect x="9" y="3.8" width="6" height="10.4" rx="3" stroke="{color}" stroke-width="1.8"/>
         <path d="M6 11.2a6 6 0 0012 0M12 17.2v3M4.5 4.5l15 15" stroke="{color}" stroke-width="1.8" stroke-linecap="round"/>
     """,
+    "speaker": """
+        <path d="M4.5 9.5h3l4.5-3.8v12.6l-4.5-3.8h-3z" stroke="{color}" stroke-width="1.8" stroke-linejoin="round"/>
+        <path d="M15.5 9.2a4 4 0 010 5.6M18 6.8a7.5 7.5 0 010 10.4" stroke="{color}" stroke-width="1.8" stroke-linecap="round"/>
+    """,
+    "speaker_off": """
+        <path d="M4.5 9.5h3l4.5-3.8v12.6l-4.5-3.8h-3z" stroke="{color}" stroke-width="1.8" stroke-linejoin="round"/>
+        <path d="M15.5 9.5l5 5M20.5 9.5l-5 5" stroke="{color}" stroke-width="1.8" stroke-linecap="round"/>
+    """,
     "minus": """
         <path d="M6.5 12h11" stroke="{color}" stroke-width="1.9" stroke-linecap="round"/>
     """,

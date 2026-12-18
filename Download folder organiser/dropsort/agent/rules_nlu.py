@@ -335,6 +335,34 @@ def _filter_args(text: str) -> Dict[str, object]:
     }
 
 
+_COUNT_FILLER = re.compile(
+    r"\b(?:do we have|do i have|have we got|have i got|have we|have i|are there|is there|there are|there is|"
+    r"do you have|have you got|does drop(?:sort)? have|in drop(?:sort)?|in total|altogether|overall|all together|"
+    r"so far|right now|currently|at the moment|stored|kept|saved|in here|in there|on here|we|us|our|ours|you|"
+    r"are|is|do|does|have|has|got|total|exactly|roughly|about|all|of|the|my|there)\b"
+)
+
+
+def _count_args(rest: str, categories: Sequence[str]) -> Dict[str, object]:
+    """Slots for a counting question: filters plus an optional folder ('in Invoices', 'in Downloads')."""
+    text = re.sub(r"\b(?:in total|in drop(?:sort)?|in here|in there)\b", " ", rest)
+    place, category, sub = "", "", None
+    pm = re.search(r"\b(?:in|inside|under|within)\s+(?:the\s+|my\s+|our\s+)?([a-z0-9& ]+?)(?:\s+(?:folder|directory|category))?\s*$", text)
+    if pm:
+        cand = pm.group(1).strip()
+        is_time = parse_period_days("in " + cand)[0] or parse_month_window("in " + cand)[0] or re.search(r"\b(day|days|week|weeks|month|months|year|years)\b", cand)
+        if cand and not is_time:
+            cat, sb, existing = match_destination(cand, categories)
+            if existing:
+                category, sub = cat, sb
+            else:
+                place = cand
+            text = text[: pm.start()]
+    fa = _filter_args(_COUNT_FILLER.sub(" ", text))
+    fa.update(category=category, subcategory=sub, place=place)
+    return fa
+
+
 _REF_WORDS = r"(?:it|that|this|them|those|these|the file|that file|this file)"
 
 APP_NAMES = {
@@ -510,6 +538,9 @@ def _parse_command(cmd: str, categories: Sequence[str]) -> AgentIntent:
         days, label = parse_period_days(cmd)
         if re.search(r"\bweek", cmd) and not days:
             days, label = 7, "this week"
+        if cmd.startswith("how many") and not days and not parse_month_window(cmd)[0]:
+            # "how many files have you sorted" with no period means all time
+            return AgentIntent("count_files", args=_count_args(re.sub(r"\b(sort|sorted|organi[sz]ed|moved|done|for me|so far)\b", " ", cmd[8:]), categories))
         return AgentIntent("recent_activity", args={"days": days or 1, "label": label or "today"})
 
     # --- review queue
@@ -521,7 +552,34 @@ def _parse_command(cmd: str, categories: Sequence[str]) -> AgentIntent:
         return AgentIntent("duplicates")
 
     # --- pause / snooze
-    w = _starts(cmd, ("pause", "stop", "snooze", "hold", "wait", "take a break", "hold on", "stop sorting", "stop watching", "be quiet"))
+    # Spoken replies: cut off, mute, unmute (before "pause", which also starts with "stop")
+    if re.match(r"^(?:stop talking|stop speaking|stop reading|shush|hush|sh+|ok stop|okay stop|enough|that s enough|cut it out)$", cmd):
+        return AgentIntent("stop_speaking")
+    if re.match(
+        r"^(?:unmute|un mute|talk to me|speak to me|you can talk|you can speak|talk again|speak again|voice on|sound on)\b", cmd
+    ) or re.search(r"\b(?:turn on|switch on|enable|start)\s+(?:the\s+|your\s+)?(?:voice|spoken|audio|talking)\s*(?:replies|reply|responses|answers)?\b", cmd):
+        return AgentIntent("unmute_replies")
+    if (
+        re.match(r"^(?:mute|be quiet|quiet|keep quiet|stay quiet|silence|silent|silent mode|go silent|no talking|no more talking|text only|voice off|sound off)\b", cmd)
+        and not re.search(r"\b(mic|microphone|listening)\b", cmd)
+    ) or re.search(r"\b(?:turn off|switch off|disable|stop)\s+(?:the\s+|your\s+)?(?:voice|spoken|audio|talking)\s*(?:replies|reply|responses|answers)?\b", cmd) or re.search(
+        r"\b(?:don t|dont|do not|stop)\s+(?:talk|talking|speak|speaking|answer out loud|reply out loud|read out)\b", cmd
+    ):
+        return AgentIntent("mute_replies")
+
+    # Counting questions: "how many files do we have", "count my screenshots", "how many PDFs in Invoices"
+    count_m = re.match(
+        r"^(?:how many|count(?: up)?|number of|the number of|total number of|what s the number of|what is the number of|"
+        r"how much (?:stuff|things|files|data)|tell me how many)\b\s*(.*)$",
+        cmd,
+    )
+    if count_m:
+        rest = count_m.group(1)
+        if re.search(r"\b(pending|waiting|left|queued|unsorted|to sort|to be sorted|in the queue)\b", rest):
+            return AgentIntent("status")
+        return AgentIntent("count_files", args=_count_args(rest, categories))
+
+    w = _starts(cmd, ("pause", "stop", "snooze", "hold", "wait", "take a break", "hold on", "stop sorting", "stop watching"))
     if w:
         secs = parse_duration_seconds(cmd)
         if secs > 0:
@@ -626,10 +684,11 @@ UNKNOWN_REPLY = "Not a command I recognize. Try: find the Stripe invoice, or pau
 HELP_TEXT = (
     "Examples\n"
     "Find the Stripe invoice from last week\n"
+    "How many PDFs do we have?\n"
     "What's the total on November's invoices?\n"
     "Collect this month's receipts into a zip\n"
     "Move today's screenshots to Archive\n"
     "How much space can I free?\n"
-    "Tell me when the bank statement arrives\n"
-    "Pause for 30 minutes"
+    "Pause for 30 minutes\n"
+    "Mute (turns off spoken replies)"
 )

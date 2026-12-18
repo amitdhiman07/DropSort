@@ -594,6 +594,16 @@ def test_main_window_agent_integration(tmp_path):
         with patch.object(win, "_show_avatar_popup") as pop:
             win._agent_check_watches(rec)
         assert pop.called and "Bank_Statement_Dec.pdf" in ff.reply_lbl.text()
+        # speaker button in the panel header mutes / unmutes spoken replies and stays in sync
+        assert cfg.voice_replies_enabled is True and "Click to mute" in ff.speaker_btn.toolTip()
+        ff.speaker_btn.click()
+        assert cfg.voice_replies_enabled is False and "muted" in ff.speaker_btn.toolTip()
+        assert win.sw_voice_replies.isChecked() is False and "Spoken replies off" in ff.reply_lbl.text()
+        ff.speaker_btn.click()
+        assert cfg.voice_replies_enabled is True and win.sw_voice_replies.isChecked() is True
+        win.execute_agent_command("be quiet")  # voice/typed command updates the button too
+        assert "muted" in ff.speaker_btn.toolTip()
+        win.execute_agent_command("unmute")
         # weekly recap runs once and records the date
         cfg.agent_last_weekly_recap = ""
         with patch.object(win, "_show_avatar_popup") as pop:
@@ -610,3 +620,67 @@ def test_main_window_agent_integration(tmp_path):
         win._quit_app = lambda: None
         win.close()
     app.processEvents()
+
+
+def test_counting_questions(tmp_path):
+    host, _calls = _host2(tmp_path)
+    host.config.watch_dirs = [str(tmp_path / "Downloads")]
+    host.add("AWS_Invoice.pdf", "PDFs", "Invoices & Receipts", size=3 * 1024 * 1024)
+    host.add("Old.dmg", "Installers", age_days=40)
+    host._all_plans = ["p1", "p2"]
+    sess = AgentSession(host)
+
+    for q in ("how many files do we have", "how many files are there", "how much stuff do we have", "how many files have you sorted"):
+        intent, res = sess.handle(q)
+        assert intent.action == "count_files", q
+        assert res.reply.startswith("5 files organized"), res.reply
+        assert "Top folders:" in res.reply and "2 files waiting to be sorted." in res.reply
+
+    _i, res = sess.handle("how many pdfs do we have")
+    assert res.reply.startswith("2 PDFs") and "All in PDFs / Invoices & Receipts" in res.reply
+    _i, res = sess.handle("count my screenshots")
+    assert res.reply.startswith("1 screenshot")
+    _i, res = sess.handle("how many files in invoices")
+    assert res.reply.startswith("2 files in PDFs / Invoices & Receipts")
+    _i, res = sess.handle("how many files in downloads")
+    assert res.reply.startswith("5 files from Downloads")
+    _i, res = sess.handle("how many installers this week")
+    assert res.reply == "No installers this week."
+    # counted files become "them" for follow-ups
+    sess.handle("how many pdfs do we have")
+    assert len(sess.last_records) == 2
+    assert sess.handle("how many files are pending")[0].action == "status"
+
+
+def test_mute_unmute_and_stop_speaking(tmp_path):
+    host, _calls = _make_host(tmp_path)
+    stops = []
+    host.agent_speaker = SimpleNamespace(stop=lambda: stops.append(1))
+    host.config.voice_replies_enabled = True
+    host.config.safe_save = lambda: None
+    switch = SimpleNamespace(state=True, blockSignals=lambda b: None)
+    switch.setChecked = lambda v: setattr(switch, "state", v)
+    host.sw_voice_replies = switch
+    sess = AgentSession(host)
+
+    for phrase in ("mute", "be quiet", "turn off voice replies", "don't talk"):
+        host.config.voice_replies_enabled = True
+        intent, res = sess.handle(phrase)
+        assert intent.action == "mute_replies", phrase
+        assert host.config.voice_replies_enabled is False and switch.state is False
+        assert res.speak == "" and "unmute" in res.reply
+    intent, res = sess.handle("unmute")
+    assert intent.action == "unmute_replies" and host.config.voice_replies_enabled is True and switch.state is True
+    intent, res = sess.handle("stop talking")
+    assert intent.action == "stop_speaking" and stops and host.config.voice_replies_enabled is True
+    # "be quiet" no longer pauses auto-sort
+    assert parse("drop be quiet", require_wake_word=True).action == "mute_replies"
+    assert parse("drop pause", require_wake_word=True).action == "pause"
+
+
+def test_llm_count_tool_call():
+    from dropsort.agent.llm_nlu import _intent_from_call
+
+    i = _intent_from_call("count_files", {"file_type": "pdf", "folder": "Invoices & Receipts"}, ["PDFs/Invoices & Receipts"])
+    assert i.action == "count_files" and i.args["file_type"] == "pdf" and i.args["subcategory"] == "Invoices & Receipts"
+    assert _intent_from_call("mute_replies", {}, []).action == "mute_replies"

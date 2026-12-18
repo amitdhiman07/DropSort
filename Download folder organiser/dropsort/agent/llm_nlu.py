@@ -124,6 +124,23 @@ def _intent_from_call(name: str, args: Dict[str, object], categories: Sequence[s
         if name == "ask_total" and not out["query"]:
             out["keywords"] = ["invoice", "receipt", "bill", "statement"]
         return AgentIntent(name, args=out, source="llm")
+    if name == "count_files":
+        from dropsort.agent.rules_nlu import parse_month_window
+
+        out2: Dict[str, object] = {
+            "query": _s("query"), "file_type": _s("file_type"), "days": _f("period_days"),
+            "period_label": "", "start": "", "end": "", "category": "", "subcategory": None, "place": "",
+        }
+        if _s("month"):
+            st, en, lab = parse_month_window("in " + _s("month"))
+            out2.update(start=st, end=en, period_label=lab)
+        if _s("folder"):
+            cat, sub, existing = match_destination(_s("folder"), categories)
+            if existing:
+                out2.update(category=cat, subcategory=sub)
+            else:
+                out2["place"] = _s("folder")
+        return AgentIntent("count_files", args=out2, source="llm")
     return AgentIntent(name, reply=_s("reply"), source="llm")
 
 

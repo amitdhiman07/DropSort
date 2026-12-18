@@ -423,6 +423,7 @@ class FloatingFolderAgentWindow(QWidget):
     command_submitted = Signal(str)
     files_dropped = Signal(list)
     voice_toggled = Signal(bool)
+    replies_toggled = Signal(bool)
     pause_resume_requested = Signal()
     organize_requested = Signal()
     undo_requested = Signal()
@@ -457,6 +458,7 @@ class FloatingFolderAgentWindow(QWidget):
         self._hdr_drag_origin: Optional[QPoint] = None
         self._captioning = False
         self._chip_cmds: List[str] = []
+        self._replies_on = True
         self._chip_primary = False
 
         self.setObjectName("FloatingFolderAgent")
@@ -503,10 +505,12 @@ class FloatingFolderAgentWindow(QWidget):
         self.status_pill.setTextFormat(Qt.TextFormat.RichText)
         self.status_pill.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
         self.voice_btn = QPushButton("")
+        self.speaker_btn = QPushButton("")
         self.open_btn = QPushButton("")
         self.collapse_btn = QPushButton("")
         for b, tip in (
             (self.voice_btn, "Voice commands"),
+            (self.speaker_btn, "Spoken replies"),
             (self.open_btn, "Open DropSort"),
             (self.collapse_btn, "Minimize"),
         ):
@@ -514,6 +518,7 @@ class FloatingFolderAgentWindow(QWidget):
             b.setCursor(Qt.CursorShape.PointingHandCursor)
             b.setToolTip(tip)
         self.voice_btn.clicked.connect(lambda: self.voice_toggled.emit(not self._voice_active))
+        self.speaker_btn.clicked.connect(lambda: self.replies_toggled.emit(not self._replies_on))
         self.open_btn.clicked.connect(self.open_app_requested.emit)
         self.collapse_btn.clicked.connect(lambda: self.set_expanded(False))
 
@@ -523,6 +528,7 @@ class FloatingFolderAgentWindow(QWidget):
         hdr.addWidget(self.status_pill)
         hdr.addStretch(1)
         hdr.addWidget(self.voice_btn)
+        hdr.addWidget(self.speaker_btn)
         hdr.addWidget(self.open_btn)
         hdr.addWidget(self.collapse_btn)
         card_lay.addLayout(hdr)
@@ -778,6 +784,14 @@ class FloatingFolderAgentWindow(QWidget):
             self.voice_btn.setToolTip("Voice commands are off. Click to turn on.")
             self.voice_btn.setStyleSheet(self._icon_css)
 
+        if self._replies_on:
+            self.speaker_btn.setIcon(render_svg_icon("speaker", pal.text_secondary, size=16))
+            self.speaker_btn.setToolTip("Spoken replies are on. Click to mute.")
+        else:
+            self.speaker_btn.setIcon(render_svg_icon("speaker_off", pal.text_muted, size=16))
+            self.speaker_btn.setToolTip("Spoken replies are muted. Click to unmute.")
+        self.speaker_btn.setStyleSheet(self._icon_css)
+
         if not self._watching:
             self.pause_resume_btn.setText("Resume")
             self.pause_resume_btn.setStyleSheet(self._primary_css)
@@ -803,6 +817,12 @@ class FloatingFolderAgentWindow(QWidget):
             f'<div style="font-weight:600; margin-bottom:3px;">{head}</div>'
             f'<div style="color:{pal.text_secondary}; line-height:140%;">{rest}</div>'
         )
+
+    def set_replies_enabled(self, enabled: bool) -> None:
+        """Reflect the spoken-replies setting on the speaker button."""
+        if bool(enabled) != self._replies_on:
+            self._replies_on = bool(enabled)
+            self._refresh_status_pills()
 
     def set_suggestions(self, suggestions: List[Tuple[str, str]], primary_first: bool = False) -> None:
         """Show up to three follow-up buttons under the reply; each runs its command when clicked."""

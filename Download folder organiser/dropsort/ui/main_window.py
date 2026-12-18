@@ -312,6 +312,10 @@ class DropSortMainWindow(QMainWindow):
         self.floating_folder.command_submitted.connect(lambda txt: self.execute_agent_command(txt, from_voice=False))
         self.floating_folder.files_dropped.connect(self._organize_dropped_paths)
         self.floating_folder.voice_toggled.connect(self._on_voice_agent_setting_toggled)
+        self.floating_folder.replies_toggled.connect(
+            lambda on: self.execute_agent_command("unmute" if on else "mute")
+        )
+        self.floating_folder.set_replies_enabled(bool(getattr(self.config, "voice_replies_enabled", True)))
         self.floating_folder.pause_resume_requested.connect(
             lambda: (
                 self._agent_learn("pause" if self.watcher.is_running else "resume"),
@@ -335,6 +339,8 @@ class DropSortMainWindow(QMainWindow):
         self.agent_session = AgentSession(self, llm=self._agent_llm, summarizer=self._agent_summarize)
         self.agent_speaker = AgentSpeaker(self)
         self.agent_speaker.speaking_changed.connect(self.voice_listener.set_suppressed)
+        # Clicking the folder while it's talking cuts the reply off (the mic is muted during speech)
+        self.floating_folder.orb.clicked.connect(lambda: self.agent_speaker.is_speaking() and self.agent_speaker.stop())
         self._agent_nudge_timer = QTimer(self)
         self._agent_nudge_timer.setInterval(20 * 60 * 1000)
         self._agent_nudge_timer.timeout.connect(self._agent_proactive_nudge)
@@ -4062,6 +4068,7 @@ class DropSortMainWindow(QMainWindow):
     def execute_agent_command(self, raw_text: str, from_voice: bool = False) -> AgentIntent:
         """Execute a typed or voice command through the agent (understand → confirm → act → reply)."""
         intent, result = self.agent_session.handle(raw_text, from_voice=from_voice)
+        self.floating_folder.set_replies_enabled(bool(getattr(self.config, "voice_replies_enabled", True)))
         if result is None:
             return intent
 
@@ -6588,6 +6595,8 @@ class DropSortMainWindow(QMainWindow):
             self.config.voice_agent_enabled = self.sw_voice_agent_ai.isChecked()
         if hasattr(self, "sw_voice_replies"):
             self.config.voice_replies_enabled = self.sw_voice_replies.isChecked()
+            if hasattr(self, "floating_folder"):
+                self.floating_folder.set_replies_enabled(self.config.voice_replies_enabled)
         if hasattr(self, "sw_agent_confirm"):
             self.config.agent_confirm_risky = self.sw_agent_confirm.isChecked()
         if hasattr(self, "sw_agent_recap"):
