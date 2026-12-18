@@ -30,5 +30,9 @@
     <string>DropSort can watch your Desktop folder when selected so screenshots and files stay organized.</string>
     <key>NSDocumentsFolderUsageDescription</key>
     <string>DropSort can watch your Documents folder when selected so PDFs and files stay organized.</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>DropSort listens locally via your microphone for hands-free 'drop …' voice commands.</string>
+    <key>NSSpeechRecognitionUsageDescription</key>
+    <string>DropSort uses on-device macOS Speech Recognition to process hands-free voice commands locally.</string>
 </dict>
 </plist>

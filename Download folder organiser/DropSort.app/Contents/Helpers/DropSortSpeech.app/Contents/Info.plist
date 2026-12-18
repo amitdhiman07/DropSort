@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key>
+    <string>DropSort Voice</string>
+    <key>CFBundleDisplayName</key>
+    <string>DropSort Voice</string>
+    <key>CFBundleIdentifier</key>
+    <string>com.dropsort.speech</string>
+    <key>CFBundleVersion</key>
+    <string>0.1.0</string>
+    <key>CFBundleShortVersionString</key>
+    <string>0.1.0</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleExecutable</key>
+    <string>DropSortSpeech</string>
+    <key>CFBundleIconFile</key>
+    <string>DropSort</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>11.0</string>
+    <key>LSUIElement</key>
+    <true/>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>DropSort Voice listens offline via your microphone for 'drop pause', 'drop resume', and other hands-free commands.</string>
+    <key>NSSpeechRecognitionUsageDescription</key>
+    <string>DropSort Voice uses macOS on-device Speech Recognition locally without uploading audio.</string>
+</dict>
+</plist>

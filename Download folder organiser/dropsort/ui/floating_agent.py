@@ -1,23 +1,21 @@
-"""Always-on-top Floating Folder Agent widget (drag-and-drop folder + voice/text command bar)."""
+"""Always-on-top Floating Folder Agent widget (drag-and-drop folder + modern AI command card)."""
 
 from __future__ import annotations
 
 import math
 from pathlib import Path
-from typing import List, Optional
+from typing import Optional
 
 from PySide6.QtCore import (
-    QEasingCurve,
     QPoint,
     QPointF,
     QRectF,
-    QSize,
     Qt,
     QTimer,
     QVariantAnimation,
     Signal,
 )
-from PySide6.QtGui import QColor, QFont, QPainter, QPen, QRadialGradient
+from PySide6.QtGui import QColor, QFont, QLinearGradient, QPainter, QPainterPath, QPen, QRadialGradient
 from PySide6.QtWidgets import (
     QApplication,
     QFrame,
@@ -26,6 +24,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QProgressBar,
     QPushButton,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
@@ -62,7 +61,7 @@ class FloatingFolderOrb(QWidget):
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setAcceptDrops(True)
         self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
-        self.setToolTip("DropSort Floating Folder Agent\nDrop files here to organize • Click for commands")
+        self.setToolTip("DropSort AI Folder Agent\nDrop files here to organize • Click for commands")
 
         self._pulse_anim = QVariantAnimation(self)
         self._pulse_anim.setStartValue(0.0)
@@ -193,35 +192,25 @@ class FloatingFolderOrb(QWidget):
 
         pulse_v = 0.5 + 0.5 * math.sin(self._pulse)
         if self._drag_hover:
-            back_c = QColor("#0E9F6E")
-            top_c = QColor("#34D399")
-            bot_c = QColor("#059669")
-            aura_c = QColor("#10B981")
-            badge_txt = "DROP"
+            back_c, top_c, bot_c, aura_c, badge_txt = (
+                QColor("#0E9F6E"), QColor("#34D399"), QColor("#059669"), QColor("#10B981"), "DROP"
+            )
         elif self._organizing:
-            back_c = QColor("#0D9488")
-            top_c = QColor("#2DD4BF")
-            bot_c = QColor("#0F766E")
-            aura_c = QColor("#14B8A6")
-            badge_txt = "SORT…"
+            back_c, top_c, bot_c, aura_c, badge_txt = (
+                QColor("#0D9488"), QColor("#2DD4BF"), QColor("#0F766E"), QColor("#14B8A6"), "SORT…"
+            )
         elif self._activated:
-            back_c = QColor("#4F46E5")
-            top_c = QColor("#818CF8")
-            bot_c = QColor("#4338CA")
-            aura_c = QColor("#6366F1")
-            badge_txt = "AGENT"
+            back_c, top_c, bot_c, aura_c, badge_txt = (
+                QColor("#4F46E5"), QColor("#818CF8"), QColor("#4338CA"), QColor("#6366F1"), "AGENT"
+            )
         elif not self._watching:
-            back_c = QColor("#B45309")
-            top_c = QColor("#FBBF24")
-            bot_c = QColor("#D97706")
-            aura_c = QColor("#F59E0B")
-            badge_txt = "PAUSED"
+            back_c, top_c, bot_c, aura_c, badge_txt = (
+                QColor("#B45309"), QColor("#FBBF24"), QColor("#D97706"), QColor("#F59E0B"), "PAUSED"
+            )
         else:
-            back_c = QColor("#5B47D6")
-            top_c = QColor("#9C8FF9")
-            bot_c = QColor("#6C5BE4")
-            aura_c = QColor("#7C6DF2")
-            badge_txt = "ACTIVE"
+            back_c, top_c, bot_c, aura_c, badge_txt = (
+                QColor("#5B47D6"), QColor("#9C8FF9"), QColor("#6C5BE4"), QColor("#7C6DF2"), "ACTIVE"
+            )
 
         if self._drag_hover or self._organizing or self._voice_active or self._activated:
             cx, cy = self.width() / 2.0, self.height() / 2.0 + 2.0
@@ -252,7 +241,6 @@ class FloatingFolderOrb(QWidget):
             radius=9.0,
         )
 
-        # Centered folder state title on front plate
         front_rect = QRectF(box.left() + 4.0, pocket_y + 2.0, box.width() - 8.0, box.bottom() - pocket_y - 4.0)
         f = QFont(self.font())
         f.setPixelSize(10)
@@ -261,7 +249,6 @@ class FloatingFolderOrb(QWidget):
         p.setPen(QColor("#FFFFFF"))
         p.drawText(front_rect, int(Qt.AlignmentFlag.AlignCenter), badge_txt)
 
-        # Pending badge pill on top-right corner when files are waiting
         if self._pending_count > 0:
             cnt_txt = str(min(99, self._pending_count)) + ("+" if self._pending_count > 99 else "")
             pw = max(18.0, len(cnt_txt) * 7.0 + 9.0)
@@ -276,7 +263,6 @@ class FloatingFolderOrb(QWidget):
             p.setPen(QColor("#FFFFFF"))
             p.drawText(pill, int(Qt.AlignmentFlag.AlignCenter), cnt_txt)
 
-        # Live voice microphone indicator dot
         if self._voice_active:
             mic_r = QRectF(4.0, 3.0, 14.0, 14.0)
             p.setPen(QPen(QColor("#FFFFFF"), 1.3))
@@ -288,8 +274,62 @@ class FloatingFolderOrb(QWidget):
         p.end()
 
 
+class _AgentHeaderEmblem(QWidget):
+    """Crisp mini AI glowing folder emblem embedded seamlessly in the expanded header."""
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setFixedSize(30, 28)
+        self._watching = True
+        self._organizing = False
+        self._activated = False
+
+    def set_state(self, *, watching: bool, organizing: bool, activated: bool) -> None:
+        self._watching = watching
+        self._organizing = organizing
+        self._activated = activated
+        self.update()
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        if self._organizing:
+            c1, c2 = QColor("#14B8A6"), QColor("#0284C7")
+        elif self._activated:
+            c1, c2 = QColor("#6366F1"), QColor("#3B82F6")
+        elif not self._watching:
+            c1, c2 = QColor("#F59E0B"), QColor("#D97706")
+        else:
+            c1, c2 = QColor("#6366F1"), QColor("#8B5CF6")
+
+        grad = QLinearGradient(0, 0, self.width(), self.height())
+        grad.setColorAt(0.0, c1)
+        grad.setColorAt(1.0, c2)
+        bg = QPainterPath()
+        bg.addRoundedRect(QRectF(1, 1, self.width() - 2, self.height() - 2), 9.0, 9.0)
+        p.fillPath(bg, grad)
+
+        # Mini clean white folder glyph centered inside the glowing AI badge
+        f_path = QPainterPath()
+        f_path.moveTo(7.5, 9.5)
+        f_path.lineTo(12.2, 9.5)
+        f_path.lineTo(13.8, 11.3)
+        f_path.lineTo(22.5, 11.3)
+        f_path.lineTo(22.5, 20.0)
+        f_path.lineTo(7.5, 20.0)
+        f_path.closeSubpath()
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(255, 255, 255, 235))
+        p.drawPath(f_path)
+
+        # Subtle sparkle dot on top-right
+        p.setBrush(QColor(255, 255, 255, 210))
+        p.drawEllipse(QPointF(23.0, 6.8), 1.6, 1.6)
+        p.end()
+
+
 class FloatingFolderAgentWindow(QWidget):
-    """Always-on-top desktop Floating Folder Agent with collapsible command panel."""
+    """Always-on-top desktop Floating Folder Agent with modern Raycast/Apple-Intelligence UI."""
 
     command_submitted = Signal(str)
     files_dropped = Signal(list)
@@ -331,50 +371,51 @@ class FloatingFolderAgentWindow(QWidget):
         self._wake_flash_timer.timeout.connect(self._clear_wake_flash)
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(6, 6, 6, 6)
-        root.setSpacing(6)
+        root.setContentsMargins(8, 8, 8, 8)
+        root.setSpacing(0)
 
-        top_row = QHBoxLayout()
-        top_row.setContentsMargins(0, 0, 0, 0)
-        top_row.setSpacing(6)
         self.orb = FloatingFolderOrb(palette, self)
         self.orb.clicked.connect(self._toggle_expanded)
         self.orb.drag_moved.connect(self._move_by_delta)
         self.orb.drag_finished.connect(self._emit_clamped_position)
         self.orb.files_dropped.connect(self.files_dropped.emit)
-        top_row.addWidget(self.orb, alignment=Qt.AlignmentFlag.AlignLeft)
-        top_row.addStretch(1)
-        root.addLayout(top_row)
+        root.addWidget(self.orb, alignment=Qt.AlignmentFlag.AlignLeft)
 
         self.agent_card = QFrame(self)
         self.agent_card.setObjectName("FloatingAgentCard")
-        self.agent_card.setFixedWidth(374)
-        _apply_dialog_card_shadow(self.agent_card, blur=26, y_offset=8, alpha=70)
+        self.agent_card.setFixedWidth(464)
+        _apply_dialog_card_shadow(self.agent_card, blur=34, y_offset=10, alpha=85)
         card_lay = QVBoxLayout(self.agent_card)
-        card_lay.setContentsMargins(12, 10, 12, 12)
-        card_lay.setSpacing(8)
+        card_lay.setContentsMargins(16, 14, 16, 14)
+        card_lay.setSpacing(12)
 
+        # 1. Cohesive Header Bar
         hdr = QHBoxLayout()
         hdr.setSpacing(6)
-        self.title_lbl = QLabel("DropSort Agent")
-        self.title_lbl.setMinimumWidth(98)
+        self.emblem = _AgentHeaderEmblem(self.agent_card)
+        self.title_lbl = QLabel("DropSort AI")
+        self.title_lbl.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
         self.status_pill = QLabel("Active")
         self.status_pill.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.status_pill.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
         self.voice_btn = QPushButton("Mic Off")
-        self.voice_btn.setFixedHeight(24)
+        self.voice_btn.setFixedHeight(28)
+        self.voice_btn.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
         self.voice_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.voice_btn.setToolTip("Toggle hands-free 'drop ...' voice commands")
         self.voice_btn.clicked.connect(lambda: self.voice_toggled.emit(not self._voice_active))
         self.open_btn = QPushButton("Open")
-        self.open_btn.setFixedHeight(24)
+        self.open_btn.setFixedHeight(28)
+        self.open_btn.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
         self.open_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.open_btn.clicked.connect(self.open_app_requested.emit)
         self.collapse_btn = QPushButton("–")
-        self.collapse_btn.setFixedSize(24, 24)
+        self.collapse_btn.setFixedSize(28, 28)
         self.collapse_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.collapse_btn.setToolTip("Collapse back to floating folder")
         self.collapse_btn.clicked.connect(lambda: self.set_expanded(False))
 
+        hdr.addWidget(self.emblem)
         hdr.addWidget(self.title_lbl)
         hdr.addWidget(self.status_pill)
         hdr.addStretch(1)
@@ -383,63 +424,90 @@ class FloatingFolderAgentWindow(QWidget):
         hdr.addWidget(self.collapse_btn)
         card_lay.addLayout(hdr)
 
-        cmd_row = QHBoxLayout()
-        cmd_row.setSpacing(6)
+        # 2. Integrated Command Bar Shell
+        self.cmd_shell = QFrame(self.agent_card)
+        self.cmd_shell.setObjectName("AgentCommandShell")
+        self.cmd_shell.setFixedHeight(42)
+        cmd_row = QHBoxLayout(self.cmd_shell)
+        cmd_row.setContentsMargins(12, 5, 6, 5)
+        cmd_row.setSpacing(8)
+        self.sparkle_lbl = QLabel("✦")
+        self.sparkle_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.command_input = QLineEdit()
-        self.command_input.setFixedHeight(32)
-        self.command_input.setPlaceholderText("Type command: drop, pause, resume, sort, undo…")
+        self.command_input.setPlaceholderText("Command: drop, pause 30m, resume, sort, undo…")
         self.command_input.returnPressed.connect(self._submit_input)
         self.run_btn = QPushButton("Run")
-        self.run_btn.setFixedHeight(32)
+        self.run_btn.setFixedHeight(30)
         self.run_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.run_btn.clicked.connect(self._submit_input)
+        cmd_row.addWidget(self.sparkle_lbl)
         cmd_row.addWidget(self.command_input, stretch=1)
         cmd_row.addWidget(self.run_btn)
-        card_lay.addLayout(cmd_row)
+        card_lay.addWidget(self.cmd_shell)
 
-        self.reply_lbl = QLabel("Drop files on the folder, or say 'drop pause' / 'drop resume'.")
+        # 3. Clean Assistant Status / Setup Panel (no overlapping or clipped text)
+        self.response_box = QFrame(self.agent_card)
+        self.response_box.setObjectName("AgentResponseBox")
+        self.response_box.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
+        rb_lay = QVBoxLayout(self.response_box)
+        rb_lay.setContentsMargins(12, 10, 12, 12)
+        rb_lay.setSpacing(8)
+
+        self.reply_lbl = QLabel("Drop files onto the folder, or type a command above.")
         self.reply_lbl.setWordWrap(True)
-        card_lay.addWidget(self.reply_lbl)
+        self.reply_lbl.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
+        rb_lay.addWidget(self.reply_lbl)
 
         self.voice_progress_wrap = QWidget()
+        self.voice_progress_wrap.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
         vp_lay = QVBoxLayout(self.voice_progress_wrap)
         vp_lay.setContentsMargins(0, 2, 0, 2)
-        vp_lay.setSpacing(4)
-        vp_top = QHBoxLayout()
-        vp_top.setContentsMargins(0, 0, 0, 0)
-        vp_top.setSpacing(6)
+        vp_lay.setSpacing(8)
+
         self.voice_progress_lbl = QLabel("")
         self.voice_progress_lbl.setWordWrap(True)
-        self.voice_restart_btn = QPushButton("Restart")
-        self.voice_restart_btn.setFixedHeight(22)
-        self.voice_restart_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.voice_restart_btn.setToolTip("Restart DropSort once the macOS speech pack finishes downloading")
-        self.voice_restart_btn.clicked.connect(self.restart_requested.emit)
-        self.voice_restart_btn.setVisible(False)
-        self.mic_settings_btn = QPushButton("Mic Settings")
-        self.mic_settings_btn.setFixedHeight(22)
-        self.mic_settings_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.mic_settings_btn.setToolTip("Open system Microphone & Speech privacy settings")
-        self.mic_settings_btn.clicked.connect(self.mic_settings_requested.emit)
-        self.mic_settings_btn.setVisible(False)
-        vp_top.addWidget(self.voice_progress_lbl, stretch=1)
-        vp_top.addWidget(self.mic_settings_btn)
-        vp_top.addWidget(self.voice_restart_btn)
+        self.voice_progress_lbl.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
+        vp_lay.addWidget(self.voice_progress_lbl)
+
         self.voice_progress_bar = QProgressBar()
         self.voice_progress_bar.setFixedHeight(6)
         self.voice_progress_bar.setTextVisible(False)
         self.voice_progress_bar.setRange(0, 100)
-        vp_lay.addLayout(vp_top)
         vp_lay.addWidget(self.voice_progress_bar)
-        self.voice_progress_wrap.setVisible(False)
-        card_lay.addWidget(self.voice_progress_wrap)
 
+        vp_actions = QHBoxLayout()
+        vp_actions.setContentsMargins(0, 2, 0, 0)
+        vp_actions.setSpacing(8)
+        vp_actions.addStretch(1)
+        self.mic_settings_btn = QPushButton("Mic Settings")
+        self.mic_settings_btn.setFixedHeight(28)
+        self.mic_settings_btn.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
+        self.mic_settings_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.mic_settings_btn.setToolTip("Open system Microphone & Speech privacy settings")
+        self.mic_settings_btn.clicked.connect(self.mic_settings_requested.emit)
+        self.mic_settings_btn.setVisible(False)
+        self.voice_restart_btn = QPushButton("Restart")
+        self.voice_restart_btn.setFixedHeight(28)
+        self.voice_restart_btn.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
+        self.voice_restart_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.voice_restart_btn.setToolTip("Restart DropSort once Microphone or Speech access is enabled")
+        self.voice_restart_btn.clicked.connect(self.restart_requested.emit)
+        self.voice_restart_btn.setVisible(False)
+        vp_actions.addWidget(self.mic_settings_btn)
+        vp_actions.addWidget(self.voice_restart_btn)
+        vp_lay.addLayout(vp_actions)
+
+        self.voice_progress_wrap.setVisible(False)
+        rb_lay.addWidget(self.voice_progress_wrap)
+        card_lay.addWidget(self.response_box)
+
+        # 4. Modern Quick Action Pills
         quick_row = QHBoxLayout()
-        quick_row.setSpacing(6)
+        quick_row.setSpacing(8)
         self.pause_resume_btn = QPushButton("Pause")
         self.organize_btn = QPushButton("Sort Now")
         self.undo_btn = QPushButton("Undo")
-        self.ai_org_btn = QPushButton("AI Clean")
+        self.ai_org_btn = QPushButton("✦ AI Clean")
         for btn, sig in (
             (self.pause_resume_btn, self.pause_resume_requested),
             (self.organize_btn, self.organize_requested),
@@ -447,7 +515,7 @@ class FloatingFolderAgentWindow(QWidget):
             (self.ai_org_btn, self.ai_organize_requested),
         ):
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn.setFixedHeight(27)
+            btn.setFixedHeight(30)
             btn.clicked.connect(sig.emit)
             quick_row.addWidget(btn, stretch=1)
         card_lay.addLayout(quick_row)
@@ -456,103 +524,218 @@ class FloatingFolderAgentWindow(QWidget):
         root.addWidget(self.agent_card)
 
         self.apply_palette(palette)
-        self.adjustSize()
+        self._refit_card_height()
 
     def apply_palette(self, palette: Palette) -> None:
         self._palette = palette
         self.orb.set_palette(palette)
         dark = palette.name == "dark"
-        card_bg = "#1A202D" if dark else "#FFFFFF"
-        card_border = "#2E374B" if dark else "#DCE3EE"
-        inp_bg = "#232B3B" if dark else "#F3F6FA"
-        btn_bg = "#242C3D" if dark else "#EFF3F8"
-        btn_hover = "#2E384E" if dark else "#E2E8F0"
+        card_bg = "#151A25" if dark else "#FFFFFF"
+        card_border = "#283247" if dark else "#E2E8F2"
+        shell_bg = "#1D2434" if dark else "#F8FAFD"
+        resp_bg = "#1B2130" if dark else "#F4F7FB"
+        btn_bg = "#21293A" if dark else "#FFFFFF"
+        btn_hover = "#2B354B" if dark else "#F1F5FA"
+        btn_border = "#313D55" if dark else "#DCE3EE"
+
         self.agent_card.setStyleSheet(
             f"QFrame#FloatingAgentCard {{"
             f"  background-color: {card_bg};"
             f"  border: 1px solid {card_border};"
-            f"  border-radius: 16px;"
+            f"  border-radius: 18px;"
             f"}}"
         )
         self.title_lbl.setStyleSheet(
-            f"color: {palette.text_primary}; font-size: 13px; font-weight: 700; background: transparent; border: none;"
+            f"color: {palette.text_primary}; font-size: 14px; font-weight: 700; background: transparent; border: none;"
         )
-        self.reply_lbl.setStyleSheet(
-            f"color: {palette.text_secondary}; font-size: 11.5px; background: transparent; border: none;"
+        self.sparkle_lbl.setStyleSheet(
+            "color: #6366F1; font-size: 14px; font-weight: 700; background: transparent; border: none;"
         )
-        self.voice_progress_lbl.setStyleSheet(
-            f"color: {palette.text_secondary}; font-size: 11px; background: transparent; border: none;"
-        )
-        self.voice_progress_bar.setStyleSheet(
-            "QProgressBar { background-color: rgba(148,163,184,0.22); border: none; border-radius: 3px; }"
-            "QProgressBar::chunk { background-color: #1680FB; border-radius: 3px; }"
+        self.cmd_shell.setStyleSheet(
+            f"QFrame#AgentCommandShell {{"
+            f"  background-color: {shell_bg};"
+            f"  border: 1px solid {btn_border};"
+            f"  border-radius: 13px;"
+            f"}}"
         )
         self.command_input.setStyleSheet(
-            f"QLineEdit {{"
-            f"  background-color: {inp_bg}; color: {palette.text_primary};"
-            f"  border: 1px solid {card_border}; border-radius: 16px; padding: 0px 12px; font-size: 12px;"
-            f"}}"
-            f"QLineEdit:focus {{ border: 1.5px solid #3B66F5; }}"
+            f"QLineEdit {{ background: transparent; border: none; color: {palette.text_primary}; font-size: 12.5px; padding: 0px; }}"
         )
         self.run_btn.setStyleSheet(
-            "QPushButton { background-color: #1680FB; color: #FFFFFF; border: none; "
-            "border-radius: 16px; padding: 0px 14px; font-size: 12px; font-weight: 600; }"
-            "QPushButton:hover { background-color: #258BFF; }"
+            "QPushButton { background-color: qlineargradient(x1:0,y1:0,x2:1,y2:1, stop:0 #4F46E5, stop:1 #2563EB);"
+            " color: #FFFFFF; border: none; border-radius: 10px; padding: 0px 14px; font-size: 12px; font-weight: 600; }"
+            "QPushButton:hover { background-color: #4338CA; }"
         )
+        self.response_box.setStyleSheet(
+            f"QFrame#AgentResponseBox {{"
+            f"  background-color: {resp_bg};"
+            f"  border: 1px solid {card_border};"
+            f"  border-radius: 12px;"
+            f"}}"
+        )
+        self.reply_lbl.setStyleSheet(
+            f"color: {palette.text_primary}; font-size: 12px; line-height: 1.35; background: transparent; border: none;"
+        )
+        self.voice_progress_lbl.setStyleSheet(
+            f"color: {palette.text_secondary}; font-size: 11.5px; background: transparent; border: none;"
+        )
+        self.voice_progress_bar.setStyleSheet(
+            "QProgressBar { background-color: rgba(148,163,184,0.22); border: none; border-radius: 2px; }"
+            "QProgressBar::chunk { background-color: #4F46E5; border-radius: 2px; }"
+        )
+
         pill_css = (
             f"QPushButton {{ background-color: {btn_bg}; color: {palette.text_primary}; "
-            f"border: 1px solid {card_border}; border-radius: 12px; padding: 0px 9px; font-size: 11px; font-weight: 600; }}"
+            f"border: 1px solid {btn_border}; border-radius: 14px; padding: 0px 12px; font-size: 11.5px; font-weight: 600; }}"
             f"QPushButton:hover {{ background-color: {btn_hover}; }}"
         )
-        for b in (self.open_btn, self.collapse_btn, self.voice_restart_btn, self.mic_settings_btn, self.pause_resume_btn, self.organize_btn, self.undo_btn, self.ai_org_btn):
+        for b in (self.open_btn, self.voice_restart_btn, self.mic_settings_btn):
             b.setStyleSheet(pill_css)
         self.collapse_btn.setStyleSheet(
+            f"QPushButton {{ background-color: {btn_bg}; color: {palette.text_secondary}; "
+            f"border: 1px solid {btn_border}; border-radius: 14px; padding: 0px; font-size: 13px; font-weight: 700; }}"
+            f"QPushButton:hover {{ background-color: {btn_hover}; color: {palette.text_primary}; }}"
+        )
+
+        action_css = (
             f"QPushButton {{ background-color: {btn_bg}; color: {palette.text_primary}; "
-            f"border: 1px solid {card_border}; border-radius: 12px; padding: 0px; font-size: 12px; font-weight: 700; }}"
+            f"border: 1px solid {btn_border}; border-radius: 15px; padding: 0px 10px; font-size: 12px; font-weight: 600; }}"
             f"QPushButton:hover {{ background-color: {btn_hover}; }}"
+        )
+        for b in (self.organize_btn, self.undo_btn):
+            b.setStyleSheet(action_css)
+
+        ai_bg = "rgba(99, 102, 241, 0.14)" if dark else "#EEF2FF"
+        ai_fg = "#A5B4FC" if dark else "#4338CA"
+        ai_bd = "#4F46E5" if dark else "#C7D2FE"
+        self.ai_org_btn.setStyleSheet(
+            f"QPushButton {{ background-color: {ai_bg}; color: {ai_fg}; "
+            f"border: 1px solid {ai_bd}; border-radius: 15px; padding: 0px 10px; font-size: 12px; font-weight: 600; }}"
+            f"QPushButton:hover {{ background-color: rgba(99, 102, 241, 0.24); }}"
         )
         self._refresh_status_pills()
 
     def _refresh_status_pills(self) -> None:
         dark = self._palette.name == "dark"
         if self._organizing:
-            pill_bg, pill_fg, pill_txt = "#0D9488", "#FFFFFF", "Organizing"
+            pill_bg, pill_fg, pill_txt = "#0D9488", "#FFFFFF", "● Sorting"
         elif not self._watching:
             pill_bg = "#FEF3C7" if not dark else "#452A06"
             pill_fg = "#B45309" if not dark else "#FBBF24"
-            pill_txt = "Paused"
+            pill_txt = "● Paused"
         else:
             pill_bg = "#DCFCE7" if not dark else "#0B3B28"
             pill_fg = "#15803D" if not dark else "#34D399"
-            pill_txt = "Active"
+            pill_txt = "● Active"
+        if self._pending_count > 0:
+            pill_txt = f"{pill_txt} · {self._pending_count}"
         self.status_pill.setText(pill_txt)
         self.status_pill.setStyleSheet(
-            f"background-color: {pill_bg}; color: {pill_fg}; border-radius: 9px; "
-            f"padding: 2px 8px; font-size: 10.5px; font-weight: 700;"
+            f"background-color: {pill_bg}; color: {pill_fg}; border-radius: 10px; "
+            f"padding: 3px 9px; font-size: 11px; font-weight: 700;"
         )
+        self.title_lbl.setMinimumWidth(self.title_lbl.sizeHint().width())
+        self.status_pill.setMinimumWidth(self.status_pill.sizeHint().width())
+
         if self._voice_active:
             self.voice_btn.setText("Mic On")
             self.voice_btn.setStyleSheet(
                 "QPushButton { background-color: #10B981; color: #FFFFFF; border: none; "
-                "border-radius: 12px; padding: 0px 10px; font-size: 11px; font-weight: 700; }"
+                "border-radius: 14px; padding: 0px 11px; font-size: 11.5px; font-weight: 700; }"
             )
         else:
-            btn_bg = "#242C3D" if dark else "#EFF3F8"
-            border = "#2E374B" if dark else "#DCE3EE"
+            btn_bg = "#21293A" if dark else "#F3F6FA"
+            border = "#313D55" if dark else "#DCE3EE"
             self.voice_btn.setText("Mic Off")
             self.voice_btn.setStyleSheet(
                 f"QPushButton {{ background-color: {btn_bg}; color: {self._palette.text_secondary}; "
-                f"border: 1px solid {border}; border-radius: 12px; padding: 0px 10px; font-size: 11px; font-weight: 600; }}"
+                f"border: 1px solid {border}; border-radius: 14px; padding: 0px 11px; font-size: 11.5px; font-weight: 600; }}"
             )
-        self.pause_resume_btn.setText("Resume" if not self._watching else "Pause")
+        self.voice_btn.setMinimumWidth(self.voice_btn.sizeHint().width())
+        self.open_btn.setMinimumWidth(self.open_btn.sizeHint().width())
+
+        btn_bg = "#21293A" if dark else "#FFFFFF"
+        border = "#313D55" if dark else "#DCE3EE"
+        if not self._watching:
+            self.pause_resume_btn.setText("Resume")
+            res_bg = "#059669" if not dark else "#10B981"
+            self.pause_resume_btn.setStyleSheet(
+                f"QPushButton {{ background-color: {res_bg}; color: #FFFFFF; border: none; "
+                f"border-radius: 15px; padding: 0px 10px; font-size: 12px; font-weight: 700; }}"
+                f"QPushButton:hover {{ background-color: #047857; }}"
+            )
+        else:
+            self.pause_resume_btn.setText("Pause")
+            self.pause_resume_btn.setStyleSheet(
+                f"QPushButton {{ background-color: {btn_bg}; color: {self._palette.text_primary}; "
+                f"border: 1px solid {border}; border-radius: 15px; padding: 0px 10px; font-size: 12px; font-weight: 600; }}"
+            )
+        self.emblem.set_state(watching=self._watching, organizing=self._organizing, activated=self._activated)
 
     def is_expanded(self) -> bool:
         return self._expanded
 
+    def _refit_card_height(self) -> None:
+        """Idempotently compute exact widths & wrapped heights so the card never clips or grows across polls."""
+        card_w = 464
+        wrap_w = card_w - 56  # card horizontal margins (32) + response_box horizontal margins (24)
+        self.agent_card.setFixedWidth(card_w)
+
+        # Reset label + container constraints before measuring so repeated polls NEVER ratchet height.
+        for widget in (
+            self.reply_lbl,
+            self.voice_progress_lbl,
+            self.voice_progress_wrap,
+            self.response_box,
+            self.agent_card,
+        ):
+            widget.setMinimumHeight(0)
+            widget.setMaximumHeight(16777215)
+
+        reply_txt = self.reply_lbl.text()
+        self.reply_lbl.setFixedWidth(wrap_w)
+        reply_h = max(18, self.reply_lbl.heightForWidth(wrap_w)) if reply_txt else 0
+        self.reply_lbl.setFixedHeight(reply_h)
+
+        show_vp = not self.voice_progress_wrap.isHidden()
+        vp_txt = self.voice_progress_lbl.text() if show_vp else ""
+        self.voice_progress_lbl.setFixedWidth(wrap_w)
+        vp_lbl_h = max(18, self.voice_progress_lbl.heightForWidth(wrap_w)) if vp_txt else 0
+        self.voice_progress_lbl.setFixedHeight(vp_lbl_h)
+
+        for container in (self.voice_progress_wrap, self.response_box, self.agent_card, self):
+            lay = container.layout()
+            if lay is not None:
+                lay.invalidate()
+                lay.activate()
+
+        if show_vp and self.voice_progress_wrap.layout() is not None:
+            vp_h = self.voice_progress_wrap.layout().sizeHint().height()
+            self.voice_progress_wrap.setFixedHeight(vp_h)
+        else:
+            self.voice_progress_wrap.setFixedHeight(0)
+
+        if self.response_box.layout() is not None:
+            self.response_box.layout().invalidate()
+            self.response_box.layout().activate()
+            self.response_box.setFixedHeight(self.response_box.layout().sizeHint().height())
+
+        if self._expanded:
+            if self.agent_card.layout() is not None:
+                self.agent_card.layout().invalidate()
+                self.agent_card.layout().activate()
+            card_h = self.agent_card.layout().sizeHint().height()
+            self.agent_card.setFixedSize(card_w, card_h)
+            self.setFixedSize(card_w + 16, card_h + 16)
+        else:
+            orb_sz = self.orb.sizeHint()
+            self.setFixedSize(orb_sz.width() + 16, orb_sz.height() + 16)
+
     def set_expanded(self, expanded: bool) -> None:
         self._expanded = bool(expanded)
+        self.orb.setVisible(not self._expanded)
         self.agent_card.setVisible(self._expanded)
-        self.adjustSize()
+        self._refit_card_height()
         self._clamp_to_screen()
         if self._expanded:
             self.command_input.setFocus(Qt.FocusReason.ShortcutFocusReason)
@@ -574,6 +757,8 @@ class FloatingFolderAgentWindow(QWidget):
 
     def set_reply_text(self, text: str) -> None:
         self.reply_lbl.setText(text)
+        self._refit_card_height()
+        self._clamp_to_screen()
 
     def set_voice_download_state(
         self,
@@ -583,12 +768,12 @@ class FloatingFolderAgentWindow(QWidget):
         show_restart: bool = False,
         show_mic_settings: bool = False,
     ) -> None:
-        """Show live macOS speech-pack download progress or permission helper inside agent card."""
+        """Show live macOS speech-pack download progress or permission helper cleanly."""
         self.voice_progress_wrap.setVisible(bool(visible))
         if visible:
-            self.voice_progress_lbl.setText(text or "Preparing macOS offline speech recognition…")
+            self.voice_progress_lbl.setText(text or "Preparing offline speech recognition…")
             if percent < 0:
-                self.voice_progress_bar.setRange(0, 0)  # indeterminate busy indicator
+                self.voice_progress_bar.setRange(0, 0)
                 self.voice_progress_bar.setVisible(True)
             elif percent == 0:
                 self.voice_progress_bar.setVisible(False)
@@ -598,7 +783,7 @@ class FloatingFolderAgentWindow(QWidget):
                 self.voice_progress_bar.setValue(max(0, min(100, int(percent))))
             self.voice_restart_btn.setVisible(bool(show_restart))
             self.mic_settings_btn.setVisible(bool(show_mic_settings))
-        self.adjustSize()
+        self._refit_card_height()
         self._clamp_to_screen()
 
     def _clear_wake_flash(self) -> None:

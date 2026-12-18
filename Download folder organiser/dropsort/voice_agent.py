@@ -6,8 +6,10 @@ import ctypes
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.request
@@ -189,10 +191,124 @@ def parse_agent_command_with_ai(raw_text: str, config: DropSortConfig, timeout: 
     return fast
 
 
+def get_macos_host_app_name() -> str:
+    """Identify the macOS app bundle responsible for Microphone TCC attribution."""
+    exe_lower = (sys.executable or "").lower()
+    if "dropsort.app/contents/" in exe_lower:
+        return "DropSort"
+    bundle_id = (os.environ.get("__CFBundleIdentifier") or "").strip()
+    term_prog = (os.environ.get("TERM_PROGRAM") or "").strip()
+    known = {
+        "com.dropsort.app": "DropSort",
+        "com.dropsort.speech": "DropSort Voice",
+        "com.google.antigravity-ide": "Antigravity IDE",
+        "com.microsoft.VSCode": "Visual Studio Code",
+        "com.microsoft.VSCodeInsiders": "Visual Studio Code",
+        "com.todesktop.230313mzl4w4u92": "Cursor",
+        "com.apple.Terminal": "Terminal",
+        "Apple_Terminal": "Terminal",
+        "com.googlecode.iterm2": "iTerm2",
+        "iTerm.app": "iTerm2",
+        "dev.warp.Warp-Stable": "Warp",
+        "WarpTerminal": "Warp",
+    }
+    if bundle_id in known:
+        return known[bundle_id]
+    if term_prog in known:
+        return known[term_prog]
+    if bundle_id.startswith("com.jetbrains."):
+        return "JetBrains IDE"
+    if term_prog:
+        return term_prog.replace(".app", "")
+    if bundle_id:
+        return bundle_id.rsplit(".", 1)[-1]
+    return "Terminal or Python"
+
+
+def get_microphone_permission_status() -> str:
+    """Return 'granted', 'denied', 'undetermined', or 'unknown' via Qt6 QMicrophonePermission."""
+    if os.environ.get("QT_QPA_PLATFORM") == "offscreen":
+        return "granted"
+    try:
+        from PySide6.QtCore import QMicrophonePermission, Qt
+        from PySide6.QtWidgets import QApplication
+
+        app = QApplication.instance()
+        if app is None:
+            return "unknown"
+        status = app.checkPermission(QMicrophonePermission())
+        if status == Qt.PermissionStatus.Granted:
+            return "granted"
+        if status == Qt.PermissionStatus.Denied:
+            return "denied"
+        if status == Qt.PermissionStatus.Undetermined:
+            return "undetermined"
+    except Exception:
+        pass
+    return "unknown"
+
+
+def request_microphone_permission(on_done=None) -> str:
+    """Ask macOS/Qt for Microphone permission if undetermined; returns current status string."""
+    status = get_microphone_permission_status()
+    if status != "undetermined":
+        return status
+    try:
+        from PySide6.QtCore import QMicrophonePermission
+        from PySide6.QtWidgets import QApplication
+
+        app = QApplication.instance()
+        if app is not None:
+            app.requestPermission(
+                QMicrophonePermission(),
+                lambda _perm: on_done() if callable(on_done) else None,
+            )
+    except Exception:
+        pass
+    return status
+
+
+_SPEECH_PROBE_STATE: Dict[str, float] = {"uaf_bytes": -1.0, "last_growth_ts": 0.0}
+
+
+def _find_macos_speech_helper_app() -> Optional[Path]:
+    """Locate the bundled DropSortSpeech.app universal SFSpeechRecognizer helper on macOS."""
+    candidates = [
+        Path(__file__).resolve().parent.parent / "DropSort.app" / "Contents" / "Helpers" / "DropSortSpeech.app",
+    ]
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass) / "DropSort.app" / "Contents" / "Helpers" / "DropSortSpeech.app")
+    for p in Path(sys.executable).resolve().parents:
+        if p.name == "Contents":
+            candidates.append(p / "Helpers" / "DropSortSpeech.app")
+    for cand in candidates:
+        exe = cand / "Contents" / "MacOS" / "DropSortSpeech"
+        if exe.exists() and os.access(exe, os.X_OK):
+            return cand
+    return None
+
+
 def inspect_macos_speech_pack_status() -> Dict[str, object]:
-    """Inspect whether macOS's offline ~390 MB Speech Recognition pack is downloaded, downloading, or pending."""
+    """Inspect whether macOS's offline Speech Recognition model is ready, downloading, or pending."""
     if sys.platform != "darwin" or os.environ.get("QT_QPA_PLATFORM") == "offscreen":
         return {"status": "ready", "downloaded_mb": 0.0, "expected_mb": 390.0, "percent": 100, "detail": "Ready"}
+
+    # Prefer modern Speech.framework UAF on-device model when DropSortSpeech.app helper is bundled
+    # so macOS Sequoia never re-prompts for the legacy 390 MB NSSpeechRecognizer pack.
+    uaf_dir = Path("/System/Library/AssetsV2/com_apple_MobileAsset_UAF_Speech_AutomaticSpeechRecognition")
+    if _find_macos_speech_helper_app() is not None and uaf_dir.exists():
+        try:
+            if any(uaf_dir.iterdir()):
+                return {
+                    "status": "ready",
+                    "downloaded_mb": 349.0,
+                    "expected_mb": 349.0,
+                    "percent": 100,
+                    "detail": "macOS on-device speech ready (DropSort Voice).",
+                }
+        except OSError:
+            pass
 
     recognizer_dirs = (
         Path("/System/Library/Speech/Recognizers"),
@@ -212,37 +328,45 @@ def inspect_macos_speech_pack_status() -> Dict[str, object]:
         except OSError:
             pass
 
-    # Check AssetsV2 speech folders / downloadDir activity while macOS fetches the pack silently
+    # Only report an active download when downloadDir/staging actually contain active transfers
+    # OR UAF speech bytes actively grew since the previous poll (avoid fake spinning on idle OS assets).
     uaf_dir = Path("/System/Library/AssetsV2/com_apple_MobileAsset_UAF_Speech_AutomaticSpeechRecognition")
     dl_dir = Path("/System/Library/AssetsV2/downloadDir")
     staging_dir = Path("/System/Library/AssetsV2/staging")
     dl_active = False
-    newest_mtime = 0.0
-    total_bytes = 0
+    dl_bytes = 0
 
-    for probe_dir in (dl_dir, staging_dir, uaf_dir):
+    for probe_dir in (dl_dir, staging_dir):
         try:
             if not probe_dir.exists():
                 continue
-            st = probe_dir.stat()
-            newest_mtime = max(newest_mtime, st.st_mtime)
-            if probe_dir == dl_dir and any(probe_dir.iterdir()):
+            entries = [e for e in probe_dir.iterdir() if not e.name.startswith(".")]
+            if entries:
                 dl_active = True
+                for e in entries:
+                    if e.is_file():
+                        dl_bytes += e.stat().st_size
         except OSError:
             pass
 
+    uaf_bytes = 0
     try:
         if uaf_dir.exists():
             for p in uaf_dir.rglob("*"):
                 if p.is_file():
-                    total_bytes += p.stat().st_size
-                    newest_mtime = max(newest_mtime, p.stat().st_mtime)
+                    uaf_bytes += p.stat().st_size
     except OSError:
         pass
 
-    mb = round(total_bytes / (1024.0 * 1024.0), 1)
-    recently_updated = newest_mtime > 0 and (time.time() - newest_mtime) < 180.0
-    if dl_active or (mb > 0 and mb < 360.0 and recently_updated):
+    now = time.time()
+    prev_uaf = _SPEECH_PROBE_STATE["uaf_bytes"]
+    if prev_uaf >= 0 and uaf_bytes > prev_uaf:
+        _SPEECH_PROBE_STATE["last_growth_ts"] = now
+    _SPEECH_PROBE_STATE["uaf_bytes"] = float(uaf_bytes)
+    actively_growing = dl_active and (dl_bytes > 0 or (now - _SPEECH_PROBE_STATE["last_growth_ts"]) < 45.0)
+    mb = round(dl_bytes / (1024.0 * 1024.0), 1) if dl_bytes > 0 else 0.0
+
+    if dl_active or actively_growing:
         pct = max(5, min(95, int((mb / 390.0) * 100))) if mb > 0 else -1
         detail = (
             f"macOS downloading offline speech pack in background… ({mb:.0f} / 390 MB)"
@@ -257,12 +381,28 @@ def inspect_macos_speech_pack_status() -> Dict[str, object]:
             "detail": detail,
         }
 
+    host_app = get_macos_host_app_name()
+    mic_perm = get_microphone_permission_status()
+    if mic_perm in ("denied", "undetermined"):
+        return {
+            "status": "permission_denied",
+            "downloaded_mb": 0.0,
+            "expected_mb": 390.0,
+            "percent": 0,
+            "detail": (
+                f"Microphone is off for {host_app} (macOS lists the host app running DropSort). "
+                f"Enable {host_app} in Mic Settings, then click Restart."
+            ),
+        }
+
     return {
-        "status": "downloading" if recently_updated else "pending",
-        "downloaded_mb": mb,
+        "status": "pending",
+        "downloaded_mb": 0.0,
         "expected_mb": 390.0,
-        "percent": -1,
-        "detail": "macOS downloads ~390 MB silently after clicking 'Download Now'; restart DropSort when finished.",
+        "percent": 0,
+        "detail": (
+            f"Allow {host_app} in Mic Settings and enable Dictation / offline Speech Recognition in macOS System Settings, then click Restart."
+        ),
     }
 
 
@@ -298,6 +438,10 @@ class VoiceCommandListener(QObject):
         self._mac_rec: Optional[int] = None
         self._mac_delegate: Optional[int] = None
         self._mac_cb_ref = None
+        self._mac_helper_pid: Optional[int] = None
+        self._mac_log_path: Optional[Path] = None
+        self._mac_gen: int = 0
+        self._mac_reader_thread: Optional[threading.Thread] = None
 
     @property
     def is_listening(self) -> bool:
@@ -346,9 +490,149 @@ class VoiceCommandListener(QObject):
             self._stop_windows()
         self.state_changed.emit(False, "Voice off")
 
-    # ---- macOS NSSpeechRecognizer (ctypes / AppKit, offline grammar) -----
+    @staticmethod
+    def _match_wake_phrase(transcript: str, phrases: Tuple[str, ...]) -> str:
+        clean = re.sub(r"[^\w\s]", " ", (transcript or "").lower()).strip()
+        clean = re.sub(r"\s+", " ", clean)
+        if not clean:
+            return ""
+        # Check longest specific phrases first (e.g. 'drop pause', 'drop resume')
+        best = ""
+        best_idx = -1
+        for p in sorted((ph.lower().strip() for ph in phrases if ph.strip()), key=len, reverse=True):
+            idx = clean.rfind(p)
+            if idx < 0:
+                continue
+            # Ensure word boundary matching around phrase
+            before_ok = idx == 0 or clean[idx - 1] == " "
+            end_i = idx + len(p)
+            after_ok = end_i == len(clean) or clean[end_i] == " "
+            if before_ok and after_ok:
+                if idx > best_idx or (idx == best_idx and len(p) > len(best)):
+                    best_idx = idx
+                    best = p
+        return best
+
+    # ---- macOS SFSpeechRecognizer helper app (DropSort Voice, zero legacy 390 MB prompt) -----
     def _start_macos(self, phrases: Tuple[str, ...]) -> Tuple[bool, str]:
+        helper_app = _find_macos_speech_helper_app()
+        if helper_app is not None:
+            return self._start_macos_speech_helper(helper_app, phrases)
+        return self._start_macos_legacy(phrases)
+
+    def _start_macos_speech_helper(self, helper_app: Path, phrases: Tuple[str, ...]) -> Tuple[bool, str]:
+        self._stop_macos()
+        self._mac_gen += 1
+        gen = self._mac_gen
+
+        fd, raw_path = tempfile.mkstemp(prefix="dropsort_speech_", suffix=".jsonl")
+        os.close(fd)
+        log_path = Path(raw_path)
+        self._mac_log_path = log_path
+
         try:
+            subprocess.Popen(
+                [
+                    "open",
+                    "-n",
+                    "-g",
+                    "-a",
+                    str(helper_app),
+                    "--args",
+                    "--out",
+                    str(log_path),
+                    "--parent-pid",
+                    str(os.getpid()),
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except Exception as exc:
+            self._stop_macos()
+            return False, f"Could not launch DropSort Voice helper ({exc})"
+
+        status_ready = threading.Event()
+        init_result: Dict[str, object] = {"ok": False, "detail": ""}
+
+        def _reader() -> None:
+            offset = 0
+            last_cmd = ""
+            last_cmd_ts = 0.0
+            while gen == self._mac_gen and log_path.exists():
+                try:
+                    with open(log_path, "r", encoding="utf-8", errors="ignore") as fh:
+                        fh.seek(offset)
+                        lines = fh.readlines()
+                        offset = fh.tell()
+                    for line in lines:
+                        line = line.strip()
+                        if not line:
+                            continue
+                        try:
+                            ev = json.loads(line)
+                        except Exception:
+                            continue
+                        etype = ev.get("type")
+                        if etype == "pid":
+                            try:
+                                self._mac_helper_pid = int(ev.get("pid") or 0) or None
+                            except Exception:
+                                pass
+                        elif etype == "status":
+                            st = str(ev.get("state") or "")
+                            det = str(ev.get("detail") or "")
+                            if st == "listening":
+                                init_result["ok"] = True
+                                init_result["detail"] = det or "Listening offline for 'drop …' commands"
+                                if status_ready.is_set() and gen == self._mac_gen:
+                                    self._running = True
+                                    self._last_detail = str(init_result["detail"])
+                                    self.state_changed.emit(True, self._last_detail)
+                                status_ready.set()
+                            elif st in ("denied", "error"):
+                                init_result["ok"] = False
+                                init_result["detail"] = det or (
+                                    "Enable DropSort Voice in System Settings → Privacy & Security → Microphone and Speech Recognition, then click Restart."
+                                )
+                                if status_ready.is_set() and gen == self._mac_gen:
+                                    self._running = False
+                                    self._last_detail = str(init_result["detail"])
+                                    self.state_changed.emit(False, self._last_detail)
+                                status_ready.set()
+                                return
+                        elif etype == "transcript" and self._running:
+                            matched = self._match_wake_phrase(str(ev.get("text") or ""), phrases)
+                            if matched:
+                                now = time.monotonic()
+                                if matched != last_cmd or (now - last_cmd_ts) >= 1.5:
+                                    last_cmd = matched
+                                    last_cmd_ts = now
+                                    self.command_heard.emit(matched)
+                except OSError:
+                    break
+                time.sleep(0.12)
+
+        t = threading.Thread(target=_reader, daemon=True)
+        self._mac_reader_thread = t
+        t.start()
+
+        status_ready.wait(timeout=2.2)
+        if status_ready.is_set():
+            if not bool(init_result["ok"]):
+                self._stop_macos()
+            return bool(init_result["ok"]), str(init_result["detail"])
+
+        # Permission dialog likely awaiting user confirmation in macOS TCC; reader thread stays live.
+        return (
+            False,
+            "Allow 'DropSort Voice' in the macOS Microphone & Speech permission prompt (or Mic Settings), then click Restart if needed.",
+        )
+
+    def _start_macos_legacy(self, phrases: Tuple[str, ...]) -> Tuple[bool, str]:
+        try:
+            host_app = get_macos_host_app_name()
+            mic_perm = request_microphone_permission()
+
             objc = ctypes.cdll.LoadLibrary("/usr/lib/libobjc.A.dylib")
             ctypes.cdll.LoadLibrary("/System/Library/Frameworks/AppKit.framework/AppKit")
 
@@ -376,11 +660,21 @@ class VoiceCommandListener(QObject):
             rec = _send(ctypes.c_void_p)(rec, objc.sel_registerName(b"init"))
             if not rec:
                 pack = inspect_macos_speech_pack_status()
+                if pack.get("status") == "downloading":
+                    return False, str(pack.get("detail") or "macOS is downloading the ~390 MB offline speech pack.")
+                if mic_perm in ("denied", "undetermined"):
+                    return (
+                        False,
+                        f"Enable Microphone for {host_app} in Privacy & Security → Microphone (macOS lists the host app running DropSort), then click Restart.",
+                    )
                 if pack.get("status") == "ready":
-                    return False, "Microphone or Speech permission blocked in macOS System Settings."
+                    return (
+                        False,
+                        f"Microphone or Speech permission blocked for {host_app} in macOS System Settings.",
+                    )
                 return (
                     False,
-                    "macOS needs the 390 MB Speech Recognition download or Microphone permission in System Settings.",
+                    f"Allow {host_app} in Mic Settings and enable Dictation / Speech Recognition in macOS System Settings (390 MB download), then click Restart.",
                 )
 
             arr = _send(ctypes.c_void_p)(arr_cls, objc.sel_registerName(b"array"))
@@ -436,6 +730,19 @@ class VoiceCommandListener(QObject):
             return False, f"macOS speech unavailable ({exc})"
 
     def _stop_macos(self) -> None:
+        self._mac_gen += 1
+        if self._mac_helper_pid:
+            try:
+                os.kill(self._mac_helper_pid, signal.SIGTERM)
+            except OSError:
+                pass
+            self._mac_helper_pid = None
+        if self._mac_log_path is not None:
+            try:
+                self._mac_log_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            self._mac_log_path = None
         if not self._mac_rec:
             return
         try:

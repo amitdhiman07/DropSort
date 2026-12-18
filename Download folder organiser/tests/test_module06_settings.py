@@ -1574,16 +1574,89 @@ def test_macos_speech_pack_download_progress_indicator(tmp_path: Path) -> None:
             assert "Disable Voice Agent" in win.tray_voice_act.text()
             win._on_voice_agent_setting_toggled(False)
 
-        # Failed mic init explains why Mic stays Off and exposes Mic Settings + Restart controls
-        assert ff.agent_card.width() >= 374
-        win.voice_listener._last_detail = "macOS needs the 390 MB Speech Recognition download or Microphone permission in System Settings."
-        with patch.object(win.voice_listener, "start", return_value=False):
+        # Failed mic init explains host-app attribution cleanly without an endless marquee or clipped UI
+        import sys
+        from dropsort.voice_agent import (
+            WAKE_PHRASES,
+            VoiceCommandListener,
+            _find_macos_speech_helper_app,
+            get_macos_host_app_name,
+        )
+
+        with patch.dict(os.environ, {"__CFBundleIdentifier": "com.google.antigravity-ide"}):
+            assert get_macos_host_app_name() == "Antigravity IDE"
+        with patch.dict(os.environ, {"__CFBundleIdentifier": "com.dropsort.app"}):
+            assert get_macos_host_app_name() == "DropSort"
+        with patch.dict(os.environ, {"__CFBundleIdentifier": "com.dropsort.speech"}):
+            assert get_macos_host_app_name() == "DropSort Voice"
+
+        assert VoiceCommandListener._match_wake_phrase("please drop pause right now", WAKE_PHRASES) == "drop pause"
+        assert VoiceCommandListener._match_wake_phrase("drop sort now", WAKE_PHRASES) == "drop sort now"
+        assert VoiceCommandListener._match_wake_phrase("completely unrelated words", WAKE_PHRASES) == ""
+
+        if sys.platform == "darwin":
+            import plistlib
+
+            helper_app = _find_macos_speech_helper_app()
+            assert helper_app is not None
+            helper_plist = plistlib.loads((helper_app / "Contents" / "Info.plist").read_bytes())
+            assert helper_plist.get("CFBundleDisplayName") == "DropSort Voice"
+            assert helper_plist.get("LSUIElement") is True
+            assert helper_plist.get("NSMicrophoneUsageDescription")
+            assert helper_plist.get("NSSpeechRecognitionUsageDescription")
+
+        ff.set_agent_state(watching=False, pending_count=25)
+        win.voice_listener._last_detail = (
+            "Microphone is off for Antigravity IDE (macOS lists the host app running DropSort). "
+            "Enable Antigravity IDE in Mic Settings, then click Restart."
+        )
+        with patch.object(win.voice_listener, "start", return_value=False), patch(
+            "dropsort.ui.main_window.inspect_macos_speech_pack_status",
+            return_value={
+                "status": "permission_denied",
+                "downloaded_mb": 0.0,
+                "expected_mb": 390.0,
+                "percent": 0,
+                "detail": win.voice_listener._last_detail,
+            },
+        ):
             win._start_voice_with_feedback(auto_expand_on_issue=True)
-            assert "Mic Off:" in ff.reply_lbl.text()
-            assert "390 MB" in ff.voice_progress_lbl.text()
+            app.processEvents()
+            assert "Mic Off" in ff.reply_lbl.text()
+            assert "Antigravity IDE" in ff.voice_progress_lbl.text()
+            assert ff.reply_lbl.text() != ff.voice_progress_lbl.text()
             assert not ff.mic_settings_btn.isHidden()
             assert not ff.voice_restart_btn.isHidden()
+            assert ff.voice_progress_bar.isHidden()
+            assert not win._voice_pack_timer.isActive()
             assert "Needs macOS mic" in win.voice_pack_status_lbl.text()
+            # Ensure header & response card do not clip labels or buttons horizontally/vertically
+            assert ff.agent_card.width() >= 450
+            assert ff.title_lbl.width() >= ff.title_lbl.sizeHint().width()
+            assert ff.status_pill.width() >= ff.status_pill.sizeHint().width()
+            assert ff.voice_progress_lbl.height() >= ff.voice_progress_lbl.heightForWidth(ff.voice_progress_lbl.width())
+            assert ff.voice_progress_wrap.geometry().bottom() <= ff.response_box.height()
+
+        # Repeated downloading polls must never ratchet card/response height upwards
+        ff.set_voice_download_state(
+            True,
+            "macOS downloading ~390 MB offline speech pack in background…",
+            percent=-1,
+            show_restart=True,
+            show_mic_settings=False,
+        )
+        base_card_h = ff.agent_card.height()
+        base_resp_h = ff.response_box.height()
+        for _ in range(4):
+            ff.set_voice_download_state(
+                True,
+                "macOS downloading ~390 MB offline speech pack in background…",
+                percent=-1,
+                show_restart=True,
+                show_mic_settings=False,
+            )
+            assert ff.agent_card.height() == base_card_h
+            assert ff.response_box.height() == base_resp_h
 
         win.voice_listener._running = False
         win._quitting = True

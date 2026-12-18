@@ -3814,31 +3814,44 @@ class DropSortMainWindow(QMainWindow):
         ok = self.voice_listener.start()
         pack = inspect_macos_speech_pack_status()
         if ok:
-            if pack["status"] != "ready":
+            if pack["status"] == "downloading":
                 self._apply_voice_pack_indicator(pack, auto_expand=auto_expand_on_issue)
                 self._voice_pack_timer.start()
+            elif pack["status"] != "ready":
+                self._apply_voice_pack_indicator(pack, auto_expand=False, show_ready_restart=False)
             else:
                 self._apply_voice_pack_indicator(pack, auto_expand=False, show_ready_restart=False)
                 self.floating_folder.set_reply_text("Voice Agent listening — say 'drop pause' or 'drop resume'.")
             return
 
-        detail = self.voice_listener.last_detail or "Microphone or OS Speech Recognition unavailable."
-        self.floating_folder.set_reply_text(f"Mic Off: {detail}")
+        detail = self.voice_listener.last_detail or str(pack.get("detail") or "Microphone or OS Speech Recognition unavailable.")
+        is_downloading = pack.get("status") == "downloading"
+        pct = int(pack.get("percent", -1)) if is_downloading else 0
+        self.floating_folder.set_reply_text("Mic Off — macOS voice setup needed.")
         self.floating_folder.set_voice_download_state(
             True,
             detail,
-            percent=int(pack.get("percent", -1)) if pack.get("status") != "ready" else 0,
+            percent=pct,
             show_restart=True,
             show_mic_settings=True,
         )
-        if pack.get("status") != "ready":
+        if is_downloading:
             self._voice_pack_timer.start()
+        else:
+            self._voice_pack_timer.stop()
         if hasattr(self, "voice_pack_status_lbl"):
-            self.voice_pack_status_lbl.setText("Needs macOS mic / speech setup")
-            self.voice_pack_bar.setVisible(False)
+            self.voice_pack_status_lbl.setText(
+                "Downloading ~390 MB speech pack…" if is_downloading else "Needs macOS mic / speech setup"
+            )
+            self.voice_pack_bar.setVisible(is_downloading)
+            if is_downloading:
+                self.voice_pack_bar.setRange(0, 0) if pct < 0 else (
+                    self.voice_pack_bar.setRange(0, 100),
+                    self.voice_pack_bar.setValue(pct),
+                )
             self.voice_pack_restart_btn.setVisible(True)
         if auto_expand_on_issue:
-            self.floating_folder.activate_expanded(f"Mic Off: {detail}")
+            self.floating_folder.activate_expanded("Mic Off — macOS voice setup needed.")
             self._show_toast(detail, tone="warning")
 
     def _on_voice_agent_setting_toggled(self, enabled: bool) -> None:
@@ -3868,13 +3881,17 @@ class DropSortMainWindow(QMainWindow):
         self._save_settings(toast_text="Voice wake commands updated")
 
     def _poll_voice_pack_status(self) -> None:
-        if self._quitting or not getattr(self.voice_listener, "is_listening", False):
+        if self._quitting or (
+            not getattr(self.voice_listener, "is_listening", False)
+            and not getattr(self.config, "voice_agent_enabled", False)
+        ):
             self._voice_pack_timer.stop()
             return
         pack = inspect_macos_speech_pack_status()
         self._apply_voice_pack_indicator(pack, auto_expand=False, show_ready_restart=True)
-        if pack["status"] == "ready":
+        if pack["status"] != "downloading":
             self._voice_pack_timer.stop()
+        if pack["status"] == "ready":
             # Re-arm recognizer once pack completes in case macOS picks it up cleanly
             self.voice_listener.stop()
             self.voice_listener.start()
@@ -3908,23 +3925,30 @@ class DropSortMainWindow(QMainWindow):
                     self.voice_pack_restart_btn.setVisible(False)
             return
 
+        is_downloading = status == "downloading"
         if auto_expand:
             self.floating_folder.activate_expanded(
                 "macOS is downloading the ~390 MB offline speech pack silently. Restart DropSort when done."
+                if is_downloading
+                else "Mic Off — macOS voice setup needed."
             )
         self.floating_folder.set_voice_download_state(
             True,
             detail,
-            percent=pct,
+            percent=pct if is_downloading else 0,
             show_restart=True,
+            show_mic_settings=not is_downloading,
         )
         if hasattr(self, "voice_pack_status_lbl"):
-            self.voice_pack_status_lbl.setText("Downloading ~390 MB speech pack…")
-            self.voice_pack_bar.setVisible(True)
-            self.voice_pack_bar.setRange(0, 0) if pct < 0 else (
-                self.voice_pack_bar.setRange(0, 100),
-                self.voice_pack_bar.setValue(pct),
+            self.voice_pack_status_lbl.setText(
+                "Downloading ~390 MB speech pack…" if is_downloading else "Needs macOS mic / speech setup"
             )
+            self.voice_pack_bar.setVisible(is_downloading)
+            if is_downloading:
+                self.voice_pack_bar.setRange(0, 0) if pct < 0 else (
+                    self.voice_pack_bar.setRange(0, 100),
+                    self.voice_pack_bar.setValue(pct),
+                )
             self.voice_pack_restart_btn.setVisible(True)
 
     def _relaunch_app(self) -> None:
@@ -3934,6 +3958,13 @@ class DropSortMainWindow(QMainWindow):
     def _on_voice_state_changed(self, active: bool, detail: str) -> None:
         if hasattr(self, "floating_folder"):
             self.floating_folder.set_agent_state(voice_active=active, voice_detail=detail)
+            if active:
+                self.floating_folder.set_voice_download_state(False)
+                self.floating_folder.set_reply_text("Voice Agent listening — say 'drop pause' or 'drop resume'.")
+                if hasattr(self, "voice_pack_status_lbl"):
+                    self.voice_pack_status_lbl.setText("Listening offline")
+                    self.voice_pack_bar.setVisible(False)
+                    self.voice_pack_restart_btn.setVisible(False)
 
     def _ai_reorganize_from_agent(self) -> None:
         target = Path(self.config.watch_dirs[0]).expanduser() if self.config.watch_dirs else None

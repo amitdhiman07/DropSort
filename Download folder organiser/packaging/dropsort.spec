@@ -77,5 +77,7 @@ if sys.platform == "darwin":
             "CFBundleDisplayName": "DropSort",
             "CFBundleShortVersionString": "0.1.0",
             "NSHighResolutionCapable": True,
+            "NSMicrophoneUsageDescription": "DropSort listens locally via your microphone for hands-free 'drop …' voice commands.",
+            "NSSpeechRecognitionUsageDescription": "DropSort uses on-device macOS Speech Recognition to process hands-free voice commands locally.",
         },
     )
