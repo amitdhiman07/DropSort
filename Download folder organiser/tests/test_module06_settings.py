@@ -1254,6 +1254,11 @@ def test_floating_folder_agent_and_voice_commands(tmp_path: Path) -> None:
     s1 = parse_agent_command("find stripe invoice", require_wake_word=False)
     assert s1.action == "search" and s1.query == "stripe invoice"
 
+    # Default config keeps both Floating Folder Agent and Voice Agent OFF until enabled in Settings
+    default_cfg = DropSortConfig()
+    assert default_cfg.floating_folder_enabled is False
+    assert default_cfg.voice_agent_enabled is False
+
     # Natural-language Ollama fallback when enabled
     dl = tmp_path / "Downloads"
     dl.mkdir()
@@ -1568,6 +1573,17 @@ def test_macos_speech_pack_download_progress_indicator(tmp_path: Path) -> None:
             assert win.sw_voice_agent_ai.isChecked()
             assert "Disable Voice Agent" in win.tray_voice_act.text()
             win._on_voice_agent_setting_toggled(False)
+
+        # Failed mic init explains why Mic stays Off and exposes Mic Settings + Restart controls
+        assert ff.agent_card.width() >= 374
+        win.voice_listener._last_detail = "macOS needs the 390 MB Speech Recognition download or Microphone permission in System Settings."
+        with patch.object(win.voice_listener, "start", return_value=False):
+            win._start_voice_with_feedback(auto_expand_on_issue=True)
+            assert "Mic Off:" in ff.reply_lbl.text()
+            assert "390 MB" in ff.voice_progress_lbl.text()
+            assert not ff.mic_settings_btn.isHidden()
+            assert not ff.voice_restart_btn.isHidden()
+            assert "Needs macOS mic" in win.voice_pack_status_lbl.text()
 
         win.voice_listener._running = False
         win._quitting = True

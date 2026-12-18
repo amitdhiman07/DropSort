@@ -300,6 +300,7 @@ class FloatingFolderAgentWindow(QWidget):
     ai_organize_requested = Signal()
     open_app_requested = Signal()
     restart_requested = Signal()
+    mic_settings_requested = Signal()
     position_changed = Signal(int, int)
 
     def __init__(self, palette: Palette, parent: Optional[QWidget] = None) -> None:
@@ -347,7 +348,7 @@ class FloatingFolderAgentWindow(QWidget):
 
         self.agent_card = QFrame(self)
         self.agent_card.setObjectName("FloatingAgentCard")
-        self.agent_card.setFixedWidth(332)
+        self.agent_card.setFixedWidth(374)
         _apply_dialog_card_shadow(self.agent_card, blur=26, y_offset=8, alpha=70)
         card_lay = QVBoxLayout(self.agent_card)
         card_lay.setContentsMargins(12, 10, 12, 12)
@@ -356,14 +357,16 @@ class FloatingFolderAgentWindow(QWidget):
         hdr = QHBoxLayout()
         hdr.setSpacing(6)
         self.title_lbl = QLabel("DropSort Agent")
-        self.title_lbl.setStyleSheet("font-size: 13px; font-weight: 700; background: transparent;")
+        self.title_lbl.setMinimumWidth(98)
         self.status_pill = QLabel("Active")
         self.status_pill.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.voice_btn = QPushButton("Mic Off")
+        self.voice_btn.setFixedHeight(24)
         self.voice_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.voice_btn.setToolTip("Toggle hands-free 'drop ...' voice commands")
         self.voice_btn.clicked.connect(lambda: self.voice_toggled.emit(not self._voice_active))
         self.open_btn = QPushButton("Open")
+        self.open_btn.setFixedHeight(24)
         self.open_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.open_btn.clicked.connect(self.open_app_requested.emit)
         self.collapse_btn = QPushButton("–")
@@ -413,7 +416,14 @@ class FloatingFolderAgentWindow(QWidget):
         self.voice_restart_btn.setToolTip("Restart DropSort once the macOS speech pack finishes downloading")
         self.voice_restart_btn.clicked.connect(self.restart_requested.emit)
         self.voice_restart_btn.setVisible(False)
+        self.mic_settings_btn = QPushButton("Mic Settings")
+        self.mic_settings_btn.setFixedHeight(22)
+        self.mic_settings_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.mic_settings_btn.setToolTip("Open system Microphone & Speech privacy settings")
+        self.mic_settings_btn.clicked.connect(self.mic_settings_requested.emit)
+        self.mic_settings_btn.setVisible(False)
         vp_top.addWidget(self.voice_progress_lbl, stretch=1)
+        vp_top.addWidget(self.mic_settings_btn)
         vp_top.addWidget(self.voice_restart_btn)
         self.voice_progress_bar = QProgressBar()
         self.voice_progress_bar.setFixedHeight(6)
@@ -491,11 +501,16 @@ class FloatingFolderAgentWindow(QWidget):
         )
         pill_css = (
             f"QPushButton {{ background-color: {btn_bg}; color: {palette.text_primary}; "
-            f"border: 1px solid {card_border}; border-radius: 13px; padding: 0px 8px; font-size: 11px; font-weight: 600; }}"
+            f"border: 1px solid {card_border}; border-radius: 12px; padding: 0px 9px; font-size: 11px; font-weight: 600; }}"
             f"QPushButton:hover {{ background-color: {btn_hover}; }}"
         )
-        for b in (self.open_btn, self.collapse_btn, self.voice_restart_btn, self.pause_resume_btn, self.organize_btn, self.undo_btn, self.ai_org_btn):
+        for b in (self.open_btn, self.collapse_btn, self.voice_restart_btn, self.mic_settings_btn, self.pause_resume_btn, self.organize_btn, self.undo_btn, self.ai_org_btn):
             b.setStyleSheet(pill_css)
+        self.collapse_btn.setStyleSheet(
+            f"QPushButton {{ background-color: {btn_bg}; color: {palette.text_primary}; "
+            f"border: 1px solid {card_border}; border-radius: 12px; padding: 0px; font-size: 12px; font-weight: 700; }}"
+            f"QPushButton:hover {{ background-color: {btn_hover}; }}"
+        )
         self._refresh_status_pills()
 
     def _refresh_status_pills(self) -> None:
@@ -519,7 +534,7 @@ class FloatingFolderAgentWindow(QWidget):
             self.voice_btn.setText("Mic On")
             self.voice_btn.setStyleSheet(
                 "QPushButton { background-color: #10B981; color: #FFFFFF; border: none; "
-                "border-radius: 12px; padding: 3px 9px; font-size: 11px; font-weight: 700; }"
+                "border-radius: 12px; padding: 0px 10px; font-size: 11px; font-weight: 700; }"
             )
         else:
             btn_bg = "#242C3D" if dark else "#EFF3F8"
@@ -527,7 +542,7 @@ class FloatingFolderAgentWindow(QWidget):
             self.voice_btn.setText("Mic Off")
             self.voice_btn.setStyleSheet(
                 f"QPushButton {{ background-color: {btn_bg}; color: {self._palette.text_secondary}; "
-                f"border: 1px solid {border}; border-radius: 12px; padding: 3px 9px; font-size: 11px; font-weight: 600; }}"
+                f"border: 1px solid {border}; border-radius: 12px; padding: 0px 10px; font-size: 11px; font-weight: 600; }}"
             )
         self.pause_resume_btn.setText("Resume" if not self._watching else "Pause")
 
@@ -566,17 +581,23 @@ class FloatingFolderAgentWindow(QWidget):
         text: str = "",
         percent: int = -1,
         show_restart: bool = False,
+        show_mic_settings: bool = False,
     ) -> None:
-        """Show live macOS speech-pack download progress (pulsing marquee or % bar + Restart action)."""
+        """Show live macOS speech-pack download progress or permission helper inside agent card."""
         self.voice_progress_wrap.setVisible(bool(visible))
         if visible:
             self.voice_progress_lbl.setText(text or "Preparing macOS offline speech recognition…")
             if percent < 0:
                 self.voice_progress_bar.setRange(0, 0)  # indeterminate busy indicator
+                self.voice_progress_bar.setVisible(True)
+            elif percent == 0:
+                self.voice_progress_bar.setVisible(False)
             else:
+                self.voice_progress_bar.setVisible(True)
                 self.voice_progress_bar.setRange(0, 100)
                 self.voice_progress_bar.setValue(max(0, min(100, int(percent))))
             self.voice_restart_btn.setVisible(bool(show_restart))
+            self.mic_settings_btn.setVisible(bool(show_mic_settings))
         self.adjustSize()
         self._clamp_to_screen()
 

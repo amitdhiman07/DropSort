@@ -266,6 +266,20 @@ def inspect_macos_speech_pack_status() -> Dict[str, object]:
     }
 
 
+def open_voice_privacy_settings() -> bool:
+    """Open macOS/Windows system Microphone / Speech privacy settings."""
+    try:
+        if sys.platform == "darwin":
+            subprocess.Popen(["open", "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"])
+            return True
+        if sys.platform == "win32":
+            subprocess.Popen(["cmd", "/c", "start", "", "ms-settings:privacy-microphone"])
+            return True
+    except Exception:
+        pass
+    return False
+
+
 class VoiceCommandListener(QObject):
     """Cross-platform offline OS-native wake-phrase recognizer ('drop pause', 'drop resume', ...).
 
@@ -278,6 +292,7 @@ class VoiceCommandListener(QObject):
     def __init__(self, parent: Optional[QObject] = None) -> None:
         super().__init__(parent)
         self._running = False
+        self._last_detail = ""
         self._win_proc: Optional[subprocess.Popen] = None
         self._win_thread: Optional[threading.Thread] = None
         self._mac_rec: Optional[int] = None
@@ -287,6 +302,10 @@ class VoiceCommandListener(QObject):
     @property
     def is_listening(self) -> bool:
         return self._running
+
+    @property
+    def last_detail(self) -> str:
+        return self._last_detail
 
     @staticmethod
     def is_supported_platform() -> Tuple[bool, str]:
@@ -315,6 +334,7 @@ class VoiceCommandListener(QObject):
             started, detail = False, desc
 
         self._running = started
+        self._last_detail = detail
         self.state_changed.emit(started, detail)
         return started
 
@@ -355,7 +375,13 @@ class VoiceCommandListener(QObject):
             rec = _send(ctypes.c_void_p)(rec_cls, objc.sel_registerName(b"alloc"))
             rec = _send(ctypes.c_void_p)(rec, objc.sel_registerName(b"init"))
             if not rec:
-                return False, "Microphone or Speech permission required in System Settings"
+                pack = inspect_macos_speech_pack_status()
+                if pack.get("status") == "ready":
+                    return False, "Microphone or Speech permission blocked in macOS System Settings."
+                return (
+                    False,
+                    "macOS needs the 390 MB Speech Recognition download or Microphone permission in System Settings.",
+                )
 
             arr = _send(ctypes.c_void_p)(arr_cls, objc.sel_registerName(b"array"))
             sel_str = objc.sel_registerName(b"stringWithUTF8String:")

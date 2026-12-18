@@ -256,8 +256,8 @@ def build_settings_page(win: DropSortMainWindow) -> QWidget:
     win.sw_minimize_tray = MaterialSwitch(getattr(win.config, "minimize_to_tray", True), win.palette)
     _add_row(0, sec0_rows, "Keep running when closed", "Closing the window keeps DropSort running in the menu bar or system tray.", win.sw_minimize_tray, "close tray minimize")
 
-    win.sw_floating_folder = MaterialSwitch(getattr(win.config, "floating_folder_enabled", True), win.palette)
-    _add_row(0, sec0_rows, "Floating Folder Agent", "Keep a draggable DropSort folder on your desktop for drop-to-sort and quick commands.", win.sw_floating_folder, "floating folder desktop agent drop")
+    win.sw_floating_folder = MaterialSwitch(getattr(win.config, "floating_folder_enabled", False), win.palette)
+    _add_row(0, sec0_rows, "Floating Folder Agent", "Show a draggable DropSort folder on your desktop for drop-to-sort and quick commands (off by default).", win.sw_floating_folder, "floating folder desktop agent drop enable disable")
 
     voice_ctrl = QWidget()
     vc_h = QHBoxLayout(voice_ctrl)

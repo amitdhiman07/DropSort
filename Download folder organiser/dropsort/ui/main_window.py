@@ -140,6 +140,7 @@ from dropsort.voice_agent import (
     AgentIntent,
     VoiceCommandListener,
     inspect_macos_speech_pack_status,
+    open_voice_privacy_settings,
     parse_agent_command,
     parse_agent_command_with_ai,
 )
@@ -314,6 +315,7 @@ class DropSortMainWindow(QMainWindow):
         self.floating_folder.ai_organize_requested.connect(self._ai_reorganize_from_agent)
         self.floating_folder.open_app_requested.connect(self._show_window)
         self.floating_folder.restart_requested.connect(self._relaunch_app)
+        self.floating_folder.mic_settings_requested.connect(open_voice_privacy_settings)
         self.floating_folder.position_changed.connect(self._on_floating_folder_moved)
         self.voice_listener = VoiceCommandListener(self)
         self.voice_listener.command_heard.connect(lambda txt: self.execute_agent_command(txt, from_voice=True))
@@ -341,10 +343,10 @@ class DropSortMainWindow(QMainWindow):
         self._setup_shortcuts()
         self._build_tray()
         self._apply_theme()
-        if getattr(self.config, "floating_folder_enabled", True) and os.environ.get("QT_QPA_PLATFORM") != "offscreen":
+        if getattr(self.config, "floating_folder_enabled", False) and os.environ.get("QT_QPA_PLATFORM") != "offscreen":
             self.floating_folder.show()
         if getattr(self.config, "voice_agent_enabled", False) and os.environ.get("QT_QPA_PLATFORM") != "offscreen":
-            self.voice_listener.start()
+            self._start_voice_with_feedback(auto_expand_on_issue=False)
         self._refresh_latest()
         self._history_dirty = True
 
@@ -1330,7 +1332,7 @@ class DropSortMainWindow(QMainWindow):
         menu.addAction(self.tray_watch_act)
 
         self.tray_floating_act = QAction(
-            "Hide Floating Folder" if getattr(self.config, "floating_folder_enabled", True) else "Show Floating Folder",
+            "Hide Floating Folder" if getattr(self.config, "floating_folder_enabled", False) else "Show Floating Folder",
             self,
         )
         self.tray_floating_act.triggered.connect(self._toggle_floating_folder_from_tray)
@@ -3786,7 +3788,7 @@ class DropSortMainWindow(QMainWindow):
         self.floating_folder.activate_expanded("Folder agent active — type or speak a command, or drop files here.")
 
     def _toggle_floating_folder_from_tray(self) -> None:
-        next_val = not bool(getattr(self.config, "floating_folder_enabled", True))
+        next_val = not bool(getattr(self.config, "floating_folder_enabled", False))
         self._on_floating_folder_setting_toggled(next_val)
         if hasattr(self, "sw_floating_folder"):
             self.sw_floating_folder.blockSignals(True)
@@ -3808,6 +3810,37 @@ class DropSortMainWindow(QMainWindow):
             self.tray_floating_act.setText("Hide Floating Folder" if enabled else "Show Floating Folder")
         self._save_settings(toast_text="Floating Folder Agent enabled" if enabled else "Floating Folder Agent hidden")
 
+    def _start_voice_with_feedback(self, auto_expand_on_issue: bool = True) -> None:
+        ok = self.voice_listener.start()
+        pack = inspect_macos_speech_pack_status()
+        if ok:
+            if pack["status"] != "ready":
+                self._apply_voice_pack_indicator(pack, auto_expand=auto_expand_on_issue)
+                self._voice_pack_timer.start()
+            else:
+                self._apply_voice_pack_indicator(pack, auto_expand=False, show_ready_restart=False)
+                self.floating_folder.set_reply_text("Voice Agent listening — say 'drop pause' or 'drop resume'.")
+            return
+
+        detail = self.voice_listener.last_detail or "Microphone or OS Speech Recognition unavailable."
+        self.floating_folder.set_reply_text(f"Mic Off: {detail}")
+        self.floating_folder.set_voice_download_state(
+            True,
+            detail,
+            percent=int(pack.get("percent", -1)) if pack.get("status") != "ready" else 0,
+            show_restart=True,
+            show_mic_settings=True,
+        )
+        if pack.get("status") != "ready":
+            self._voice_pack_timer.start()
+        if hasattr(self, "voice_pack_status_lbl"):
+            self.voice_pack_status_lbl.setText("Needs macOS mic / speech setup")
+            self.voice_pack_bar.setVisible(False)
+            self.voice_pack_restart_btn.setVisible(True)
+        if auto_expand_on_issue:
+            self.floating_folder.activate_expanded(f"Mic Off: {detail}")
+            self._show_toast(detail, tone="warning")
+
     def _on_voice_agent_setting_toggled(self, enabled: bool) -> None:
         self.config.voice_agent_enabled = bool(enabled)
         for sw_attr in ("sw_voice_agent", "sw_voice_agent_ai"):
@@ -3823,16 +3856,7 @@ class DropSortMainWindow(QMainWindow):
         if enabled:
             if not self.floating_folder.isVisible() and os.environ.get("QT_QPA_PLATFORM") != "offscreen":
                 self.floating_folder.show()
-            ok = self.voice_listener.start()
-            if ok:
-                pack = inspect_macos_speech_pack_status()
-                if pack["status"] != "ready":
-                    self._apply_voice_pack_indicator(pack, auto_expand=True)
-                    self._voice_pack_timer.start()
-                else:
-                    self._apply_voice_pack_indicator(pack, auto_expand=False)
-            else:
-                self._show_toast("Voice commands ready when macOS/Windows speech access is active", tone="warning")
+            self._start_voice_with_feedback(auto_expand_on_issue=True)
         else:
             self._voice_pack_timer.stop()
             self.voice_listener.stop()
@@ -5962,7 +5986,7 @@ class DropSortMainWindow(QMainWindow):
             ("sw_autostart", self.config.start_at_login),
             ("sw_launch_tray", self.config.launch_in_tray),
             ("sw_minimize_tray", self.config.minimize_to_tray),
-            ("sw_floating_folder", getattr(self.config, "floating_folder_enabled", True)),
+            ("sw_floating_folder", getattr(self.config, "floating_folder_enabled", False)),
             ("sw_voice_agent", getattr(self.config, "voice_agent_enabled", False)),
             ("sw_voice_agent_ai", getattr(self.config, "voice_agent_enabled", False)),
             ("sw_remember_geometry", self.config.remember_window_geometry),
