@@ -34,6 +34,165 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+LOCAL_MODEL_PRESETS: List[Tuple[str, str, str]] = [
+    ("qwen2.5:0.5b", "Qwen 2.5 Nano (0.5B · ~400 MB) — Low RAM / older laptops", "text"),
+    ("gemma3:1b", "Gemma 3 Lite (1B · ~815 MB) — Fast compact sorting", "text"),
+    ("qwen2.5:1.5b", "Qwen 2.5 Mini (1.5B · ~1.0 GB) — High JSON accuracy", "text"),
+    ("llama3.2:1b", "Llama 3.2 Lite (1B · ~1.3 GB) — Balanced 8 GB laptops", "text"),
+    ("llama3.2", "Llama 3.2 Standard (3B · ~2.0 GB) — Best 16 GB+ laptops", "text"),
+    ("moondream", "Moondream Vision (1.8B · ~1.7 GB) — Light image & screenshot AI", "vision"),
+    ("llama3.2-vision", "Llama 3.2 Vision (11B · ~7.9 GB) — Detailed vision (16 GB+)", "vision"),
+]
+
+
+def recommend_local_model_for_hardware() -> Tuple[str, Optional[float]]:
+    """Suggest the best local Ollama model tag based on detected system RAM."""
+    from dropsort.installer import _detect_ram_gb
+
+    ram = _detect_ram_gb()
+    if ram is None:
+        return "llama3.2:1b", None
+    if ram < 6.0:
+        return "qwen2.5:0.5b", ram
+    if ram < 14.0:
+        return "llama3.2:1b", ram
+    return "llama3.2", ram
+
+
+def pull_ollama_model_with_progress(
+    model: str,
+    ollama_url: str = "http://localhost:11434",
+    local_only_ai: bool = True,
+    authorized_endpoints: Optional[List[str]] = None,
+    progress_cb: Optional[Callable[[int, str], None]] = None,
+    is_interrupted: Optional[Callable[[], bool]] = None,
+) -> Tuple[bool, str]:
+    """Download/pull a local Ollama model with live 0..100% progress callbacks."""
+    tag = (model or "").strip()
+    if not tag or not re.match(r"^[A-Za-z0-9._:/-]+$", tag):
+        return False, "Enter a valid model name (for example: qwen2.5:0.5b or llama3.2:1b)."
+
+    probe_cfg = DropSortConfig(
+        ollama_url=ollama_url,
+        local_only_ai=local_only_ai,
+        authorized_remote_endpoints=list(authorized_endpoints or []),
+    )
+    allowed, reason = probe_cfg.is_ai_endpoint_allowed(ollama_url)
+    if not allowed:
+        return False, reason
+
+    base_url = (ollama_url or "http://localhost:11434").strip().rstrip("/")
+    if progress_cb:
+        progress_cb(2, f"Connecting to Ollama for '{tag}'…")
+
+    # Ensure local Ollama service is awake before pulling if running locally
+    try:
+        urllib.request.urlopen(urllib.request.Request(f"{base_url}/api/tags", method="GET"), timeout=2.0)
+    except Exception:
+        try:
+            from dropsort.installer import _Ansi, ensure_ollama_running, find_ollama_binary
+
+            if find_ollama_binary():
+                if progress_cb:
+                    progress_cb(4, "Starting local Ollama service…")
+                ensure_ollama_running(_Ansi(False), Path(tempfile.gettempdir()) / "dropsort_ollama.log")
+        except Exception:
+            pass
+
+    def _invalidate_cache() -> None:
+        try:
+            from dropsort.ai_sorter import _VISION_TAGS_CACHE
+
+            _VISION_TAGS_CACHE.clear()
+        except Exception:
+            pass
+
+    try:
+        payload = json.dumps({"name": tag, "stream": True}).encode("utf-8")
+        req = urllib.request.Request(
+            f"{base_url}/api/pull",
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        tick = 0
+        last_pct = 4
+        with urllib.request.urlopen(req, timeout=1800) as resp:
+            for raw_line in resp:
+                if is_interrupted and is_interrupted():
+                    return False, f"Cancelled downloading '{tag}'."
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line:
+                    continue
+                obj = json.loads(line)
+                if obj.get("error"):
+                    return False, str(obj["error"])
+                status = str(obj.get("status") or "Downloading…")
+                total = int(obj.get("total") or 0)
+                completed = int(obj.get("completed") or 0)
+                if total > 0:
+                    pct = max(last_pct, min(99, int((completed / total) * 100)))
+                    last_pct = pct
+                    mb_done = completed / (1024 * 1024)
+                    mb_tot = total / (1024 * 1024)
+                    detail = f"{status.capitalize()} {tag} • {mb_done:.0f} / {mb_tot:.0f} MB ({pct}%)"
+                elif status.lower() == "success":
+                    pct = 100
+                    detail = f"Installed '{tag}' locally!"
+                else:
+                    pct = min(92, max(last_pct, 6 + tick * 2))
+                    last_pct = pct
+                    detail = f"{tag}: {status}"
+                if progress_cb:
+                    progress_cb(pct, detail)
+                tick += 1
+        if progress_cb:
+            progress_cb(100, f"Installed '{tag}' locally!")
+        _invalidate_cache()
+        return True, f"Model '{tag}' installed and ready."
+    except Exception as http_exc:
+        # CLI fallback when HTTP streaming is unavailable
+        try:
+            from dropsort.installer import find_ollama_binary
+
+            exe = find_ollama_binary()
+            if not exe:
+                return False, f"Cannot reach Ollama at {base_url}: {http_exc}"
+            if progress_cb:
+                progress_cb(10, f"Pulling '{tag}' via Ollama CLI…")
+            sub_kwargs = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)} if sys.platform == "win32" else {}
+            proc = subprocess.Popen(
+                [exe, "pull", tag],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                **sub_kwargs,
+            )
+            last_lines: List[str] = []
+            assert proc.stdout is not None
+            for raw in proc.stdout:
+                if is_interrupted and is_interrupted():
+                    proc.terminate()
+                    return False, f"Cancelled downloading '{tag}'."
+                clean = raw.strip()
+                if not clean:
+                    continue
+                last_lines.append(clean)
+                m = re.search(r"(\d{1,3})%", clean)
+                pct = min(99, max(10, int(m.group(1)))) if m else 25
+                if progress_cb:
+                    progress_cb(pct, f"{tag}: {clean[-80:]}")
+            rc = proc.wait()
+            if rc == 0:
+                if progress_cb:
+                    progress_cb(100, f"Installed '{tag}' locally!")
+                _invalidate_cache()
+                return True, f"Model '{tag}' installed and ready."
+            return False, (last_lines[-1] if last_lines else f"Ollama exited with code {rc}")
+        except Exception as cli_exc:
+            return False, f"Failed installing '{tag}': {cli_exc}"
+
+
 def resolve_effective_theme(theme_name: str) -> str:
     """Resolve 'light', 'dark', or 'system' into concrete 'light' or 'dark'."""
     t = (theme_name or "light").strip().lower()

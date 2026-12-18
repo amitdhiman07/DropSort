@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QProgressBar,
     QPushButton,
     QVBoxLayout,
     QWidget,
@@ -298,6 +299,7 @@ class FloatingFolderAgentWindow(QWidget):
     undo_requested = Signal()
     ai_organize_requested = Signal()
     open_app_requested = Signal()
+    restart_requested = Signal()
     position_changed = Signal(int, int)
 
     def __init__(self, palette: Palette, parent: Optional[QWidget] = None) -> None:
@@ -396,6 +398,32 @@ class FloatingFolderAgentWindow(QWidget):
         self.reply_lbl.setWordWrap(True)
         card_lay.addWidget(self.reply_lbl)
 
+        self.voice_progress_wrap = QWidget()
+        vp_lay = QVBoxLayout(self.voice_progress_wrap)
+        vp_lay.setContentsMargins(0, 2, 0, 2)
+        vp_lay.setSpacing(4)
+        vp_top = QHBoxLayout()
+        vp_top.setContentsMargins(0, 0, 0, 0)
+        vp_top.setSpacing(6)
+        self.voice_progress_lbl = QLabel("")
+        self.voice_progress_lbl.setWordWrap(True)
+        self.voice_restart_btn = QPushButton("Restart")
+        self.voice_restart_btn.setFixedHeight(22)
+        self.voice_restart_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.voice_restart_btn.setToolTip("Restart DropSort once the macOS speech pack finishes downloading")
+        self.voice_restart_btn.clicked.connect(self.restart_requested.emit)
+        self.voice_restart_btn.setVisible(False)
+        vp_top.addWidget(self.voice_progress_lbl, stretch=1)
+        vp_top.addWidget(self.voice_restart_btn)
+        self.voice_progress_bar = QProgressBar()
+        self.voice_progress_bar.setFixedHeight(6)
+        self.voice_progress_bar.setTextVisible(False)
+        self.voice_progress_bar.setRange(0, 100)
+        vp_lay.addLayout(vp_top)
+        vp_lay.addWidget(self.voice_progress_bar)
+        self.voice_progress_wrap.setVisible(False)
+        card_lay.addWidget(self.voice_progress_wrap)
+
         quick_row = QHBoxLayout()
         quick_row.setSpacing(6)
         self.pause_resume_btn = QPushButton("Pause")
@@ -442,6 +470,13 @@ class FloatingFolderAgentWindow(QWidget):
         self.reply_lbl.setStyleSheet(
             f"color: {palette.text_secondary}; font-size: 11.5px; background: transparent; border: none;"
         )
+        self.voice_progress_lbl.setStyleSheet(
+            f"color: {palette.text_secondary}; font-size: 11px; background: transparent; border: none;"
+        )
+        self.voice_progress_bar.setStyleSheet(
+            "QProgressBar { background-color: rgba(148,163,184,0.22); border: none; border-radius: 3px; }"
+            "QProgressBar::chunk { background-color: #1680FB; border-radius: 3px; }"
+        )
         self.command_input.setStyleSheet(
             f"QLineEdit {{"
             f"  background-color: {inp_bg}; color: {palette.text_primary};"
@@ -459,7 +494,7 @@ class FloatingFolderAgentWindow(QWidget):
             f"border: 1px solid {card_border}; border-radius: 13px; padding: 0px 8px; font-size: 11px; font-weight: 600; }}"
             f"QPushButton:hover {{ background-color: {btn_hover}; }}"
         )
-        for b in (self.open_btn, self.collapse_btn, self.pause_resume_btn, self.organize_btn, self.undo_btn, self.ai_org_btn):
+        for b in (self.open_btn, self.collapse_btn, self.voice_restart_btn, self.pause_resume_btn, self.organize_btn, self.undo_btn, self.ai_org_btn):
             b.setStyleSheet(pill_css)
         self._refresh_status_pills()
 
@@ -524,6 +559,26 @@ class FloatingFolderAgentWindow(QWidget):
 
     def set_reply_text(self, text: str) -> None:
         self.reply_lbl.setText(text)
+
+    def set_voice_download_state(
+        self,
+        visible: bool,
+        text: str = "",
+        percent: int = -1,
+        show_restart: bool = False,
+    ) -> None:
+        """Show live macOS speech-pack download progress (pulsing marquee or % bar + Restart action)."""
+        self.voice_progress_wrap.setVisible(bool(visible))
+        if visible:
+            self.voice_progress_lbl.setText(text or "Preparing macOS offline speech recognition…")
+            if percent < 0:
+                self.voice_progress_bar.setRange(0, 0)  # indeterminate busy indicator
+            else:
+                self.voice_progress_bar.setRange(0, 100)
+                self.voice_progress_bar.setValue(max(0, min(100, int(percent))))
+            self.voice_restart_btn.setVisible(bool(show_restart))
+        self.adjustSize()
+        self._clamp_to_screen()
 
     def _clear_wake_flash(self) -> None:
         self._activated = False

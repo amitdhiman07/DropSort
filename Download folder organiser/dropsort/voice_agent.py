@@ -9,9 +9,11 @@ import re
 import subprocess
 import sys
 import threading
+import time
 import urllib.request
 from dataclasses import dataclass
-from typing import Callable, List, Optional, Tuple
+from pathlib import Path
+from typing import Callable, Dict, List, Optional, Tuple
 
 from PySide6.QtCore import QObject, Signal
 
@@ -185,6 +187,83 @@ def parse_agent_command_with_ai(raw_text: str, config: DropSortConfig, timeout: 
     except Exception:
         pass
     return fast
+
+
+def inspect_macos_speech_pack_status() -> Dict[str, object]:
+    """Inspect whether macOS's offline ~390 MB Speech Recognition pack is downloaded, downloading, or pending."""
+    if sys.platform != "darwin" or os.environ.get("QT_QPA_PLATFORM") == "offscreen":
+        return {"status": "ready", "downloaded_mb": 0.0, "expected_mb": 390.0, "percent": 100, "detail": "Ready"}
+
+    recognizer_dirs = (
+        Path("/System/Library/Speech/Recognizers"),
+        Path("/Library/Speech/Recognizers"),
+        Path.home() / "Library" / "Speech" / "Recognizers",
+    )
+    for rdir in recognizer_dirs:
+        try:
+            if rdir.exists() and any(rdir.iterdir()):
+                return {
+                    "status": "ready",
+                    "downloaded_mb": 390.0,
+                    "expected_mb": 390.0,
+                    "percent": 100,
+                    "detail": "macOS offline speech pack ready.",
+                }
+        except OSError:
+            pass
+
+    # Check AssetsV2 speech folders / downloadDir activity while macOS fetches the pack silently
+    uaf_dir = Path("/System/Library/AssetsV2/com_apple_MobileAsset_UAF_Speech_AutomaticSpeechRecognition")
+    dl_dir = Path("/System/Library/AssetsV2/downloadDir")
+    staging_dir = Path("/System/Library/AssetsV2/staging")
+    dl_active = False
+    newest_mtime = 0.0
+    total_bytes = 0
+
+    for probe_dir in (dl_dir, staging_dir, uaf_dir):
+        try:
+            if not probe_dir.exists():
+                continue
+            st = probe_dir.stat()
+            newest_mtime = max(newest_mtime, st.st_mtime)
+            if probe_dir == dl_dir and any(probe_dir.iterdir()):
+                dl_active = True
+        except OSError:
+            pass
+
+    try:
+        if uaf_dir.exists():
+            for p in uaf_dir.rglob("*"):
+                if p.is_file():
+                    total_bytes += p.stat().st_size
+                    newest_mtime = max(newest_mtime, p.stat().st_mtime)
+    except OSError:
+        pass
+
+    mb = round(total_bytes / (1024.0 * 1024.0), 1)
+    recently_updated = newest_mtime > 0 and (time.time() - newest_mtime) < 180.0
+    if dl_active or (mb > 0 and mb < 360.0 and recently_updated):
+        pct = max(5, min(95, int((mb / 390.0) * 100))) if mb > 0 else -1
+        detail = (
+            f"macOS downloading offline speech pack in background… ({mb:.0f} / 390 MB)"
+            if mb > 0
+            else "macOS downloading ~390 MB offline speech pack in background…"
+        )
+        return {
+            "status": "downloading",
+            "downloaded_mb": mb,
+            "expected_mb": 390.0,
+            "percent": pct,
+            "detail": detail,
+        }
+
+    return {
+        "status": "downloading" if recently_updated else "pending",
+        "downloaded_mb": mb,
+        "expected_mb": 390.0,
+        "percent": -1,
+        "detail": "macOS downloads ~390 MB silently after clicking 'Download Now'; restart DropSort when finished.",
+    }
 
 
 class VoiceCommandListener(QObject):

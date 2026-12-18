@@ -1365,3 +1365,212 @@ def test_floating_folder_agent_and_voice_commands(tmp_path: Path) -> None:
         win.close()
         app.processEvents()
     store.close()
+
+
+def test_settings_local_lightweight_model_installer_and_progress(tmp_path: Path) -> None:
+    """Verify low-RAM model recommendations, streaming pull progress, and Settings activation UI."""
+    os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    import json
+    from PySide6.QtWidgets import QApplication
+
+    from dropsort.settings_service import (
+        pull_ollama_model_with_progress,
+        recommend_local_model_for_hardware,
+    )
+    from dropsort.ui.main_window import DropSortMainWindow
+
+    with patch("dropsort.installer._detect_ram_gb", return_value=4.0):
+        m4, _ = recommend_local_model_for_hardware()
+        assert m4 == "qwen2.5:0.5b"
+    with patch("dropsort.installer._detect_ram_gb", return_value=8.0):
+        m8, _ = recommend_local_model_for_hardware()
+        assert m8 == "llama3.2:1b"
+    with patch("dropsort.installer._detect_ram_gb", return_value=16.0):
+        m16, _ = recommend_local_model_for_hardware()
+        assert m16 == "llama3.2"
+
+    # Security checks
+    bad_ok, bad_msg = pull_ollama_model_with_progress("bad model; rm -rf /")
+    assert bad_ok is False and "valid model name" in bad_msg
+    rem_ok, rem_msg = pull_ollama_model_with_progress(
+        "qwen2.5:0.5b", ollama_url="https://remote.example.com", local_only_ai=True
+    )
+    assert rem_ok is False and "Blocked remote AI endpoint" in rem_msg
+
+    # Streaming NDJSON /api/pull reports accurate MB & % progress
+    class _StreamResp:
+        def __init__(self, lines):
+            self._lines = [ln.encode("utf-8") for ln in lines]
+
+        def __iter__(self):
+            return iter(self._lines)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    ndjson_lines = [
+        json.dumps({"status": "pulling manifest"}) + "\n",
+        json.dumps({"status": "downloading", "completed": 200 * 1024 * 1024, "total": 400 * 1024 * 1024}) + "\n",
+        json.dumps({"status": "success"}) + "\n",
+    ]
+    seen_progress: list[tuple[int, str]] = []
+
+    def fake_urlopen(req, timeout=2.0):
+        if req.full_url.endswith("/api/tags"):
+            return _StreamResp(['{"models":[]}'])
+        return _StreamResp(ndjson_lines)
+
+    with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+        ok_pull, pull_msg = pull_ollama_model_with_progress(
+            "qwen2.5:0.5b",
+            progress_cb=lambda pct, txt: seen_progress.append((pct, txt)),
+        )
+    assert ok_pull is True and "qwen2.5:0.5b" in pull_msg
+    assert any(pct == 50 and "200 / 400 MB" in txt for pct, txt in seen_progress)
+    assert seen_progress[-1][0] == 100
+
+    # Settings UI: presets, custom tag visibility, progress bar updates, and auto-activation
+    app = QApplication.instance() or QApplication([])
+    dl = tmp_path / "Downloads"
+    dl.mkdir()
+    cfg = DropSortConfig(
+        watch_dirs=[str(dl)],
+        onboarding_completed=True,
+        privacy_consent_accepted=True,
+        auto_watch=False,
+        start_at_login=False,
+        auto_check_updates=False,
+        use_ollama_fallback=False,
+    )
+    store = HistoryStore(tmp_path / "pull_ui.db")
+    cfg_path = tmp_path / "pull_cfg.json"
+    with patch.object(DropSortConfig, "load", return_value=cfg), patch.object(
+        DropSortConfig, "save", lambda self, path=None: (path or cfg_path).write_text("{}", encoding="utf-8")
+    ):
+        win = DropSortMainWindow(config=cfg, store=store, start_in_tray=False)
+        win._switch_page(5)
+        win._switch_settings_section(4)
+        assert win.ai_install_model_combo.findData("qwen2.5:0.5b") >= 0
+        c_idx = win.ai_install_model_combo.findData("__custom__")
+        win.ai_install_model_combo.setCurrentIndex(c_idx)
+        win._on_install_model_choice_changed()
+        assert not win.ai_custom_model_input.isHidden()
+
+        win._on_ollama_pull_progress(45, "Downloading qwen2.5:0.5b • 180 / 400 MB (45%)")
+        assert not win.ai_pull_progress_wrap.isHidden()
+        assert win.ai_pull_progress_bar.value() == 45
+        assert "180 / 400 MB" in win.ai_pull_status_lbl.text()
+
+        win._on_ollama_pull_finished(True, "qwen2.5:0.5b", "Ready")
+        assert cfg.ollama_model == "qwen2.5:0.5b"
+        assert cfg.use_ollama_fallback is True
+        assert win.ollama_model_input.text() == "qwen2.5:0.5b"
+        assert win.ai_pull_progress_bar.value() == 100
+
+        # Installing a vision model configures ai_vision_model automatically
+        win._on_ollama_pull_finished(True, "moondream", "Ready")
+        assert cfg.ai_vision_model == "moondream"
+        assert win.ai_vision_model_input.text() == "moondream"
+
+        win._quitting = True
+        win.close()
+        app.processEvents()
+    store.close()
+
+
+def test_macos_speech_pack_download_progress_indicator(tmp_path: Path) -> None:
+    """Verify live macOS speech pack progress indicator & Restart action inside Floating Folder & Settings."""
+    os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    from PySide6.QtWidgets import QApplication
+
+    from dropsort.ui.main_window import DropSortMainWindow
+    from dropsort.voice_agent import inspect_macos_speech_pack_status
+
+    app = QApplication.instance() or QApplication([])
+    dl = tmp_path / "Downloads"
+    dl.mkdir()
+    cfg = DropSortConfig(
+        watch_dirs=[str(dl)],
+        onboarding_completed=True,
+        privacy_consent_accepted=True,
+        auto_watch=False,
+        start_at_login=False,
+        auto_check_updates=False,
+    )
+    store = HistoryStore(tmp_path / "voice_pack.db")
+    cfg_path = tmp_path / "vp_cfg.json"
+
+    ready_info = inspect_macos_speech_pack_status()
+    assert ready_info["status"] == "ready"
+
+    with patch.object(DropSortConfig, "load", return_value=cfg), patch.object(
+        DropSortConfig, "save", lambda self, path=None: (path or cfg_path).write_text("{}", encoding="utf-8")
+    ):
+        win = DropSortMainWindow(config=cfg, store=store, start_in_tray=False)
+        ff = win.floating_folder
+
+        # Simulate active macOS ~390 MB background speech download
+        with patch.object(win.voice_listener, "start", return_value=True), patch(
+            "dropsort.ui.main_window.inspect_macos_speech_pack_status",
+            return_value={
+                "status": "downloading",
+                "downloaded_mb": 195.0,
+                "expected_mb": 390.0,
+                "percent": 50,
+                "detail": "macOS downloading offline speech pack in background… (195 / 390 MB)",
+            },
+        ):
+            win._on_voice_agent_setting_toggled(True)
+            assert ff.is_expanded()
+            assert not ff.voice_progress_wrap.isHidden()
+            assert ff.voice_progress_bar.maximum() == 100
+            assert ff.voice_progress_bar.value() == 50
+            assert not ff.voice_restart_btn.isHidden()
+            assert "Downloading" in win.voice_pack_status_lbl.text()
+            assert not win.voice_pack_bar.isHidden()
+
+        # Indeterminate marquee when downloadDir size isn't readable yet (percent=-1)
+        win._apply_voice_pack_indicator(
+            {"status": "downloading", "percent": -1, "detail": "macOS downloading ~390 MB…"},
+            auto_expand=False,
+        )
+        assert ff.voice_progress_bar.maximum() == 0
+        assert win.voice_pack_bar.maximum() == 0
+
+        # Transition to ready on poll stops timer and offers 1-click Restart
+        with patch.object(win.voice_listener, "start", return_value=True), patch.object(
+            win.voice_listener, "stop"
+        ), patch(
+            "dropsort.ui.main_window.inspect_macos_speech_pack_status",
+            return_value={"status": "ready", "percent": 100, "detail": "Ready"},
+        ):
+            win.voice_listener._running = True
+            win._poll_voice_pack_status()
+            assert ff.voice_progress_bar.value() == 100
+            assert "ready" in ff.voice_progress_lbl.text().lower()
+            assert not ff.voice_restart_btn.isHidden()
+            assert not win._voice_pack_timer.isActive()
+
+        # Disabling Voice Agent syncs General, AI & Text Recognition, and Tray toggles cleanly
+        win._on_voice_agent_setting_toggled(False)
+        assert cfg.voice_agent_enabled is False
+        assert not win.sw_voice_agent.isChecked()
+        assert not win.sw_voice_agent_ai.isChecked()
+        assert "Enable Voice Agent" in win.tray_voice_act.text()
+
+        with patch.object(win.voice_listener, "start", return_value=True):
+            win._on_voice_agent_setting_toggled(True)
+            assert cfg.voice_agent_enabled is True
+            assert win.sw_voice_agent.isChecked()
+            assert win.sw_voice_agent_ai.isChecked()
+            assert "Disable Voice Agent" in win.tray_voice_act.text()
+            win._on_voice_agent_setting_toggled(False)
+
+        win.voice_listener._running = False
+        win._quitting = True
+        win.close()
+        app.processEvents()
+    store.close()

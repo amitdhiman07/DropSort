@@ -315,3 +315,36 @@ class AIRuleGeneratorWorker(QThread):
             existing_folders=self.existing_folders,
         )
         self.finished_rule.emit(rule, err)
+
+
+class OllamaModelPullWorker(QThread):
+    """Downloads/pulls a local Ollama model in the background with live progress."""
+
+    progress = Signal(int, str)
+    finished_pull = Signal(bool, str, str)
+
+    def __init__(
+        self,
+        model: str,
+        ollama_url: str,
+        local_only_ai: bool = True,
+        authorized_endpoints: Optional[List[str]] = None,
+    ) -> None:
+        super().__init__()
+        self.model = (model or "").strip()
+        self.ollama_url = ollama_url
+        self.local_only_ai = bool(local_only_ai)
+        self.authorized_endpoints = list(authorized_endpoints or [])
+
+    def run(self) -> None:
+        from dropsort.settings_service import pull_ollama_model_with_progress
+
+        ok, msg = pull_ollama_model_with_progress(
+            self.model,
+            ollama_url=self.ollama_url,
+            local_only_ai=self.local_only_ai,
+            authorized_endpoints=self.authorized_endpoints,
+            progress_cb=lambda pct, txt: self.progress.emit(int(pct), str(txt)),
+            is_interrupted=self.isInterruptionRequested,
+        )
+        self.finished_pull.emit(ok, self.model, msg)

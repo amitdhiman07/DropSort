@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QProgressBar,
     QPushButton,
     QScrollArea,
     QStackedWidget,
@@ -19,6 +20,7 @@ from PySide6.QtWidgets import (
 
 from dropsort import __app_name__, __creators__, __version__
 from dropsort.extension_registry import get_extension_registry
+from dropsort.settings_service import LOCAL_MODEL_PRESETS, recommend_local_model_for_hardware
 from dropsort.ui.avatars import AVATAR_SPECS, render_cartoon_avatar_icon
 from dropsort.ui.shortcuts import SHORTCUT_DESCRIPTIONS, shortcut_label, shortcuts_summary
 from dropsort.ui.widgets import CollapsiblePanel, HintBadgeButton, MaterialSwitch, ModePresetCard, SettingRow
@@ -257,8 +259,27 @@ def build_settings_page(win: DropSortMainWindow) -> QWidget:
     win.sw_floating_folder = MaterialSwitch(getattr(win.config, "floating_folder_enabled", True), win.palette)
     _add_row(0, sec0_rows, "Floating Folder Agent", "Keep a draggable DropSort folder on your desktop for drop-to-sort and quick commands.", win.sw_floating_folder, "floating folder desktop agent drop")
 
+    voice_ctrl = QWidget()
+    vc_h = QHBoxLayout(voice_ctrl)
+    vc_h.setContentsMargins(0, 0, 0, 0)
+    vc_h.setSpacing(8)
+    win.voice_pack_status_lbl = QLabel("")
+    win.voice_pack_status_lbl.setObjectName("SettingDesc")
+    win.voice_pack_bar = QProgressBar()
+    win.voice_pack_bar.setFixedSize(76, 6)
+    win.voice_pack_bar.setTextVisible(False)
+    win.voice_pack_bar.setVisible(False)
+    win.voice_pack_restart_btn = QPushButton("Restart")
+    win.voice_pack_restart_btn.setObjectName("OutlinedBtn")
+    win.voice_pack_restart_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+    win.voice_pack_restart_btn.setVisible(False)
+    win.voice_pack_restart_btn.clicked.connect(win._relaunch_app)
     win.sw_voice_agent = MaterialSwitch(getattr(win.config, "voice_agent_enabled", False), win.palette)
-    _add_row(0, sec0_rows, "Voice wake commands ('drop …')", "Listen locally on macOS or Windows for 'drop pause', 'drop resume', and 'drop organize'.", win.sw_voice_agent, "voice speech wake drop mic")
+    vc_h.addWidget(win.voice_pack_status_lbl)
+    vc_h.addWidget(win.voice_pack_bar)
+    vc_h.addWidget(win.voice_pack_restart_btn)
+    vc_h.addWidget(win.sw_voice_agent)
+    _add_row(0, sec0_rows, "Enable Voice Agent ('drop …')", "Turn on or off offline 'drop pause', 'drop resume', and 'drop organize' voice commands.", voice_ctrl, "voice agent speech wake drop mic enable disable")
 
     win.sw_remember_geometry = MaterialSwitch(getattr(win.config, "remember_window_geometry", True), win.palette)
     _add_row(0, sec0_rows, "Remember window size", "Reopen DropSort at the size you last used.", win.sw_remember_geometry, "window size geometry")
@@ -523,8 +544,11 @@ def build_settings_page(win: DropSortMainWindow) -> QWidget:
     # =========================================================================
     ai_status_sheet = QFrame()
     ai_status_sheet.setObjectName("SurfaceSheet")
-    ass_lay = QHBoxLayout(ai_status_sheet)
-    ass_lay.setContentsMargins(16, 12, 16, 12)
+    ass_outer = QVBoxLayout(ai_status_sheet)
+    ass_outer.setContentsMargins(16, 12, 16, 12)
+    ass_outer.setSpacing(8)
+    ass_lay = QHBoxLayout()
+    ass_lay.setContentsMargins(0, 0, 0, 0)
     ass_lay.setSpacing(10)
     win.ai_ocr_live_status_lbl = QLabel("Checking local AI and text reader…")
     win.ai_ocr_live_status_lbl.setWordWrap(True)
@@ -541,6 +565,23 @@ def build_settings_page(win: DropSortMainWindow) -> QWidget:
     ai_probe_btn.setObjectName("OutlinedBtn")
     ai_probe_btn.clicked.connect(win._refresh_ai_ocr_readiness)
     ass_lay.addWidget(ai_probe_btn)
+    ass_outer.addLayout(ass_lay)
+
+    win.ai_pull_progress_wrap = QWidget()
+    pull_lay = QVBoxLayout(win.ai_pull_progress_wrap)
+    pull_lay.setContentsMargins(0, 2, 0, 0)
+    pull_lay.setSpacing(4)
+    win.ai_pull_status_lbl = QLabel("")
+    win.ai_pull_status_lbl.setObjectName("SettingDesc")
+    win.ai_pull_progress_bar = QProgressBar()
+    win.ai_pull_progress_bar.setRange(0, 100)
+    win.ai_pull_progress_bar.setValue(0)
+    win.ai_pull_progress_bar.setFixedHeight(8)
+    win.ai_pull_progress_bar.setTextVisible(False)
+    pull_lay.addWidget(win.ai_pull_status_lbl)
+    pull_lay.addWidget(win.ai_pull_progress_bar)
+    win.ai_pull_progress_wrap.setVisible(False)
+    ass_outer.addWidget(win.ai_pull_progress_wrap)
 
     sec4_rows: List[SettingRow] = []
     sec4_adv_rows: List[SettingRow] = []
@@ -556,11 +597,57 @@ def build_settings_page(win: DropSortMainWindow) -> QWidget:
     win.sw_ai_rename = MaterialSwitch(win.config.ai_smart_rename, win.palette)
     _add_row(4, sec4_rows, "AI file renaming", "Suggest clean, dated filenames for messy downloads.", win.sw_ai_rename, "ai rename")
 
+    rec_tag, ram_gb = recommend_local_model_for_hardware()
+    rec_note = f"Recommended for this PC ({ram_gb:.0f} GB RAM): {rec_tag}." if ram_gb else f"Recommended lighter model: {rec_tag}."
+    inst_ctrl = QWidget()
+    inst_h = QHBoxLayout(inst_ctrl)
+    inst_h.setContentsMargins(0, 0, 0, 0)
+    inst_h.setSpacing(8)
+    win.ai_install_model_combo = win._make_combo()
+    win.ai_install_model_combo.setFixedWidth(258)
+    for m_tag, m_label, _m_kind in LOCAL_MODEL_PRESETS:
+        win.ai_install_model_combo.addItem(m_label, m_tag)
+    win.ai_install_model_combo.addItem("Custom Ollama model tag…", "__custom__")
+    rec_idx = win.ai_install_model_combo.findData(rec_tag)
+    if rec_idx >= 0:
+        win.ai_install_model_combo.setCurrentIndex(rec_idx)
+    win.ai_custom_model_input = QLineEdit()
+    win.ai_custom_model_input.setFixedSize(136, 32)
+    win.ai_custom_model_input.setPlaceholderText("e.g. phi3:mini")
+    win.ai_custom_model_input.setVisible(False)
+    win.ai_install_model_btn = QPushButton("Install & Use")
+    win.ai_install_model_btn.setObjectName("PrimaryBtn")
+    win.ai_install_model_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+    win.ai_install_model_combo.activated.connect(lambda _i: win._on_install_model_choice_changed())
+    win.ai_install_model_btn.clicked.connect(win._start_install_local_model)
+    inst_h.addWidget(win.ai_install_model_combo)
+    inst_h.addWidget(win.ai_custom_model_input)
+    inst_h.addWidget(win.ai_install_model_btn)
+    _add_row(
+        4,
+        sec4_rows,
+        "Install lighter or custom AI model",
+        f"Download smaller models locally for low-RAM laptops, with live progress. {rec_note}",
+        inst_ctrl,
+        "install download model light lite ram qwen llama gemma moondream progress",
+    )
+
     ai_reorg_btn = QPushButton("Choose folder…")
     ai_reorg_btn.setObjectName("OutlinedBtn")
     ai_reorg_btn.setCursor(Qt.CursorShape.PointingHandCursor)
     ai_reorg_btn.clicked.connect(win._ai_reorganize_folder_dialog)
-    _add_row(4, sec4_rows, "Reorganize a folder", "Preview an AI-organized folder structure before moving files.", ai_reorg_btn, "reorganize folder", is_last=True)
+    _add_row(4, sec4_rows, "Reorganize a folder", "Preview an AI-organized folder structure before moving files.", ai_reorg_btn, "reorganize folder")
+
+    win.sw_voice_agent_ai = MaterialSwitch(getattr(win.config, "voice_agent_enabled", False), win.palette)
+    _add_row(
+        4,
+        sec4_rows,
+        "Enable Voice Agent ('drop …')",
+        "Enable or disable hands-free voice wake commands on the Floating Folder Agent.",
+        win.sw_voice_agent_ai,
+        "voice agent speech wake drop mic enable disable",
+        is_last=True,
+    )
 
     ocr_cfg_ctrl = QWidget()
     oc_h = QHBoxLayout(ocr_cfg_ctrl)
@@ -641,7 +728,7 @@ def build_settings_page(win: DropSortMainWindow) -> QWidget:
     win._settings_collapsible_map.setdefault(4, []).append(
         (sec4_adv_panel, win._settings_section_rows[4][-len(sec4_adv_rows):])
     )
-    win._switches.extend([win.sw_ocr, win.sw_ollama, win.sw_ai_nesting, win.sw_ai_rename, win.sw_ai_vision])
+    win._switches.extend([win.sw_ocr, win.sw_ollama, win.sw_ai_nesting, win.sw_ai_rename, win.sw_ai_vision, win.sw_voice_agent_ai])
     win.settings_stack.addWidget(
         _build_section_scroll(sec4_rows, [ai_status_sheet], advanced_rows=sec4_adv_rows, advanced_panel=sec4_adv_panel)
     )
@@ -1060,6 +1147,7 @@ def build_settings_page(win: DropSortMainWindow) -> QWidget:
     win.sw_auto_watch.toggled.connect(lambda _v: win._save_settings(toast_text="Automatic sorting updated"))
     win.sw_floating_folder.toggled.connect(lambda v: win._on_floating_folder_setting_toggled(v))
     win.sw_voice_agent.toggled.connect(lambda v: win._on_voice_agent_setting_toggled(v))
+    win.sw_voice_agent_ai.toggled.connect(lambda v: win._on_voice_agent_setting_toggled(v))
     win.org_mode_combo.activated.connect(lambda _i: win._save_settings(toast_text="Sorting mode updated"))
     win.sw_safe_mode.toggled.connect(lambda _v: win._save_settings(toast_text="Desktop and Documents protection updated"))
     win.sw_nested_category_folders.toggled.connect(lambda _v: win._save_settings(toast_text="Subfolders updated"))

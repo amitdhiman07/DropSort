@@ -139,6 +139,7 @@ from dropsort.ui.popup_widget import AvatarNotificationWidget
 from dropsort.voice_agent import (
     AgentIntent,
     VoiceCommandListener,
+    inspect_macos_speech_pack_status,
     parse_agent_command,
     parse_agent_command_with_ai,
 )
@@ -174,6 +175,7 @@ from dropsort.ui.workers import (
     AIRuleGeneratorWorker,
     ContentBackfillWorker,
     DropOrganizeWorker,
+    OllamaModelPullWorker,
     OrganizeWorker,
     ScanWorker,
     ResetFolderWorker,
@@ -245,6 +247,7 @@ class DropSortMainWindow(QMainWindow):
         self._ai_reorg_worker: Optional[AIFolderReorgWorker] = None
         self._ai_reorg_folder: Optional[Path] = None
         self._ai_rule_worker: Optional[AIRuleGeneratorWorker] = None
+        self._ollama_pull_worker: Optional[OllamaModelPullWorker] = None
         self._update_check_worker: Optional[UpdateCheckWorker] = None
         self._update_apply_worker: Optional[UpdateApplyWorker] = None
         self._pending_update: Optional[UpdateInfo] = None
@@ -310,10 +313,14 @@ class DropSortMainWindow(QMainWindow):
         self.floating_folder.undo_requested.connect(self._undo_last_action)
         self.floating_folder.ai_organize_requested.connect(self._ai_reorganize_from_agent)
         self.floating_folder.open_app_requested.connect(self._show_window)
+        self.floating_folder.restart_requested.connect(self._relaunch_app)
         self.floating_folder.position_changed.connect(self._on_floating_folder_moved)
         self.voice_listener = VoiceCommandListener(self)
         self.voice_listener.command_heard.connect(lambda txt: self.execute_agent_command(txt, from_voice=True))
         self.voice_listener.state_changed.connect(self._on_voice_state_changed)
+        self._voice_pack_timer = QTimer(self)
+        self._voice_pack_timer.setInterval(1500)
+        self._voice_pack_timer.timeout.connect(self._poll_voice_pack_status)
         icon_name = "dropsort_icon.ico" if get_os_name() == "windows" else "dropsort_icon.png"
         icon_file = Path(__file__).resolve().parent / icon_name
         if icon_file.exists():
@@ -1329,6 +1336,17 @@ class DropSortMainWindow(QMainWindow):
         self.tray_floating_act.triggered.connect(self._toggle_floating_folder_from_tray)
         menu.addAction(self.tray_floating_act)
 
+        self.tray_voice_act = QAction(
+            "Disable Voice Agent ('drop …')"
+            if getattr(self.config, "voice_agent_enabled", False)
+            else "Enable Voice Agent ('drop …')",
+            self,
+        )
+        self.tray_voice_act.triggered.connect(
+            lambda: self._on_voice_agent_setting_toggled(not bool(getattr(self.config, "voice_agent_enabled", False)))
+        )
+        menu.addAction(self.tray_voice_act)
+
         snooze_menu = menu.addMenu("Pause for…")
         snooze_menu.addAction("15 minutes").triggered.connect(lambda: self._snooze_watching(15 * 60))
         snooze_menu.addAction("30 minutes").triggered.connect(lambda: self._snooze_watching(30 * 60))
@@ -1470,6 +1488,8 @@ class DropSortMainWindow(QMainWindow):
             self._backfill_timer.stop()
         if hasattr(self, "popup_widget"):
             self.popup_widget.shutdown()
+        if hasattr(self, "_voice_pack_timer"):
+            self._voice_pack_timer.stop()
         if hasattr(self, "voice_listener"):
             self.voice_listener.stop()
         if hasattr(self, "floating_folder"):
@@ -1487,6 +1507,7 @@ class DropSortMainWindow(QMainWindow):
                 self._backfill_worker,
                 self._ai_reorg_worker,
                 self._ai_rule_worker,
+                self._ollama_pull_worker,
                 self._update_check_worker,
                 self._update_apply_worker,
             )
@@ -3789,19 +3810,102 @@ class DropSortMainWindow(QMainWindow):
 
     def _on_voice_agent_setting_toggled(self, enabled: bool) -> None:
         self.config.voice_agent_enabled = bool(enabled)
-        if hasattr(self, "sw_voice_agent"):
-            self.sw_voice_agent.blockSignals(True)
-            self.sw_voice_agent.setChecked(bool(enabled))
-            self.sw_voice_agent.blockSignals(False)
+        for sw_attr in ("sw_voice_agent", "sw_voice_agent_ai"):
+            sw = getattr(self, sw_attr, None)
+            if sw is not None:
+                sw.blockSignals(True)
+                sw.setChecked(bool(enabled))
+                sw.blockSignals(False)
+        if hasattr(self, "tray_voice_act"):
+            self.tray_voice_act.setText(
+                "Disable Voice Agent ('drop …')" if enabled else "Enable Voice Agent ('drop …')"
+            )
         if enabled:
             if not self.floating_folder.isVisible() and os.environ.get("QT_QPA_PLATFORM") != "offscreen":
                 self.floating_folder.show()
             ok = self.voice_listener.start()
-            if not ok:
+            if ok:
+                pack = inspect_macos_speech_pack_status()
+                if pack["status"] != "ready":
+                    self._apply_voice_pack_indicator(pack, auto_expand=True)
+                    self._voice_pack_timer.start()
+                else:
+                    self._apply_voice_pack_indicator(pack, auto_expand=False)
+            else:
                 self._show_toast("Voice commands ready when macOS/Windows speech access is active", tone="warning")
         else:
+            self._voice_pack_timer.stop()
             self.voice_listener.stop()
+            self.floating_folder.set_voice_download_state(False)
+            if hasattr(self, "voice_pack_status_lbl"):
+                self.voice_pack_status_lbl.setText("")
+                self.voice_pack_bar.setVisible(False)
+                self.voice_pack_restart_btn.setVisible(False)
         self._save_settings(toast_text="Voice wake commands updated")
+
+    def _poll_voice_pack_status(self) -> None:
+        if self._quitting or not getattr(self.voice_listener, "is_listening", False):
+            self._voice_pack_timer.stop()
+            return
+        pack = inspect_macos_speech_pack_status()
+        self._apply_voice_pack_indicator(pack, auto_expand=False, show_ready_restart=True)
+        if pack["status"] == "ready":
+            self._voice_pack_timer.stop()
+            # Re-arm recognizer once pack completes in case macOS picks it up cleanly
+            self.voice_listener.stop()
+            self.voice_listener.start()
+
+    def _apply_voice_pack_indicator(
+        self,
+        pack: dict,
+        auto_expand: bool = False,
+        show_ready_restart: bool = False,
+    ) -> None:
+        status = str(pack.get("status", "ready"))
+        pct = int(pack.get("percent", -1))
+        detail = str(pack.get("detail", ""))
+        if status == "ready":
+            if show_ready_restart:
+                self.floating_folder.set_voice_download_state(
+                    True,
+                    "Speech pack ready! Click Restart if voice commands haven't activated yet.",
+                    percent=100,
+                    show_restart=True,
+                )
+                if hasattr(self, "voice_pack_status_lbl"):
+                    self.voice_pack_status_lbl.setText("Speech ready • Restart if needed")
+                    self.voice_pack_bar.setVisible(False)
+                    self.voice_pack_restart_btn.setVisible(True)
+            else:
+                self.floating_folder.set_voice_download_state(False)
+                if hasattr(self, "voice_pack_status_lbl"):
+                    self.voice_pack_status_lbl.setText("Ready")
+                    self.voice_pack_bar.setVisible(False)
+                    self.voice_pack_restart_btn.setVisible(False)
+            return
+
+        if auto_expand:
+            self.floating_folder.activate_expanded(
+                "macOS is downloading the ~390 MB offline speech pack silently. Restart DropSort when done."
+            )
+        self.floating_folder.set_voice_download_state(
+            True,
+            detail,
+            percent=pct,
+            show_restart=True,
+        )
+        if hasattr(self, "voice_pack_status_lbl"):
+            self.voice_pack_status_lbl.setText("Downloading ~390 MB speech pack…")
+            self.voice_pack_bar.setVisible(True)
+            self.voice_pack_bar.setRange(0, 0) if pct < 0 else (
+                self.voice_pack_bar.setRange(0, 100),
+                self.voice_pack_bar.setValue(pct),
+            )
+            self.voice_pack_restart_btn.setVisible(True)
+
+    def _relaunch_app(self) -> None:
+        self._relaunch_on_quit = True
+        self._quit_app()
 
     def _on_voice_state_changed(self, active: bool, detail: str) -> None:
         if hasattr(self, "floating_folder"):
@@ -5507,6 +5611,99 @@ class DropSortMainWindow(QMainWindow):
         else:
             ConfirmDialog.notify(self, self.palette, "Ollama Blocked or Unreachable", msg, tone="warning")
 
+    def _on_install_model_choice_changed(self) -> None:
+        if not hasattr(self, "ai_install_model_combo") or not hasattr(self, "ai_custom_model_input"):
+            return
+        is_custom = str(self.ai_install_model_combo.currentData() or "") == "__custom__"
+        self.ai_custom_model_input.setVisible(is_custom)
+        if is_custom:
+            self.ai_custom_model_input.setFocus()
+
+    def _selected_install_model_tag(self) -> str:
+        if not hasattr(self, "ai_install_model_combo"):
+            return ""
+        choice = str(self.ai_install_model_combo.currentData() or "")
+        if choice == "__custom__":
+            return self.ai_custom_model_input.text().strip() if hasattr(self, "ai_custom_model_input") else ""
+        return choice.strip()
+
+    def _start_install_local_model(self) -> None:
+        if self._quitting or (self._ollama_pull_worker and self._ollama_pull_worker.isRunning()):
+            return
+        model_tag = self._selected_install_model_tag()
+        if not model_tag:
+            self._show_toast("Enter a model tag first (e.g. qwen2.5:0.5b or llama3.2:1b)", tone="warning")
+            return
+        if hasattr(self, "ai_install_model_btn"):
+            self.ai_install_model_btn.setEnabled(False)
+            self.ai_install_model_btn.setText("Installing…")
+        if hasattr(self, "ai_pull_progress_wrap"):
+            self.ai_pull_progress_wrap.setVisible(True)
+            self.ai_pull_progress_bar.setValue(2)
+            self.ai_pull_status_lbl.setText(f"Preparing download for '{model_tag}'…")
+
+        url = (
+            self.ollama_url_input.text().strip()
+            if hasattr(self, "ollama_url_input") and self.ollama_url_input.text().strip()
+            else self.config.ollama_url
+        )
+        self._ollama_pull_worker = OllamaModelPullWorker(
+            model=model_tag,
+            ollama_url=url,
+            local_only_ai=bool(getattr(self.config, "local_only_ai", True)),
+            authorized_endpoints=list(getattr(self.config, "authorized_remote_endpoints", [])),
+        )
+        self._ollama_pull_worker.progress.connect(self._on_ollama_pull_progress)
+        self._ollama_pull_worker.finished_pull.connect(self._on_ollama_pull_finished)
+        self._ollama_pull_worker.start()
+
+    def _on_ollama_pull_progress(self, pct: int, detail: str) -> None:
+        if hasattr(self, "ai_pull_progress_wrap"):
+            self.ai_pull_progress_wrap.setVisible(True)
+            self.ai_pull_progress_bar.setValue(max(0, min(100, int(pct))))
+            self.ai_pull_status_lbl.setText(detail)
+
+    def _on_ollama_pull_finished(self, ok: bool, model_tag: str, message: str) -> None:
+        if hasattr(self, "ai_install_model_btn"):
+            self.ai_install_model_btn.setEnabled(True)
+            self.ai_install_model_btn.setText("Install & Use")
+        if self._quitting:
+            return
+        if ok:
+            from dropsort.ai_sorter import is_vision_model_name
+
+            if hasattr(self, "ai_pull_progress_bar"):
+                self.ai_pull_progress_bar.setValue(100)
+                self.ai_pull_status_lbl.setText(f"Installed & activated '{model_tag}'")
+            if is_vision_model_name(model_tag):
+                self.config.ai_vision_enabled = True
+                self.config.ai_vision_model = model_tag
+                if hasattr(self, "sw_ai_vision"):
+                    self.sw_ai_vision.blockSignals(True)
+                    self.sw_ai_vision.setChecked(True)
+                    self.sw_ai_vision.blockSignals(False)
+                if hasattr(self, "ai_vision_model_input"):
+                    self.ai_vision_model_input.setText(model_tag)
+            else:
+                self.config.ollama_model = model_tag
+                if hasattr(self, "ollama_model_input"):
+                    self.ollama_model_input.setText(model_tag)
+            if not self.config.use_ollama_fallback:
+                self.config.use_ollama_fallback = True
+                if hasattr(self, "sw_ollama"):
+                    self.sw_ollama.blockSignals(True)
+                    self.sw_ollama.setChecked(True)
+                    self.sw_ollama.blockSignals(False)
+            self.config.safe_save()
+            self._refresh_ai_ocr_readiness()
+            self._show_toast(f"Model '{model_tag}' installed & selected")
+        else:
+            if hasattr(self, "ai_pull_progress_wrap"):
+                self.ai_pull_progress_wrap.setVisible(True)
+                self.ai_pull_progress_bar.setValue(0)
+                self.ai_pull_status_lbl.setText(f"Failed: {message}")
+            self._show_toast(message or f"Failed to install '{model_tag}'", tone="warning")
+
     def _style_settings_adv_nav_toggle(self) -> None:
         btn = getattr(self, "_settings_adv_nav_toggle", None)
         if btn is None:
@@ -5767,6 +5964,7 @@ class DropSortMainWindow(QMainWindow):
             ("sw_minimize_tray", self.config.minimize_to_tray),
             ("sw_floating_folder", getattr(self.config, "floating_folder_enabled", True)),
             ("sw_voice_agent", getattr(self.config, "voice_agent_enabled", False)),
+            ("sw_voice_agent_ai", getattr(self.config, "voice_agent_enabled", False)),
             ("sw_remember_geometry", self.config.remember_window_geometry),
             ("sw_reduce_animations", self.config.reduce_animations),
             ("sw_safe_mode", self.config.safe_desktop_documents_mode),
@@ -6167,6 +6365,8 @@ class DropSortMainWindow(QMainWindow):
             self.config.floating_folder_enabled = self.sw_floating_folder.isChecked()
         if hasattr(self, "sw_voice_agent"):
             self.config.voice_agent_enabled = self.sw_voice_agent.isChecked()
+        elif hasattr(self, "sw_voice_agent_ai"):
+            self.config.voice_agent_enabled = self.sw_voice_agent_ai.isChecked()
         if hasattr(self, "sw_remember_geometry"):
             self.config.remember_window_geometry = self.sw_remember_geometry.isChecked()
         if hasattr(self, "default_page_combo"):
