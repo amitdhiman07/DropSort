@@ -273,6 +273,7 @@ class DropSortConfig:
     floating_folder_enabled: bool = False
     floating_folder_pos: str = ""
     voice_agent_enabled: bool = False
+    agent_local_ai: bool = True  # agent asks local Ollama (if running) when its rules don't understand
     voice_replies_enabled: bool = True  # agent answers voice commands out loud (offline OS voice)
     voice_followup_seconds: int = 8  # after "drop …", accept follow-ups without the wake word
     agent_confirm_risky: bool = True  # ask "yes/no" before the agent moves files or adds rules

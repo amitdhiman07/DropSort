@@ -71,10 +71,29 @@ def parse_agent_command_with_ai(raw_text: str, config: DropSortConfig, timeout: 
     return res if res is not None else fast
 
 
+def agent_ai_enabled(config: DropSortConfig) -> bool:
+    """The agent may use local Ollama when the endpoint is allowed and any AI switch is on."""
+    allowed, _reason = config.is_ai_endpoint_allowed(config.ollama_url)
+    return bool(allowed) and bool(
+        getattr(config, "agent_local_ai", True) or config.use_ollama_fallback or config.ai_smart_nesting
+    )
+
+
+def make_ollama_converser(config: DropSortConfig) -> Optional[Callable[..., Optional[str]]]:
+    """Return a short conversational reply generator backed by local Ollama, or None."""
+    if not agent_ai_enabled(config):
+        return None
+    from dropsort.agent.llm_nlu import converse_with_ollama
+
+    def _call(text: str, facts: str = "", history=()) -> Optional[str]:
+        return converse_with_ollama(text, facts=facts, history=history, url=config.ollama_url, model=config.ollama_model)
+
+    return _call
+
+
 def make_ollama_parser(config: DropSortConfig, timeout: float = 8.0) -> Optional[Callable[..., Optional[AgentIntent]]]:
     """Return a callable that asks local Ollama to pick an agent tool, or None if not allowed."""
-    allowed, _reason = config.is_ai_endpoint_allowed(config.ollama_url)
-    if not allowed or not (config.use_ollama_fallback or config.ai_smart_nesting):
+    if not agent_ai_enabled(config):
         return None
     from dropsort.agent.llm_nlu import parse_with_ollama
 
@@ -94,8 +113,7 @@ def make_ollama_parser(config: DropSortConfig, timeout: float = 8.0) -> Optional
 
 def make_ollama_summarizer(config: DropSortConfig) -> Optional[Callable[[str, str], Optional[str]]]:
     """Return a document summarizer backed by local Ollama, or None if not allowed."""
-    allowed, _reason = config.is_ai_endpoint_allowed(config.ollama_url)
-    if not allowed or not (config.use_ollama_fallback or config.ai_smart_nesting):
+    if not agent_ai_enabled(config):
         return None
     from dropsort.agent.llm_nlu import summarize_with_ollama
 
@@ -117,10 +135,29 @@ class UtteranceSegmenter:
         self._words: List[str] = []
         self._consumed = 0
         self._last_change = 0.0
+        self._wake_seen = False  # "drop" was heard in this utterance, even if the engine later revised it away
 
     def reset(self) -> None:
         self._words = []
         self._consumed = 0
+        self._wake_seen = False
+
+    def _note_wake(self) -> None:
+        from dropsort.agent.rules_nlu import has_leading_wake
+
+        head = " ".join(self._words[self._consumed : self._consumed + 3])
+        if head and has_leading_wake(head):
+            self._wake_seen = True
+
+    def _emit(self) -> Optional[str]:
+        from dropsort.agent.rules_nlu import has_leading_wake, split_wake, normalize
+
+        out = self.pending_text().strip()
+        self._consumed = len(self._words)
+        if out and self._wake_seen and not has_leading_wake(out) and not split_wake(normalize(out), anywhere=True)[0]:
+            out = "drop " + out  # the engine dropped the wake word it had already heard
+        self._wake_seen = False
+        return out or None
 
     def discard_pending(self) -> None:
         """Forget anything heard so far (e.g. the agent's own voice while it was speaking)."""
@@ -151,10 +188,9 @@ class UtteranceSegmenter:
         if words != self._words:
             self._words = words
             self._last_change = now
+            self._note_wake()
         if final:
-            out = self.pending_text().strip()
-            self._consumed = len(self._words)  # repeats of this final text are ignored
-            return out or None
+            return self._emit()  # repeats of this final text are ignored (consumed)
         return None
 
     def tick(self, now: float) -> Optional[str]:
@@ -162,15 +198,14 @@ class UtteranceSegmenter:
             return None
         if now - self._last_change < self.stable_secs:
             return None
-        out = self.pending_text().strip()
-        self._consumed = len(self._words)
-        return out or None
+        return self._emit()
 
 
 def build_voice_vocabulary(categories: Tuple[str, ...] = ()) -> List[str]:
     """Phrases to bias the recognizer toward (commands + the user's own folder names)."""
     verbs = [
-        "pause", "resume", "sort", "organize", "undo", "status", "open", "find", "search", "move",
+        "pause", "resume", "sort", "organize", "undo", "status", "how many pending files", "how many files",
+        "pending", "mute", "unmute", "stop talking", "open", "find", "search", "move",
         "show", "help", "recap", "duplicates", "review", "always put", "yes", "no", "cancel",
         "screenshots", "PDFs", "invoices", "downloads", "last week", "today", "yesterday",
         "summarize", "total", "collect", "zip", "trash", "rename", "email it", "open it in Preview",

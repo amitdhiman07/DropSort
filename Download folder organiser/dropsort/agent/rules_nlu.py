@@ -38,6 +38,22 @@ _BARE_WAKE_PHRASES = {
     "hey dropsort", "hi drop", "ok drop", "okay drop",
 }
 _WAKE_LEADERS = {"hey", "hi", "ok", "okay", "yo", "please"}
+# What speech engines often hear instead of "drop". Only trusted as the first word, and only when
+# a real command follows (see parse), so "true story" or "drew a picture" never wake the agent.
+_WAKE_SOUNDALIKES = {"true", "drew", "troop", "trope", "drub", "dr", "draw", "drug", "drum", "trap", "strap", "jobs", "drops", "dropbox"}
+
+
+def leading_soundalike(norm: str) -> bool:
+    toks = norm.split()
+    i = 0
+    while i < len(toks) and toks[i] in _WAKE_LEADERS:
+        i += 1
+    return i < len(toks) - 1 and toks[i] in _WAKE_SOUNDALIKES and not _is_wake_token(toks[i])
+
+
+def has_leading_wake(text: str) -> bool:
+    """True when the first words of ``text`` are the wake word (exact or fuzzy)."""
+    return split_wake(normalize(text), anywhere=False)[0]
 
 
 def normalize(text: str) -> str:
@@ -335,6 +351,21 @@ def _filter_args(text: str) -> Dict[str, object]:
     }
 
 
+# Speech recognizers often hear "pending" as one of these
+_PENDING_SOUNDALIKES = r"(?:pending|ending|spending|bending|depending|tending|penning|pinning|pending s|pen ding|pendin|pendings)"
+_PENDING_WORDS = rf"(?:{_PENDING_SOUNDALIKES}|waiting|queued|unsorted|not sorted|left to sort|left|to sort|to be sorted|need sorting|needs sorting|need to be sorted|in the queue|in queue|outstanding)"
+
+
+def _is_pending_question(cmd: str) -> bool:
+    asks = r"^(?:how many|how much|count|number of|any|are there any|is there any|anything|what s|what is|what are|what|whats|tell me|do i have any|do we have any|got any)\b"
+    if not re.match(asks, cmd):
+        return False
+    if re.search(rf"\b{_PENDING_WORDS}\b", cmd):
+        # "how many files did you sort" is activity, not pending: require a pending word other than plain "sort"
+        return bool(re.search(rf"\b(?:{_PENDING_SOUNDALIKES}|waiting|queued|unsorted|not sorted|left|to sort|to be sorted|need sorting|needs sorting|need to be sorted|queue|outstanding)\b", cmd))
+    return False
+
+
 _COUNT_FILLER = re.compile(
     r"\b(?:do we have|do i have|have we got|have i got|have we|have i|are there|is there|there are|there is|"
     r"do you have|have you got|does drop(?:sort)? have|in drop(?:sort)?|in total|altogether|overall|all together|"
@@ -397,6 +428,13 @@ def parse(
         return AgentIntent("activate", reply=ACTIVATE_REPLY, had_wake=True)
 
     had_wake, cmd = split_wake(norm, anywhere=require_wake_word)
+    soundalike = False
+    if require_wake_word and not had_wake and leading_soundalike(norm):
+        toks = norm.split()
+        i = 0
+        while toks[i] in _WAKE_LEADERS:
+            i += 1
+        had_wake, cmd, soundalike = True, " ".join(toks[i + 1 :]), True
     if require_wake_word and not had_wake:
         return AgentIntent("ignored", confidence=0.0)
     if had_wake and not cmd:
@@ -411,6 +449,8 @@ def parse(
     alias_cmd = (aliases or {}).get(cmd)
     intent = _parse_command(normalize(alias_cmd) if alias_cmd else cmd, categories)
     intent.had_wake = had_wake
+    if soundalike and intent.action in ("unknown", "small_talk", "confirm", "cancel"):
+        return AgentIntent("ignored", confidence=0.0)  # "true story": not a misheard "drop"
     if intent.action == "unknown":
         if require_wake_word and not split_wake(norm, anywhere=False)[0]:
             # "I dropped my coffee": a wake-like word mid-sentence with no command after it
@@ -419,7 +459,142 @@ def parse(
     return intent
 
 
+_POLITE_PREFIX = re.compile(
+    r"^(?:(?:hey|hi|ok|okay|so|um|uh|well|please|kindly|quick question)\s+)+"
+    r"|^(?:can|could|would|will) you (?:please |kindly )?(?:tell me |show me |let me know |check |find out )?"
+    r"|^(?:do you know|i want to know|i d like to know|i would like to know|i wonder|i need to know|any idea|tell me|let me know|show me)\s+(?=(?:where|how|what|which|if|whether|who|in which|in what)\b)"
+    r"|^(?:i need|i want|help me|i m looking for|i am looking for)\s+(?:to\s+)?(?=(?:find|locate|see|know|open)\b)"
+)
+_POLITE_SUFFIX = re.compile(
+    r"\s+(?:please|thanks|thank you|for me|right now|real quick)$"
+    r"|\s+(?:in )?(?:which|what) folder(?: is it(?: in)?| it is(?: in)?| are they(?: in)?| they are(?: in)?)?$"
+    r"|\s+(?:which|what) folder (?:is it|are they) in$"
+)
+
+
+_UI_TARGETS = (
+    r"(?:dropsort|drop sort|the app|app|window|the window|dashboard|preview|settings|history|results|the results|"
+    r"it|that|this|them|those|up|the agent|agent|main window|everything|all|stats|analytics|help)"
+)
+_ORDINAL_WORDS = {
+    "first": 0, "1st": 0, "second": 1, "2nd": 1, "third": 2, "3rd": 2, "fourth": 3, "4th": 3, "fifth": 4, "5th": 4,
+    "one": 0, "two": 1, "three": 2, "four": 3, "five": 4, "last": -1, "previous": -1,
+}
+_ORDINALS = "first|1st|second|2nd|third|3rd|fourth|4th|fifth|5th|last"
+
+
+def _ordinal_index(cmd: str) -> Optional[int]:
+    m = re.search(r"\b(?:number|no|result|file)\s+(\d+)\b", cmd)
+    if m:
+        return max(0, int(m.group(1)) - 1)
+    for w in cmd.split():
+        if w in _ORDINAL_WORDS and w not in ("one",):
+            return _ORDINAL_WORDS[w]
+    m = re.search(r"\b(?:number|no|result|file)\s+(one|two|three|four|five)\b", cmd)
+    return _ORDINAL_WORDS[m.group(1)] if m else None
+
+
+def _small_talk_kind(cmd: str) -> str:
+    if re.match(r"^(?:hi|hello|hey|hiya|yo|good (?:morning|afternoon|evening)|morning|evening)(?: there| drop| dropsort)?$", cmd):
+        return "greeting"
+    if re.match(r"^(?:how are you|how are you doing|how s it going|how is it going|how are things going|you good|how do you do|what s up with you)$", cmd):
+        return "how_are_you"
+    if re.match(r"^(?:who are you|what are you|what is your name|what s your name|who made you|what is dropsort|what s dropsort|introduce yourself)$", cmd):
+        return "who"
+    if re.match(r"^(?:are you there|you there|are you listening|can you hear me|do you hear me|hello are you there)$", cmd):
+        return "presence"
+    if re.match(r"^(?:what time is it|what(?: s| is)? the time|time please|tell me the time|current time)$", cmd):
+        return "time"
+    if re.match(r"^(?:what(?: s| is)? the date|what day is it|what(?: s| is)? today(?: s)? date|today(?: s)? date|what(?: s| is)? today)$", cmd):
+        return "date"
+    if re.match(r"^(?:good job|nice|great|awesome|perfect|well done|cool|nice work|good work|you re great|love it)$", cmd):
+        return "praise"
+    return ""
+
+
+def tidy_request(cmd: str) -> str:
+    """Drop politeness and question framing: 'can you tell me where is the car image in which folder' -> 'where is the car image'."""
+    prev = None
+    out = cmd.strip()
+    while prev != out:
+        prev = out
+        out = _POLITE_PREFIX.sub("", out).strip()
+        out = _POLITE_SUFFIX.sub("", out).strip()
+    out = re.sub(r"^(?:if|whether)\s+(?=(?:i|we)\s+(?:have|got)\b)", "do ", out)  # "if i have any..." -> "do i have any..."
+    out = re.sub(r"^do (?:i|we) (?:have|got)\s+(?=how many\b)", "", out)
+    return out or cmd
+
+
+_FOLDER_WORD = r"\b(?:folders?|directories|directory|sub ?folders?)\b"
+_FOLDER_RE = re.compile(_FOLDER_WORD)
+_FOLDER_STOP = r"(?:how|many|much|folders?|subfolders?|directories|directory|do|does|i|we|you|have|has|are|is|there|what|which|got|exist|altogether|total|in|inside|right|now)"
+
+
+def _folder_place(cmd: str) -> str:
+    m = re.search(
+        rf"\b(?:in|inside|under|within|of)\s+(?:the\s+|my\s+|our\s+)?((?:(?!{_FOLDER_STOP}\b)[a-z0-9&]+\s*){{1,4}})",
+        cmd,
+    )
+    if not m:
+        return ""
+    place = re.sub(r"\s+(?:folder|directory)$", "", m.group(1).strip())
+    if re.fullmatch(r"(?:each|every|all|total|here|there|it|them)", place):
+        return ""
+    return place
+
+
+def _folder_intent(cmd: str) -> Optional[AgentIntent]:
+    """Questions about the folders themselves (counts, sizes, contents)."""
+    if re.search(r"\b(?:each|every|per) folder\b|\bfolder by folder\b", cmd):
+        return AgentIntent("folder_info", args={"kind": "list", "place": _folder_place(re.sub(r"\b(?:each|every|per) folder\b", " ", cmd))})
+    if re.search(r"\b(?:which|what) folder\b.*\b(?:most|biggest|largest|heaviest|fullest|space|size)\b|\b(?:biggest|largest|heaviest|fullest) folders?\b", cmd):
+        kind = "rank_size" if re.search(r"\b(?:biggest|largest|heaviest|space|size)\b", cmd) and not re.search(r"\bmost files\b", cmd) else "rank_files"
+        return AgentIntent("folder_info", args={"kind": kind, "place": _folder_place(cmd)})
+    m = re.match(r"^(?:what s|what is|whats|what|show|list)\s+(?:in|inside)\s+(?:the\s+|my\s+)?(.+?)\s+(?:folder|directory)$", cmd) or re.match(
+        r"^(?:what s|what is|whats|what|show me|list|open up)\s+(?:in|inside)\s+(?:the\s+|my\s+)?(downloads|desktop|documents)$", cmd
+    )
+    if m:
+        return AgentIntent("folder_info", args={"kind": "contents", "place": m.group(1).strip()})
+    if not re.search(_FOLDER_WORD, cmd):
+        return None
+    if re.match(r"^(?:move|put|send|file|sort|organi[sz]e|trash|delete|remove|rename|zip|collect|bundle|always|open|reveal)\b", cmd):
+        return None
+    if re.search(r"\b(?:how many|count|number of|total number of)\b", cmd):
+        return AgentIntent("folder_info", args={"kind": "count", "place": _folder_place(cmd)})
+    if re.match(r"^(?:what|which|list|show|give me|name|tell me)\b|\b(?:do i have|do we have|are there)\b", cmd):
+        return AgentIntent("folder_info", args={"kind": "list", "place": _folder_place(cmd)})
+    return None
+
+
+def clean_query(query: str, file_type: str = "") -> str:
+    """'the car image' -> 'car' (drops filler and the words that name the file type)."""
+    q = strip_slot_words(query or "")
+    ftype = file_type or parse_file_type(query or "")
+    for fw in FILE_TYPES.get(ftype, {}).get("words", ()):  # type: ignore[union-attr]
+        q = re.sub(rf"\b{re.escape(str(fw))}\b", " ", q)
+    return " ".join(q.split())
+
+
+def _search_intent(text: str) -> Optional[AgentIntent]:
+    days, label = parse_period_days(text)
+    ftype = parse_file_type(text)
+    q = strip_slot_words(text)
+    if ftype:
+        for fw in FILE_TYPES[ftype]["words"]:  # type: ignore[union-attr]
+            q = re.sub(rf"\b{re.escape(str(fw))}\b", " ", q)
+    q = " ".join(q.split())
+    if q or ftype or days:
+        return AgentIntent(
+            "search",
+            query=q or text.strip(),
+            args={"query": q, "days": days, "period_label": label, "file_type": ftype},
+            reply="",
+        )
+    return None
+
+
 def _parse_command(cmd: str, categories: Sequence[str]) -> AgentIntent:
+    cmd = tidy_request(cmd)
     # --- confirmations (meaningful only when the agent is awaiting one)
     if cmd in _YES:
         return AgentIntent("confirm")
@@ -429,6 +604,39 @@ def _parse_command(cmd: str, categories: Sequence[str]) -> AgentIntent:
     # --- help
     if _starts(cmd, ("help", "what can you do", "what can i say", "commands", "how do i use you")):
         return AgentIntent("help")
+
+    # --- "where is X / which folder has X": locate a file
+    m = re.match(
+        r"^(?:(?:in )?(?:which|what) folder (?:has|have|contains|holds|is|are|did you put|did you move|has got)(?: the| my)?\s+(.+?)(?:\s+in)?"
+        r"|what folder is (.+?) in|where (?:is|are|s|did you put|did you move|can i find|do i find|would i find|d i find) (.+?)(?: kept| stored| saved| located| now)?)$",
+        cmd,
+    )
+    if m:
+        text = next(g for g in m.groups() if g)
+        if not re.search(r"\b(?:most|biggest|largest|heaviest|fullest)\b", text):
+            found = _search_intent(text)
+            if found is not None:
+                return found
+
+    # "show me the car image" / "pull up the lease" (but not "show me the dashboard / results / it")
+    m = re.match(r"^(?:show me|pull up|bring up)\s+(?:the\s+|my\s+|a\s+)?(.+)$", cmd)
+    if m and not re.fullmatch(
+        r"(?:dropsort|drop sort|the app|app|window|dashboard|preview|results|the results|all|everything|it|that|this|them|those|more|"
+        r"help|examples|settings|history|status|duplicates|pending|pending files|review|stats|analytics)", m.group(1).strip()
+    ) and not _FOLDER_RE.search(m.group(1)):
+        found = _search_intent(m.group(1))
+        if found is not None:
+            return found
+
+    # --- questions about folders themselves
+    fi = _folder_intent(cmd)
+    if fi is not None:
+        return fi
+
+    # "open the Invoices folder" (not "open the folder", which means the last file's folder)
+    m = re.match(r"^(?:open|show|reveal|go to)\s+(?:the\s+|my\s+)?(.+?)\s+(?:folder|directory)(?:\s+in (?:finder|explorer))?$", cmd)
+    if m and not re.fullmatch(r"(?:its|it s|that|this|the|containing|parent|enclosing|same|file s|files)", m.group(1).strip()):
+        return AgentIntent("open_folder", args={"place": m.group(1).strip()})
 
     # --- teach a phrase (spoken form, no comma): "when I say lights out I mean pause"
     m = re.match(r"^when i say\s+(.+?)\s+(?:i mean|that means|it means|means|you should|do)\s+(.+)$", cmd)
@@ -532,6 +740,12 @@ def _parse_command(cmd: str, categories: Sequence[str]) -> AgentIntent:
         return AgentIntent("ai_organize", reply="Starting deep clean.")
 
     # --- recap / activity questions
+    # "How many pending files?", "what's waiting", "files that need sorting" (and common mishearings of "pending")
+    if re.match(r"^(?:review|show|open|see|list|view)\s+(?:me\s+)?(?:the\s+|my\s+|all\s+)?(?:pending|waiting|unsorted|queued)(?:\s+files?)?$", cmd):
+        return AgentIntent("show_pending")
+    if _is_pending_question(cmd) and not re.search(r"\breview\b", cmd):
+        return AgentIntent("pending_files")
+
     if re.search(r"\b(what|which|how many)\b.*\b(sort|sorted|organi[sz]ed|moved|clean|cleaned|did you do|done)\b", cmd) or _starts(
         cmd, ("recap", "summary", "summarize", "report", "how was my day", "how was today", "daily recap", "weekly recap", "how was my week", "week in review", "activity", "what happened", "what new", "whats new")
     ):
@@ -576,7 +790,7 @@ def _parse_command(cmd: str, categories: Sequence[str]) -> AgentIntent:
     if count_m:
         rest = count_m.group(1)
         if re.search(r"\b(pending|waiting|left|queued|unsorted|to sort|to be sorted|in the queue)\b", rest):
-            return AgentIntent("status")
+            return AgentIntent("pending_files")
         return AgentIntent("count_files", args=_count_args(rest, categories))
 
     w = _starts(cmd, ("pause", "stop", "snooze", "hold", "wait", "take a break", "hold on", "stop sorting", "stop watching"))
@@ -629,22 +843,40 @@ def _parse_command(cmd: str, categories: Sequence[str]) -> AgentIntent:
         return AgentIntent("organize")
 
     # --- open the last file / the found file
+    # "open the second one", "number 3", "the last one" (picks from the previous answer)
+    om = re.match(rf"^(?:(open|show|reveal|play)\s+)?(?:the\s+)?(?:{_ORDINALS})(?:\s+(?:one|file|result|match))?(?:\s+in (?:finder|explorer))?$", cmd) or re.match(
+        r"^(?:(open|show|reveal|play)\s+)?(?:number|no|result|file)\s+(\d+|one|two|three|four|five)$", cmd
+    )
+    if om:
+        idx = _ordinal_index(cmd)
+        if idx is not None:
+            reveal = bool(re.search(r"\b(?:show|reveal|finder|explorer)\b", cmd))
+            return AgentIntent("open_last", args={"query": "", "file_type": "", "reveal": reveal, "index": idx})
+
     if re.match(r"^(open|show|reveal)\s+(it|that|this|them|the file|the first one|first one|the folder|in finder|in explorer)\b", cmd) or re.match(
-        r"^(open|show|reveal)\s+(the\s+)?(last|latest|newest|recent|most recent)\b", cmd
+        r"^(open|show|reveal|play)\s+(the\s+|my\s+)?(last|latest|newest|recent|most recent|new)\b", cmd
     ):
-        rest = re.sub(r"^(open|show|reveal)\s+", "", cmd)
+        rest = re.sub(r"^(open|show|reveal|play)\s+", "", cmd)
         reveal = bool(re.search(r"\b(folder|finder|explorer|reveal|where)\b", cmd)) or cmd.startswith("reveal")
-        q = strip_slot_words(re.sub(r"\b(it|that|this|them|the file|first|folder|in finder|in explorer|show)\b", " ", rest))
+        rest = re.sub(r"\b(?:i just downloaded|i downloaded|just downloaded|i just got|i got|i saved|that came in|that arrived|just|new|recently)\b", " ", rest)
+        q = strip_slot_words(re.sub(r"\b(it|that|this|them|the file|first|folder|in finder|in explorer|show|one)\b", " ", rest))
         ftype = parse_file_type(rest)
         for fw in FILE_TYPES.get(ftype, {}).get("words", ()):  # type: ignore[union-attr]
             q = re.sub(rf"\b{re.escape(str(fw))}\b", " ", q)
         return AgentIntent("open_last", args={"query": " ".join(q.split()), "file_type": ftype, "reveal": reveal})
 
     # --- show all results
-    if re.match(r"^(show|see|list)\s+(all|everything|them all|all of them|results|the results|more)\b", cmd):
+    if re.match(r"^(show|see|list)\s+(?:me\s+)?(all|everything|them all|all of them|results|the results|more)\b", cmd):
         return AgentIntent("show_results")
 
     # --- open window
+    # "open the car image", "open the Stripe invoice", "play the interview recording"
+    m = re.match(r"^(?:open|play|launch|view|read|watch|start|bring up)\s+(?:up\s+)?(?:the\s+|my\s+|a\s+|that\s+|this\s+)?(.+)$", cmd)
+    if m and not re.fullmatch(_UI_TARGETS, m.group(1).strip()):
+        found = _search_intent(m.group(1))
+        if found is not None:
+            return AgentIntent("open_file", query=found.query, args=dict(found.args))
+
     if _starts(cmd, ("open", "show", "dashboard", "window", "preview", "open app", "open dropsort", "show dropsort")):
         return AgentIntent("open_window", reply="Opened DropSort.")
 
@@ -657,24 +889,15 @@ def _parse_command(cmd: str, categories: Sequence[str]) -> AgentIntent:
         return AgentIntent("hide_agent")
 
     # --- find / search
-    m = re.match(r"^(?:find|search(?: for)?|locate|look for|where is|where|where are|where did you put|get me|do i have)\s+(.+)$", cmd)
+    m = re.match(r"^(?:find|search(?: for)?|locate|look for|where is|where|where are|where did you put|get me|do i have|show me|pull up|i need)\s+(.+)$", cmd)
     if m:
-        text = m.group(1)
-        days, label = parse_period_days(text)
-        ftype = parse_file_type(text)
-        q = strip_slot_words(text)
-        if ftype:
-            for fw in FILE_TYPES[ftype]["words"]:  # type: ignore[union-attr]
-                q = re.sub(rf"\b{re.escape(str(fw))}\b", " ", q)
-            q = " ".join(q.split())
-        if q or ftype or days:
-            # Keep the user's words for the search bar when slots consumed everything
-            return AgentIntent(
-                "search",
-                query=q or text.strip(),
-                args={"query": q, "days": days, "period_label": label, "file_type": ftype},
-                reply="",
-            )
+        found = _search_intent(m.group(1))
+        if found is not None:
+            return found
+
+    kind = _small_talk_kind(cmd)
+    if kind:
+        return AgentIntent("small_talk", args={"kind": kind})
 
     return AgentIntent("unknown", reply=UNKNOWN_REPLY, confidence=0.0)
 

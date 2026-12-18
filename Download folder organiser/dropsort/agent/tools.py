@@ -121,6 +121,18 @@ TOOL_SPECS: Dict[str, ToolSpec] = {
             "Answer 'how many files' questions: count organized files, optionally filtered by type, period, keyword or folder.",
             {"query": {"type": "string"}, **_P_TYPE, **_P_DAYS, **_P_MONTH, "folder": {"type": "string", "description": "Category or watched folder name"}},
         ),
+        ToolSpec(
+            "folder_info",
+            "Answer questions about folders on disk: how many folders, list them, which has the most files or is largest, or what is inside one folder.",
+            {
+                "kind": {"type": "string", "enum": ["count", "list", "rank_files", "rank_size", "contents"]},
+                "folder": {"type": "string", "description": "Folder name, e.g. Downloads or Invoices; empty = all watched folders"},
+            },
+        ),
+        ToolSpec("open_folder", "Open a folder by name in Finder/Explorer.", {"folder": {"type": "string"}}, ("folder",)),
+        ToolSpec("open_file", "Open a file by name or description, e.g. 'the car image' or 'the Stripe invoice'.", {"query": {"type": "string"}, **_P_TYPE}, ("query",)),
+        ToolSpec("pending_files", "Say how many files are waiting to be sorted (pending), and where they will go."),
+        ToolSpec("show_pending", "Open the Preview page listing the pending files."),
         ToolSpec("mute_replies", "Turn off spoken replies (answers appear on screen only)."),
         ToolSpec("unmute_replies", "Turn spoken replies back on."),
         ToolSpec("stop_speaking", "Stop reading the current reply aloud."),
@@ -406,8 +418,15 @@ def run_search(host: Any, intent: AgentIntent, session: Any) -> ToolResult:
         if recs:
             recs = [r for r in recs if any(w in r.filename.lower() for w in query.lower().split())] or recs[:0]
     desc = _describe_filter(query, ftype, str(a.get("period_label") or ""), len(recs) or 2)
+    if not recs and (query or ftype) and not days:
+        # Not in DropSort's history: look at the files actually sitting in the watched folders
+        from dropsort.agent.tools_folders import disk_search_result
+
+        found = disk_search_result(host, session, query, ftype, str(a.get("period_label") or ""))
+        if found is not None:
+            return found
     if not recs:
-        return ToolResult(f"No {desc} found.", ok=False)
+        return ToolResult(f"No {desc} found.\nSearched file names, folders and indexed text in your watched folders.", speak=f"No {desc} found.", ok=False)
     top = recs[0]
     where = _dest_label(top)
     file_actions = [("Open", "open it"), (_reveal_label(), "show it in finder")]
@@ -458,6 +477,30 @@ def run_open_last(host: Any, intent: AgentIntent, session: Any) -> ToolResult:
     query = str(a.get("query") or "")
     ftype = str(a.get("file_type") or "")
     reveal = bool(a.get("reveal"))
+    index = a.get("index")
+    last_paths = [p for p in (getattr(session, "last_paths", None) or []) if Path(p).exists()]
+    if index is not None and not last_paths:
+        recs = [r for r in (getattr(session, "last_records", None) or []) if Path(r.dest_path).exists()]
+        if not recs:
+            return ToolResult("There's no list to pick from yet. Search first, for example: find invoices.", ok=False)
+        if not -len(recs) <= int(index) < len(recs):
+            return ToolResult(f"The last answer only had {_plural(len(recs), 'file')}.", ok=False)
+        rec = recs[int(index)]
+        path = Path(rec.dest_path)
+        ok = reveal_in_file_manager(path) if reveal else open_file(path)
+        if not ok:
+            return ToolResult(f"Couldn't open {rec.filename}.", ok=False)
+        return ToolResult(f"{'Revealed' if reveal else 'Opened'} {rec.filename}.", speak="")
+    if last_paths and not query and not ftype:
+        if index is not None:
+            if not -len(last_paths) <= int(index) < len(last_paths):
+                return ToolResult(f"The last answer only had {_plural(len(last_paths), 'file')}.", ok=False)
+            last_paths = [last_paths[int(index)]]
+        path = Path(last_paths[0])
+        ok = reveal_in_file_manager(path) if reveal else open_file(path)
+        if not ok:
+            return ToolResult(f"Couldn't open {path.name}.", ok=False)
+        return ToolResult(f"{'Revealed' if reveal else 'Opened'} {path.name}.", speak="")
     candidates = filter_records(host, {"query": query, "file_type": ftype}, session, limit=50)
     candidates = [r for r in candidates if Path(r.dest_path).exists()]
     if not candidates:
@@ -697,6 +740,119 @@ def run_count_files(host: Any, intent: AgentIntent, session: Any) -> ToolResult:
     )
 
 
+def run_pending_files(host: Any, intent: AgentIntent, session: Any) -> ToolResult:
+    plans = host._filtered_plans(host._all_plans) if hasattr(host, "_filtered_plans") else []
+    n = len(plans)
+    if not n:
+        return ToolResult("Nothing waiting. Every file is sorted.", speak="Nothing waiting. Every file is sorted.")
+    cats = Counter()
+    for p in plans:
+        cls = getattr(p, "classification", None)
+        cat = str(getattr(cls, "category", "") or getattr(p, "category", "") or "")
+        if cat:
+            cats[cat] += 1
+    lines = [f"{n:,} {'file' if n == 1 else 'files'} waiting to be sorted"]
+    if cats:
+        lines.append("Going to " + ", ".join(f"{c} ({k:,})" for c, k in cats.most_common(3)) + ".")
+    running = bool(getattr(getattr(host, "watcher", None), "is_running", False))
+    if not running:
+        lines.append("Auto-sort is paused.")
+    speak = f"{n} {'file is' if n == 1 else 'files are'} waiting to be sorted."
+    return ToolResult("\n".join(lines), speak=speak, suggestions=[("Sort Now", "sort now"), ("Review", "review pending files")])
+
+
+def run_show_pending(host: Any, intent: AgentIntent, session: Any) -> ToolResult:
+    host._show_window()
+    if hasattr(host, "_switch_page"):
+        host._switch_page(1)
+    return ToolResult("Opened Preview.", speak="")
+
+
+def run_open_file(host: Any, intent: AgentIntent, session: Any) -> ToolResult:
+    """'open the car image': find the best match (sorted history first, then the folders on disk) and open it."""
+    from dropsort.platform_utils import open_file
+
+    a = intent.args or {}
+    query = str(a.get("query") or "")
+    ftype = str(a.get("file_type") or "")
+    days = float(a.get("days") or 0)
+    recs = [r for r in query_records(host, query=query, days=days, file_type=ftype, limit=50) if Path(r.dest_path).exists()]
+    label = _describe_filter(query, ftype, "", 1)
+    if recs:
+        top = recs[0]
+        if not open_file(Path(top.dest_path)):
+            return ToolResult(f"Couldn't open {top.filename}.", ok=False)
+        reply = f"Opened {top.filename}\nfrom {_dest_label(top)}."
+        sugg = [(_reveal_label(), "show it in finder")]
+        if len(recs) > 1:
+            reply += f" {_plural(len(recs) - 1, 'other match')}: say “open the second one”."
+            sugg.append(("Show All", "show all"))
+        return ToolResult(reply, records=[top] + recs[1:], speak=f"Opening {top.filename}.", suggestions=sugg)
+    from dropsort.agent.tools_folders import _rel_label, find_on_disk
+
+    paths = find_on_disk(host, query, ftype)
+    if paths:
+        if session is not None:
+            session.last_paths = list(paths)
+            session.last_records = []
+        top = paths[0]
+        if not open_file(top):
+            return ToolResult(f"Couldn't open {top.name}.", ok=False)
+        reply = f"Opened {top.name}\nfrom {_rel_label(host, top.parent)}."
+        if len(paths) > 1:
+            reply += f" {_plural(len(paths) - 1, 'other match')}: say “open the second one”."
+        return ToolResult(reply, speak=f"Opening {top.name}.", suggestions=[(_reveal_label(), "show it in finder")])
+    return ToolResult(
+        f"I couldn't find {('a ' + label) if not label.endswith('s') else label} to open.\nTry another word from the file name, or ask “where is …”.",
+        speak=f"I couldn't find {query or label}.",
+        ok=False,
+        suggestions=[("Recent Files", "what did you sort this week")],
+    )
+
+
+def run_small_talk(host: Any, intent: AgentIntent, session: Any) -> ToolResult:
+    kind = str((intent.args or {}).get("kind") or "")
+    try:
+        pending = len(host._filtered_plans(host._all_plans))
+        running = bool(host.watcher.is_running)
+    except Exception:
+        pending, running = 0, True
+    if pending:
+        state = f"{_plural(pending, 'file')} {'is' if pending == 1 else 'are'} waiting to be sorted."
+        chips = [("Sort Now", "sort now"), ("Show Pending", "how many pending files")]
+    elif running:
+        state = "Everything is sorted and I'm watching for new downloads."
+        chips = [("This Week", "what did you sort this week")]
+    else:
+        state = "Auto-sort is paused right now."
+        chips = [("Resume", "resume")]
+    if kind == "greeting":
+        hour = datetime.now().hour
+        hello = "Good morning." if hour < 12 else ("Good afternoon." if hour < 18 else "Good evening.")
+        reply = f"{hello} {state}"
+    elif kind == "how_are_you":
+        reply = f"All good. {state}"
+    elif kind == "who":
+        reply = "I'm DropSort. I keep your downloads organized, and I can find, open, count, move or summarize your files. Just ask."
+        chips = [("Examples", "help")]
+    elif kind == "presence":
+        reply = f"I'm here. {state}"
+    elif kind == "time":
+        now = datetime.now()
+        reply = "It's " + now.strftime("%I:%M %p").lstrip("0") + "."
+        chips = []
+    elif kind == "date":
+        now = datetime.now()
+        reply = "Today is " + now.strftime("%A, %B ") + str(now.day) + "."
+        chips = [("Today's Files", "what did you sort today")]
+    elif kind == "praise":
+        reply = "Thanks. Anything else?"
+        chips = []
+    else:
+        reply = state
+    return ToolResult(reply, suggestions=chips)
+
+
 def _set_voice_replies(host: Any, enabled: bool) -> None:
     host.config.voice_replies_enabled = bool(enabled)
     try:
@@ -736,6 +892,10 @@ def run_stop_speaking(host: Any, intent: AgentIntent, session: Any) -> ToolResul
 
 HANDLERS: Dict[str, Callable[[Any, AgentIntent, Any], ToolResult]] = {
     "count_files": run_count_files,
+    "open_file": run_open_file,
+    "small_talk": run_small_talk,
+    "pending_files": run_pending_files,
+    "show_pending": run_show_pending,
     "mute_replies": run_mute_replies,
     "unmute_replies": run_unmute_replies,
     "stop_speaking": run_stop_speaking,

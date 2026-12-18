@@ -23,8 +23,9 @@ from dropsort.agent.tools import (
     preview_move_files,
 )
 from dropsort.agent.tools_files import HANDLERS_FILES, PREVIEWS_FILES, remember_alias, watch_matches
+from dropsort.agent.tools_folders import HANDLERS_FOLDERS
 
-HANDLERS = {**_CORE_HANDLERS, **HANDLERS_FILES}
+HANDLERS = {**_CORE_HANDLERS, **HANDLERS_FILES, **HANDLERS_FOLDERS}
 
 # Steps of a multi-step request: "sort now, then tell me what you did"
 _STEP_SPLIT = re.compile(r"\s*(?:,\s*)?\b(?:and then|then|after that|afterwards|and also)\b\s*,?\s*|\s*;\s*")
@@ -52,16 +53,21 @@ class AgentSession:
         clock: Callable[[], float] = time.monotonic,
         llm: Optional[Callable[..., Optional[AgentIntent]]] = None,
         summarizer: Optional[Callable[[str, str], Optional[str]]] = None,
+        converse: Optional[Callable[..., Optional[str]]] = None,
     ) -> None:
         self.host = host
         self._clock = clock
         self._llm = llm
         self.summarizer = summarizer
+        self.converse = converse
         self.watches: List[Dict[str, Any]] = []
         self._last_unknown: Optional[Tuple[float, str]] = None
-        self.followup_until = 0.0
+        self.followup_until = 0.0  # kept for compatibility; voice needs "drop" (see listen_once_until)
+        # After a bare "drop" (or the hotkey) the next utterance is for us, even without the wake word.
+        self.listen_once_until = 0.0
         self.pending: Optional[_Pending] = None
         self.last_records: List[Any] = []
+        self.last_paths: List[Any] = []  # files found on disk that DropSort never sorted
         self.last_query = ""
         self._undo_stack: Deque[Tuple[float, Callable[[], str]]] = deque(maxlen=5)
         self.history: Deque[Tuple[str, str]] = deque(maxlen=6)
@@ -118,7 +124,6 @@ class AgentSession:
             if watch_matches(w, record):
                 self.watches.remove(w)
                 self.last_records = [record]
-                self.open_followup()
                 where = f"{record.category} / {record.subcategory}" if record.subcategory else record.category
                 msg = f"{record.filename}\nArrived in {where}."
                 self.history.append(("(watch matched)", msg))
@@ -138,12 +143,17 @@ class AgentSession:
         return f"Shortcut saved. “{phrase}” now means: {command}."
 
     def in_followup(self) -> bool:
-        return self._clock() < self.followup_until or self.pending is not None
+        """Voice without "drop" is accepted only right after a bare "drop"/hotkey, or to answer a question."""
+        now = self._clock()
+        return now < self.listen_once_until or (self.pending is not None and now <= self.pending.expires_at)
+
+    def awaiting_answer(self) -> bool:
+        return self.pending is not None and self._clock() <= self.pending.expires_at
 
     def open_followup(self) -> None:
-        secs = self._followup_seconds()
-        if secs > 0:
-            self.followup_until = self._clock() + secs
+        """Listen for one request without the wake word (after "drop" on its own, or the hotkey)."""
+        secs = max(8.0, float(self._followup_seconds() or 0))
+        self.listen_once_until = self._clock() + secs
 
     def offer(self, intent: AgentIntent, question: str, ttl: float = 120.0) -> None:
         """Proactively ask the user something; a later "yes" runs ``intent``."""
@@ -177,11 +187,12 @@ class AgentSession:
             gated = rules_nlu.parse(raw_text, require_wake_word=True, categories=cats, aliases=al)
             if gated.action != "ignored":
                 intent = gated
-            elif not self.in_followup():
-                return AgentIntent("ignored", confidence=0.0)
-            elif intent.action == "unknown":
-                # background chatter during the follow-up window: stay quiet
-                return AgentIntent("ignored", confidence=0.0)
+            elif self._clock() < self.listen_once_until:
+                pass  # you said "drop" (or pressed the hotkey) and paused: this is the request
+            elif self.awaiting_answer() and intent.action in ("confirm", "cancel"):
+                pass  # a bare "yes" / "no" to the question DropSort just asked
+            else:
+                return AgentIntent("ignored", confidence=0.0)  # no "drop": not for us
 
         if intent.action == "unknown" and self._llm is not None:
             text = raw_text
@@ -193,10 +204,91 @@ class AgentSession:
                 state_summary=self._state_summary(),
                 history=list(self.history),
             )
+            asked_help = bool(re.search(r"\b(help|examples?|commands?|what can you do|what can i say)\b", (text or raw_text).lower()))
+            if llm_intent is not None and llm_intent.action == "help" and not asked_help:
+                llm_intent = None  # the model's "chit-chat" answer: let the conversational fallback reply instead
             if llm_intent is not None and llm_intent.action not in ("unknown", "ignored"):
                 llm_intent.had_wake = intent.had_wake
                 intent = llm_intent
         return intent
+
+    # ------------------------------------------------------------------ never a dead end
+    _FALLBACK_NOISE = re.compile(
+        r"\b(?:i|we|my|our|me|you|lost|lose|need|want|looking|look|where|get|give|have|got|any|some|something|thing|"
+        r"stuff|what|how|is|are|was|the|a|an|to|for|about|with|can|could|would|please|help|find|search|show|that|this|"
+        r"it|its|of|on|in|at|do|does|did|just|again|there|here|still|somewhere|again|one|file|files|document)\b"
+    )
+    _CATALOG = (
+        "find the stripe invoice", "where is the car image", "open the latest pdf", "how many files do we have",
+        "how many pending files", "how many folders in downloads", "which folder is the biggest", "list my folders",
+        "what did you sort today", "what did you sort this week", "sort now", "pause for 30 minutes", "resume", "undo that",
+        "how much space can i free", "clear out duplicates", "zip this month's invoices", "summarize the contract",
+        "what's the total on this month's invoices", "move today's screenshots to archive", "mute", "unmute", "status",
+        "tell me when the bank statement arrives", "help",
+    )
+
+    def _smart_fallback(self, intent: AgentIntent, raw_text: str, phrase: str) -> Tuple[AgentIntent, ToolResult]:
+        """Instead of 'not a command': search with the meaningful words, then chat (local AI), then suggest."""
+        words = " ".join(self._FALLBACK_NOISE.sub(" ", rules_nlu.strip_slot_words(phrase)).split())
+        ftype = rules_nlu.parse_file_type(phrase)
+        for fw in rules_nlu.FILE_TYPES.get(ftype, {}).get("words", ()):  # type: ignore[union-attr]
+            words = re.sub(rf"\b{re.escape(str(fw))}\b", " ", words)
+        words = " ".join(words.split())
+        if (words or ftype) and len(words.split()) <= 4:
+            search = AgentIntent("search", query=words, args={"query": words, "file_type": ftype, "days": 0, "period_label": ""})
+            res = self._execute(search, raw_text, record_history=False)
+            if res.ok:
+                self.last_query = words
+                return search, self._finish(raw_text, res)
+
+        if self.converse is not None:
+            try:
+                text = self.converse(phrase or raw_text, facts=self._facts(), history=list(self.history))
+            except Exception:
+                text = None
+            if text:
+                offer, chips = self._real_offer()
+                return AgentIntent("chat", source="llm"), self._finish(
+                    raw_text, ToolResult(f"{text}\n{offer}", speak=f"{text} {offer}", suggestions=chips)
+                )
+
+        import difflib
+
+        close = difflib.get_close_matches(phrase, self._CATALOG, n=2, cutoff=0.55)
+        shown = phrase if len(phrase) <= 40 else phrase[:38] + "…"
+        if close:
+            reply = f"I'm not sure what you mean by “{shown}”.\nDid you mean “{close[0]}”?"
+            chips = [(c[:1].upper() + c[1:], c) for c in close]
+            return intent, self._finish(raw_text, ToolResult(reply, speak=f"Did you mean, {close[0]}?", ok=False, suggestions=chips))
+        reply = (
+            f"I'm not sure how to help with “{shown}”.\n"
+            "I can find, open, count, move or summarize your files, and pause or resume sorting."
+        )
+        return intent, self._finish(
+            raw_text, ToolResult(reply, speak="Sorry, I'm not sure how to help with that.", ok=False, suggestions=[("Examples", "help")])
+        )
+
+    def _real_offer(self) -> Tuple[str, List[Tuple[str, str]]]:
+        """Something DropSort can actually do right now, based on its state (never model-generated)."""
+        try:
+            pending = len(self.host._filtered_plans(self.host._all_plans))
+        except Exception:
+            pending = 0
+        if pending:
+            n = f"{pending} file" if pending == 1 else f"{pending} files"
+            return f"Meanwhile, {n} {'is' if pending == 1 else 'are'} waiting to be sorted.", [("Sort Now", "sort now"), ("Examples", "help")]
+        return "I can find, open, count or tidy up your files whenever you need.", [("This Week", "what did you sort this week"), ("Examples", "help")]
+
+    def _facts(self) -> str:
+        bits = [self._state_summary()]
+        try:
+            counts = self.host.store.get_category_counts()
+            if counts:
+                top = sorted(counts.items(), key=lambda kv: -kv[1])[:4]
+                bits.append(f"{sum(counts.values())} files organized; top folders: " + ", ".join(f"{c} ({n})" for c, n in top))
+        except Exception:
+            pass
+        return "; ".join(b for b in bits if b)
 
     def _split_steps(self, raw_text: str, from_voice: bool) -> Optional[List[AgentIntent]]:
         """'sort now, then tell me what you sorted' -> [organize, recent_activity] (all must be understood)."""
@@ -243,7 +335,7 @@ class AgentSession:
         """Understand and execute. Returns (intent, result); result is None when nothing ran."""
         steps = self._split_steps(raw_text, from_voice)
         if steps:
-            self.open_followup()
+            self.listen_once_until = 0.0
             self.pending = None
             needs_yes = [s for s in steps if always_confirm(s.action) or (is_risky(s.action) and self._confirm_risky())]
             if needs_yes:
@@ -259,8 +351,11 @@ class AgentSession:
         if intent.action == "ignored":
             return intent, None
 
-        # Any accepted utterance keeps the conversation open
-        self.open_followup()
+        # "drop" on its own opens the mic for the next request; anything else uses it up
+        if intent.action == "activate":
+            self.open_followup()
+        else:
+            self.listen_once_until = 0.0
 
         # ---- confirmations
         if intent.action in ("confirm", "cancel"):
@@ -286,10 +381,7 @@ class AgentSession:
             if intent.had_wake:
                 phrase = rules_nlu.split_wake(phrase, anywhere=from_voice)[1]
             self._last_unknown = (self._clock(), phrase)
-            return intent, self._finish(
-                raw_text,
-                ToolResult(rules_nlu.UNKNOWN_REPLY, speak="I didn't understand that.", ok=False, suggestions=[("Examples", "help")]),
-            )
+            return self._smart_fallback(intent, raw_text, phrase)
 
         if always_confirm(intent.action) or (is_risky(intent.action) and self._confirm_risky()):
             question = ""
@@ -320,6 +412,7 @@ class AgentSession:
             result = ToolResult(f"That didn't work: {exc}", ok=False)
         if result.records:
             self.last_records = list(result.records)
+            self.last_paths = []
         if intent.action == "search":
             self.last_query = str((intent.args or {}).get("query") or intent.query or "")
         if result.undo is not None:

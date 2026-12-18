@@ -570,6 +570,7 @@ def test_main_window_agent_integration(tmp_path):
     cfg = DropSortConfig(
         watch_dirs=[str(dl)], onboarding_completed=True, privacy_consent_accepted=True, auto_watch=True,
         start_at_login=False, auto_check_updates=False, floating_folder_enabled=True, voice_agent_enabled=False,
+        agent_local_ai=False,  # never depend on a running Ollama in tests
     )
     store = HistoryStore(tmp_path / "w.db")
     cfg_path = tmp_path / "cfg.json"
@@ -594,6 +595,21 @@ def test_main_window_agent_integration(tmp_path):
         with patch.object(win, "_show_avatar_popup") as pop:
             win._agent_check_watches(rec)
         assert pop.called and "Bank_Statement_Dec.pdf" in ff.reply_lbl.text()
+        # the mic is always on, but the UI only shows listening after "drop"
+        ff.set_expanded(False)
+        win.agent_session.followup_until = 0.0
+        win._voice_awake_until = 0.0
+        with patch.object(win.agent_speaker, "play_cue") as cue:
+            win._on_voice_partial("so anyway we went to the store")
+            win._on_voice_hearing(True, 0.8)
+            assert ff.command_input.placeholderText() == ff.DEFAULT_PLACEHOLDER and not ff._hearing
+            win._on_voice_partial("drop how many")
+            assert ff.command_input.placeholderText() == "Drop how many" and cue.call_args[0][0] == "wake"
+            win._on_voice_hearing(True, 0.8)
+            assert ff._hearing
+        win._voice_awake_until = 0.0
+        win._check_voice_awake()
+        assert ff.command_input.placeholderText() == ff.DEFAULT_PLACEHOLDER and not ff._hearing
         # speaker button in the panel header mutes / unmutes spoken replies and stays in sync
         assert cfg.voice_replies_enabled is True and "Click to mute" in ff.speaker_btn.toolTip()
         ff.speaker_btn.click()
@@ -649,7 +665,38 @@ def test_counting_questions(tmp_path):
     # counted files become "them" for follow-ups
     sess.handle("how many pdfs do we have")
     assert len(sess.last_records) == 2
-    assert sess.handle("how many files are pending")[0].action == "status"
+    assert sess.handle("how many files are pending")[0].action == "pending_files"
+
+
+def test_pending_questions_and_mishearings(tmp_path):
+    host, calls = _make_host(tmp_path)
+    plan = lambda cat: SimpleNamespace(classification=SimpleNamespace(category=cat))
+    host._all_plans = [plan("PDFs"), plan("PDFs"), plan("Images")]
+    sess = AgentSession(host)
+    for q in (
+        "how many pending files do i have",
+        "how many ending files do i have",  # "pending" misheard
+        "how many spending files",
+        "any pending files",
+        "what's waiting",
+        "how many files are left",
+        "how many files need sorting",
+        "how many files to sort",
+    ):
+        intent, res = sess.handle(q)
+        assert intent.action == "pending_files", q
+        assert res.reply.startswith("3 files waiting to be sorted"), (q, res.reply)
+    assert "Going to PDFs (2), Images (1)." in res.reply
+    assert [c for c in res.suggestions if c[0] == "Sort Now"]
+    # the Review chip opens Preview
+    sess.handle("review pending files")
+    assert ("show",) in calls and ("page", 1) in calls
+    host._all_plans = []
+    assert sess.handle("how many pending files")[1].reply == "Nothing waiting. Every file is sorted."
+    # neighbours keep their meaning
+    assert sess.handle("anything waiting for review")[0].action == "pending_review"
+    assert sess.handle("how many files did you sort today")[0].action == "recent_activity"
+    assert sess.handle("how many files do we have")[0].action == "count_files"
 
 
 def test_mute_unmute_and_stop_speaking(tmp_path):
@@ -684,3 +731,149 @@ def test_llm_count_tool_call():
     i = _intent_from_call("count_files", {"file_type": "pdf", "folder": "Invoices & Receipts"}, ["PDFs/Invoices & Receipts"])
     assert i.action == "count_files" and i.args["file_type"] == "pdf" and i.args["subcategory"] == "Invoices & Receipts"
     assert _intent_from_call("mute_replies", {}, []).action == "mute_replies"
+
+
+def _disk_host(tmp_path):
+    host, calls = _host2(tmp_path)
+    root = tmp_path / "Downloads"
+    host.config.watch_dirs = [str(root)]
+    # files DropSort never sorted, sitting in folders on disk
+    (root / "Cars").mkdir()
+    (root / "Cars" / "red_car_photo.jpg").write_bytes(b"x" * 5000)
+    (root / "Cars" / "Old Trips").mkdir()
+    (root / "Cars" / "Old Trips" / "car_2019.png").write_bytes(b"x" * 100)
+    (root / "loose_notes.txt").write_text("hi")
+    return host, calls
+
+
+def test_folder_questions(tmp_path):
+    host, _calls = _disk_host(tmp_path)
+    host.add("Big.pdf", "PDFs", "Invoices & Receipts", size=900_000)
+    sess = AgentSession(host)
+    intent, res = sess.handle("in downloads how many folder i have")
+    assert intent.action == "folder_info"
+    # Cars, Images, PDFs at the top level of Downloads
+    assert res.reply.startswith("3 folders in Downloads"), res.reply
+    assert "including subfolders" in res.reply and "1 file not in any folder." in res.reply
+    _i, res = sess.handle("list my folders")
+    assert res.reply.startswith("Folders in Downloads") and "Cars: 2 files" in res.reply
+    _i, res = sess.handle("which folder has the most files")
+    assert "has the most files" in res.reply
+    _i, res = sess.handle("what is the biggest folder")
+    assert res.reply.startswith("PDFs is the largest folder")
+    _i, res = sess.handle("what is in the cars folder")
+    assert res.reply.startswith("Downloads / Cars") and "Old Trips" in res.reply
+    with patch("dropsort.platform_utils.open_file", return_value=True) as op:
+        _i, res = sess.handle("open the old trips folder")
+    assert op.call_args[0][0].name == "Old Trips" and res.reply == "Opened Downloads / Cars / Old Trips."
+    assert "No folder named" in sess.handle("what is in the zebra folder")[1].reply
+
+
+def test_where_is_file_finds_unsorted_files_on_disk(tmp_path):
+    host, _calls = _disk_host(tmp_path)
+    sess = AgentSession(host)
+    for q in ("can you tell me where is the car image in which folder", "which folder has the car photo", "where is the car image"):
+        intent, res = sess.handle(q)
+        assert intent.action == "search", q
+        assert "red_car_photo.jpg, in Downloads / Cars" in res.reply or "car_2019.png" in res.reply, res.reply
+    assert res.reply.startswith("2 images matching car") and "Also in: Downloads / Cars" in res.reply
+    with patch("dropsort.platform_utils.open_file", return_value=True) as op:
+        sess.handle("open the second one")
+    assert op.call_args[0][0].name in ("car_2019.png", "red_car_photo.jpg")
+
+
+def test_smart_open_by_description(tmp_path):
+    host, _calls = _disk_host(tmp_path)
+    sess = AgentSession(host)
+    with patch("dropsort.platform_utils.open_file", return_value=True) as op:
+        intent, res = sess.handle("open the stripe invoice")  # in DropSort's history
+        assert intent.action == "open_file" and op.call_args[0][0].name == "Stripe_Invoice_42.pdf"
+        assert res.reply.startswith("Opened Stripe_Invoice_42.pdf")
+        intent, res = sess.handle("can you open the red car photo")  # only on disk
+        assert op.call_args[0][0].name == "red_car_photo.jpg" and "from Downloads / Cars" in res.reply
+        intent, res = sess.handle("open my latest pdf")
+        assert intent.action == "open_last" and op.call_args[0][0].suffix == ".pdf"
+    _i, res = sess.handle("open the unicorn spreadsheet")
+    assert not res.ok and "couldn't find" in res.reply
+
+
+def test_no_dead_ends(tmp_path):
+    host, _calls = _disk_host(tmp_path)
+    sess = AgentSession(host)
+    # small talk knows the state of things
+    host._all_plans = ["a", "b"]
+    _i, res = sess.handle("how are you")
+    assert res.reply == "All good. 2 files are waiting to be sorted." and res.suggestions[0][0] == "Sort Now"
+    assert "I'm DropSort" in sess.handle("who are you")[1].reply
+    assert sess.handle("what time is it")[1].reply.startswith("It's ")
+    assert sess.handle("what's the date")[1].reply.startswith("Today is ")
+    # unknown phrasing with a file in it becomes a search
+    intent, res = sess.handle("I lost my stripe invoice somewhere")
+    assert intent.action == "search" and "Stripe_Invoice_42.pdf" in res.reply
+    # no file words: suggest the closest command instead of "not a command"
+    intent, res = sess.handle("pause for thirty minute")
+    assert intent.action == "pause" or "Did you mean" in res.reply
+    _i, res = sess.handle("hows teh weather looking")
+    assert "not sure" in res.reply and "Not a command" not in res.reply
+    # with local AI available, it answers conversationally
+    sess.converse = lambda text, **kw: "I can't check the weather, but I can tell you what you downloaded today."
+    _i, res = sess.handle("hows teh weather looking")
+    assert res.reply.startswith("I can't check the weather")
+
+
+def test_chat_sentence_is_tidied():
+    from dropsort.agent.llm_nlu import tidy_chat_sentence
+
+    assert tidy_chat_sentence("I'm not capable of checking the weather, but I can help.") == "That's outside what I do."
+    assert tidy_chat_sentence("Jokes aren't my thing! I can summarize the top 5 jokes.") == "Jokes aren't my thing."
+    assert tidy_chat_sentence("I can't check the weather, but I can find a recipe.") == "I can't check the weather."
+    assert tidy_chat_sentence("I can summarize your folders for you.") is None  # pure offer: replaced by a real one
+
+
+def test_sticky_wake_word_survives_engine_revision():
+    # Real sequence from the speech log: "Drop how many" was revised to "How many folders do we have"
+    seg = UtteranceSegmenter(stable_secs=0.9)
+    t = 0.0
+    for text in ["Drop", "Drop how", "Drop how many", "How many folder", "How many folders do we have"]:
+        t += 0.2
+        assert seg.feed(text, final=False, now=t, session=3) is None
+    out = seg.tick(t + 1.0)
+    assert out == "drop How many folders do we have"
+    assert parse(out, require_wake_word=True).action == "folder_info"
+    # the next utterance in the same session has no wake word: not prefixed
+    seg.feed("How many folders do we have the weather", final=False, now=t + 2, session=3)
+    seg.feed("I want to know", final=False, now=t + 3, session=3)
+    assert seg.tick(t + 5) == "I want to know"
+
+
+def test_wake_soundalikes_only_with_a_real_command():
+    assert parse("True are you listening", require_wake_word=True).action == "ignored"  # small talk: not trusted
+    assert parse("True how many folders do we have", require_wake_word=True).action == "folder_info"
+    assert parse("Drew pause for 10 minutes", require_wake_word=True).action == "pause"
+    assert parse("true story bro", require_wake_word=True).action == "ignored"
+    assert parse("drew a picture yesterday", require_wake_word=True).action == "ignored"
+
+
+def test_voice_only_activates_on_drop(tmp_path):
+    host, _calls = _host2(tmp_path)
+    clock = [100.0]
+    sess = AgentSession(host, clock=lambda: clock[0])
+    assert sess.handle("How many folders do we have", from_voice=True)[0].action == "ignored"
+    assert sess.handle("drop how many files do we have", from_voice=True)[0].action == "count_files"
+    # strict: no conversation mode after an answer
+    assert sess.handle("how many pdfs do we have", from_voice=True)[0].action == "ignored"
+    # "drop" on its own, a pause, then the request: answered once
+    assert sess.handle("drop", from_voice=True)[0].action == "activate"
+    clock[0] += 3
+    assert sess.handle("how many pdfs do we have", from_voice=True)[0].action == "count_files"
+    assert sess.handle("how many images do we have", from_voice=True)[0].action == "ignored"
+    # the window after a bare "drop" expires
+    sess.handle("drop", from_voice=True)
+    clock[0] += 20
+    assert sess.handle("how many pdfs do we have", from_voice=True)[0].action == "ignored"
+    # a bare yes / no only when DropSort is asking something
+    assert sess.handle("no", from_voice=True)[0].action == "ignored"
+    intent, _res = sess.handle("drop move today's screenshots to Taxes", from_voice=True)
+    assert intent.action == "confirm_needed"
+    assert sess.handle("no", from_voice=True)[0].action == "cancel"
+    assert sess.handle("hello", from_voice=True)[0].action == "ignored"

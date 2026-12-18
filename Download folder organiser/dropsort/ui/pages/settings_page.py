@@ -284,6 +284,8 @@ def build_settings_page(win: DropSortMainWindow) -> QWidget:
     win.sw_voice_replies = MaterialSwitch(getattr(win.config, "voice_replies_enabled", True), win.palette)
     _add_row(0, sec0_rows, "Spoken replies", "Read replies aloud using the system voice. The microphone is ignored while DropSort is speaking.", win.sw_voice_replies, "voice speak reply tts talk back sound")
 
+    win.sw_agent_local_ai = MaterialSwitch(getattr(win.config, "agent_local_ai", True), win.palette)
+    _add_row(0, sec0_rows, "Smart understanding", "When a request isn't a known command, ask the local AI model (Ollama) on this computer to understand it and answer naturally.", win.sw_agent_local_ai, "ollama local ai smart understanding agent llm natural")
     win.sw_agent_confirm = MaterialSwitch(getattr(win.config, "agent_confirm_risky", True), win.palette)
     win.sw_agent_hotkey = MaterialSwitch(getattr(win.config, "agent_global_hotkey", True), win.palette)
     _add_row(0, sec0_rows, "Talk hotkey (Ctrl+Shift+Space)", "Press Ctrl+Shift+Space in any app, then speak. No wake word needed. Recommended in noisy rooms.", win.sw_agent_hotkey, "hotkey push to talk shortcut global agent voice")
@@ -305,7 +307,7 @@ def build_settings_page(win: DropSortMainWindow) -> QWidget:
         win.default_page_combo.setCurrentIndex(dp_idx)
     _add_row(0, sec0_rows, "Start page", "The page shown when DropSort opens.", win.default_page_combo, "start page view tab", is_last=True)
 
-    win._switches.extend([win.sw_auto_watch, win.sw_startup_org, win.sw_autostart, win.sw_launch_tray, win.sw_minimize_tray, win.sw_floating_folder, win.sw_voice_agent, win.sw_voice_replies, win.sw_agent_confirm, win.sw_agent_hotkey, win.sw_agent_recap, win.sw_remember_geometry])
+    win._switches.extend([win.sw_auto_watch, win.sw_startup_org, win.sw_autostart, win.sw_launch_tray, win.sw_minimize_tray, win.sw_floating_folder, win.sw_voice_agent, win.sw_voice_replies, win.sw_agent_local_ai, win.sw_agent_confirm, win.sw_agent_hotkey, win.sw_agent_recap, win.sw_remember_geometry])
     win.settings_stack.addWidget(_build_section_scroll(sec0_rows, top_widgets=[preset_row_wrap]))
     win._sync_settings_preset_cards()
 

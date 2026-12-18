@@ -145,6 +145,7 @@ from dropsort.voice_agent import (
     build_voice_vocabulary,
     inspect_macos_speech_pack_status,
     make_ollama_parser,
+    make_ollama_converser,
     make_ollama_summarizer,
     open_voice_privacy_settings,
 )
@@ -331,12 +332,19 @@ class DropSortMainWindow(QMainWindow):
         self.floating_folder.position_changed.connect(self._on_floating_folder_moved)
         self.voice_listener = VoiceCommandListener(self)
         self.voice_listener.command_heard.connect(lambda txt: self.execute_agent_command(txt, from_voice=True))
-        self.voice_listener.partial_heard.connect(self.floating_folder.set_caption)
-        self.voice_listener.hearing_changed.connect(self.floating_folder.set_hearing_state)
+        # The mic stays on to catch "drop", but the UI only shows listening once you've said it
+        self.voice_listener.partial_heard.connect(self._on_voice_partial)
+        self.voice_listener.hearing_changed.connect(self._on_voice_hearing)
+        self._voice_awake_until = 0.0
+        self._voice_awake_timer = QTimer(self)
+        self._voice_awake_timer.setInterval(500)
+        self._voice_awake_timer.timeout.connect(self._check_voice_awake)
         self.voice_listener.state_changed.connect(self._on_voice_state_changed)
         # Agent brain: rules first, local Ollama tool-calling when allowed (re-read each call
         # so Settings changes apply immediately).
-        self.agent_session = AgentSession(self, llm=self._agent_llm, summarizer=self._agent_summarize)
+        self.agent_session = AgentSession(
+            self, llm=self._agent_llm, summarizer=self._agent_summarize, converse=self._agent_converse
+        )
         self.agent_speaker = AgentSpeaker(self)
         self.agent_speaker.speaking_changed.connect(self.voice_listener.set_suppressed)
         # Clicking the folder while it's talking cuts the reply off (the mic is muted during speech)
@@ -3863,7 +3871,7 @@ class DropSortMainWindow(QMainWindow):
         voice_on = bool(getattr(self, "voice_listener", None) and self.voice_listener.is_listening)
         if voice_on:
             self.agent_speaker.stop()
-            self.agent_session.followup_until = max(self.agent_session.followup_until, time.monotonic() + 12)
+            self.agent_session.listen_once_until = time.monotonic() + 12  # one request, no "drop" needed
             self.agent_speaker.play_cue("wake")
             msg = "Listening. Speak your request, no wake word needed."
         else:
@@ -4092,6 +4100,48 @@ class DropSortMainWindow(QMainWindow):
             elif intent.action != "activate":
                 self.agent_speaker.play_cue("ok" if result.ok else "error")
         return intent
+
+    VOICE_AWAKE_SECONDS = 6.0  # listening UI stays up this long after the last words addressed to us
+
+    def _voice_is_awake(self) -> bool:
+        return time.monotonic() < self._voice_awake_until or self.agent_session.in_followup()
+
+    def _wake_voice_ui(self) -> None:
+        first = time.monotonic() >= self._voice_awake_until and not self.agent_session.in_followup()
+        self._voice_awake_until = time.monotonic() + self.VOICE_AWAKE_SECONDS
+        if first:
+            self.agent_speaker.play_cue("wake")
+            self.floating_folder.orb.trigger_blink()
+        if not self._voice_awake_timer.isActive():
+            self._voice_awake_timer.start()
+
+    def _on_voice_partial(self, text: str) -> None:
+        """Live caption only for speech addressed to DropSort ("drop …", or during a conversation)."""
+        from dropsort.agent.rules_nlu import has_leading_wake, leading_soundalike, normalize
+
+        if text and (has_leading_wake(text) or leading_soundalike(normalize(text))):
+            self._wake_voice_ui()
+        if self._voice_is_awake():
+            if text:
+                self._voice_awake_until = max(self._voice_awake_until, time.monotonic() + self.VOICE_AWAKE_SECONDS)
+            self.floating_folder.set_caption(text)
+            if not self._voice_awake_timer.isActive():
+                self._voice_awake_timer.start()
+
+    def _on_voice_hearing(self, hearing: bool, level: float = 0.0) -> None:
+        if self._voice_is_awake():
+            self.floating_folder.set_hearing_state(hearing, level)
+
+    def _check_voice_awake(self) -> None:
+        if self._voice_is_awake():
+            return
+        self._voice_awake_timer.stop()
+        self.floating_folder.set_caption("")
+        self.floating_folder.set_hearing_state(False, 0.0)
+
+    def _agent_converse(self, text: str, **kwargs):
+        converser = make_ollama_converser(self.config)
+        return converser(text, **kwargs) if converser is not None else None
 
     def _agent_summarize(self, text: str, filename: str):
         summarizer = make_ollama_summarizer(self.config)
@@ -6188,6 +6238,7 @@ class DropSortMainWindow(QMainWindow):
             ("sw_voice_agent", getattr(self.config, "voice_agent_enabled", False)),
             ("sw_voice_agent_ai", getattr(self.config, "voice_agent_enabled", False)),
             ("sw_voice_replies", getattr(self.config, "voice_replies_enabled", True)),
+            ("sw_agent_local_ai", getattr(self.config, "agent_local_ai", True)),
             ("sw_agent_confirm", getattr(self.config, "agent_confirm_risky", True)),
             ("sw_agent_hotkey", getattr(self.config, "agent_global_hotkey", True)),
             ("sw_agent_recap", getattr(self.config, "agent_weekly_recap", True)),
@@ -6597,6 +6648,8 @@ class DropSortMainWindow(QMainWindow):
             self.config.voice_replies_enabled = self.sw_voice_replies.isChecked()
             if hasattr(self, "floating_folder"):
                 self.floating_folder.set_replies_enabled(self.config.voice_replies_enabled)
+        if hasattr(self, "sw_agent_local_ai"):
+            self.config.agent_local_ai = self.sw_agent_local_ai.isChecked()
         if hasattr(self, "sw_agent_confirm"):
             self.config.agent_confirm_risky = self.sw_agent_confirm.isChecked()
         if hasattr(self, "sw_agent_recap"):
