@@ -2310,7 +2310,10 @@ class DropSortMainWindow(QMainWindow):
             self._render_dry_run_plans(plans)
         else:
             self._preview_dirty = True
-            self.dry_run_summary.setText(f"{len(self._filtered_plans(plans))} pending file(s)")
+            n_pending = len(self._filtered_plans(plans))
+            self.dry_run_summary.setText(
+                "No pending files" if n_pending == 0 else f"{n_pending} pending {'file' if n_pending == 1 else 'files'}"
+            )
         self._update_summary_tiles()
         self._update_preview_badge()
 
@@ -2436,7 +2439,9 @@ class DropSortMainWindow(QMainWindow):
         self.fab_btn.set_loading(False)
         if hasattr(self, "floating_folder"):
             self.floating_folder.set_agent_state(organizing=False)
-        self.apply_selected_btn.setEnabled(True)
+        # Re-derive from the preview list: re-enabling blindly left "Organize selected"
+        # clickable with nothing pending.
+        self._update_preview_selection_count()
         self.progress_strip.finish()
         errors = list(getattr(self.organizer, "last_errors", []))
         if not errors and records:

@@ -5016,6 +5016,18 @@ def test_preview_selection_buttons_disabled_without_pending_files(tmp_path: Path
     )
     with patch.object(DropSortConfig, "config_path", return_value=tmp_path / "cfg.json"):
         win = DropSortMainWindow(cfg, HistoryStore(db_path=tmp_path / "hist.db"))
+        # The startup scan fires ~60 ms after construction and rewrites the summary;
+        # let it finish first so slow machines don't race the assertions below.
+        import time
+
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            app.processEvents()
+            worker = win._scan_worker
+            if worker is not None and not worker.isRunning():
+                break
+            time.sleep(0.02)
+        app.processEvents()
         win._render_dry_run_plans([])
         app.processEvents()
         for btn in (win.select_all_btn, win.trash_selected_btn, win.apply_selected_btn):
