@@ -15,10 +15,10 @@
 		<dict>
 			<key>cdhash</key>
 			<data>
-			faBZdNDyZfz5Wq9fgKBMshqC+LE=
+			fPF/YnHfHvurBZbX+XNLK+Wy1yg=
 			</data>
 			<key>requirement</key>
-			<string>cdhash H"7da05974d0f265fcf95aaf5f80a04cb21a82f8b1" or cdhash H"e234cf4973158e73c947ebcc753f2ea5e4ba68f8"</string>
+			<string>cdhash H"7cf17f6271df1efbab0596d7f9734b2be5b2d728" or cdhash H"d7571d69e83239441e51267add746d2f20f75837"</string>
 		</dict>
 		<key>Resources/DropSort.icns</key>
 		<dict>

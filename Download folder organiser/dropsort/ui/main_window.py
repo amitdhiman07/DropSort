@@ -21,7 +21,7 @@ from PySide6.QtCore import (
     QTimer,
     Signal,
 )
-from PySide6.QtGui import QAction, QCloseEvent, QColor, QIcon, QKeySequence, QPalette
+from PySide6.QtGui import QAction, QCloseEvent, QColor, QIcon, QKeySequence, QPalette, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -137,6 +137,24 @@ from dropsort.ui.shortcuts import (
 from dropsort.ui.pages import build_rules_page, build_settings_page
 from dropsort.ui.popup_widget import AvatarNotificationWidget
 from dropsort.agent import AgentSession
+from dropsort.agent.agent import BACKGROUND_SAFE as AGENT_BACKGROUND_SAFE
+
+
+class _AgentWorker(QThread):
+    """Runs the slow half of an agent request (local AI, PDF reading, folder scans) off the UI thread."""
+
+    done = Signal(object)
+
+    def __init__(self, fn, parent=None) -> None:
+        super().__init__(parent)
+        self._fn = fn
+
+    def run(self) -> None:
+        try:
+            out = self._fn()
+        except Exception as exc:  # reported on the UI thread
+            out = exc
+        self.done.emit(out)
 from dropsort.agent.hotkey import GlobalHotkey
 from dropsort.agent.tts import AgentSpeaker
 from dropsort.voice_agent import (
@@ -197,6 +215,11 @@ class DropSortMainWindow(QMainWindow):
 
     file_organized_signal = Signal(object)
     watcher_error_signal = Signal(str)
+    # Sunny edits documents on worker threads too: windows are refreshed on the UI thread via these
+    _doc_saved_signal = Signal(str, object)
+    _doc_removed_signal = Signal(str)
+    _ui_call_signal = Signal(object)  # a plan step running in the background that must touch the UI
+    _agent_progress_signal = Signal(str)
     watcher_stage_signal = Signal(str, str)
     review_needed_signal = Signal(str, str)
 
@@ -210,6 +233,10 @@ class DropSortMainWindow(QMainWindow):
         super().__init__()
         self.config = config
         self.store = store
+        from dropsort.agent.memory import MemoryStore
+
+        # Keep Sunny's memory next to history.db (tests + app-data share one folder)
+        self.memory_store = MemoryStore(db_path=Path(store.db_path).parent / "sunny_memory.db")
         self._start_in_tray = bool(start_in_tray or getattr(config, "launch_in_tray", False))
         self._first_show = True
         self.organizer = Organizer(self.config, self.store)
@@ -311,6 +338,7 @@ class DropSortMainWindow(QMainWindow):
         self.floating_folder = FloatingFolderAgentWindow(self.palette)
         self.floating_folder.place_default_or_saved(getattr(self.config, "floating_folder_pos", ""))
         self.floating_folder.command_submitted.connect(lambda txt: self.execute_agent_command(txt, from_voice=False))
+        self.floating_folder.feedback_given.connect(self._on_agent_feedback)
         self.floating_folder.files_dropped.connect(self._organize_dropped_paths)
         self.floating_folder.voice_toggled.connect(self._on_voice_agent_setting_toggled)
         self.floating_folder.replies_toggled.connect(
@@ -329,13 +357,23 @@ class DropSortMainWindow(QMainWindow):
         self.floating_folder.open_app_requested.connect(lambda: (self._agent_learn("open"), self._show_window()))
         self.floating_folder.restart_requested.connect(self._relaunch_app)
         self.floating_folder.mic_settings_requested.connect(open_voice_privacy_settings)
+        self.floating_folder.stop_requested.connect(self._stop_agent_work)
         self.floating_folder.position_changed.connect(self._on_floating_folder_moved)
+        self.floating_folder.expanded_changed.connect(self._on_sunny_bar_expanded)
+        self._agent_stop_requested = False
         self.voice_listener = VoiceCommandListener(self)
+        self.voice_listener.set_pause(float(getattr(self.config, "voice_pause_secs", 1.5) or 1.5))
         self.voice_listener.command_heard.connect(lambda txt: self.execute_agent_command(txt, from_voice=True))
         # The mic stays on to catch "drop", but the UI only shows listening once you've said it
         self.voice_listener.partial_heard.connect(self._on_voice_partial)
         self.voice_listener.hearing_changed.connect(self._on_voice_hearing)
         self._voice_awake_until = 0.0
+        self._doc_saved_signal.connect(self._refresh_doc_window)
+        self._doc_removed_signal.connect(self._close_doc_window)
+        self._ui_call_signal.connect(self._do_ui_call)
+        self._agent_progress_signal.connect(self._show_agent_progress)
+        self._agent_worker: Optional[_AgentWorker] = None
+        self._agent_queue: List[Tuple[str, bool]] = []
         self._voice_awake_timer = QTimer(self)
         self._voice_awake_timer.setInterval(500)
         self._voice_awake_timer.timeout.connect(self._check_voice_awake)
@@ -345,10 +383,16 @@ class DropSortMainWindow(QMainWindow):
         self.agent_session = AgentSession(
             self, llm=self._agent_llm, summarizer=self._agent_summarize, converse=self._agent_converse
         )
+        self._refresh_learning_status()
         self.agent_speaker = AgentSpeaker(self)
-        self.agent_speaker.speaking_changed.connect(self.voice_listener.set_suppressed)
+        self.agent_speaker.speaking_changed.connect(
+            lambda speaking: self.voice_listener.set_suppressed(speaking, self.agent_speaker.current_text)
+        )
+        self.agent_speaker.voice = str(getattr(self.config, "agent_voice", "") or "")
+        self._agent_followup_pending = False
+        self.agent_speaker.speaking_changed.connect(lambda speaking: (not speaking) and self._maybe_open_followup())
         # Clicking the folder while it's talking cuts the reply off (the mic is muted during speech)
-        self.floating_folder.orb.clicked.connect(lambda: self.agent_speaker.is_speaking() and self.agent_speaker.stop())
+        self.floating_folder.orb.clicked.connect(lambda: self.agent_speaker.is_speaking and self.agent_speaker.stop())
         self._agent_nudge_timer = QTimer(self)
         self._agent_nudge_timer.setInterval(20 * 60 * 1000)
         self._agent_nudge_timer.timeout.connect(self._agent_proactive_nudge)
@@ -358,6 +402,25 @@ class DropSortMainWindow(QMainWindow):
         self._agent_recap_timer.timeout.connect(self._agent_weekly_recap)
         self._agent_recap_timer.start()
         QTimer.singleShot(90 * 1000, self._agent_weekly_recap)
+        # Understand what's inside images and documents (local models), so the agent can find by content
+        from dropsort.agent.smart_index import BackgroundIndexer
+
+        self.smart_indexer = BackgroundIndexer(self.store, self.config)
+        self._smart_index_timer = QTimer(self)
+        self._smart_index_timer.setInterval(20 * 60 * 1000)
+        self._smart_index_timer.timeout.connect(self._run_smart_index)
+        self._smart_index_timer.start()
+        self._smart_index_soon = QTimer(self)
+        self._smart_index_soon.setSingleShot(True)
+        self._smart_index_soon.setInterval(30 * 1000)  # batch a burst of new downloads into one pass
+        self._smart_index_soon.timeout.connect(self._run_smart_index)
+        if os.environ.get("QT_QPA_PLATFORM") != "offscreen":
+            QTimer.singleShot(45 * 1000, self._run_smart_index)
+            QTimer.singleShot(8 * 1000, self._warm_up_agent_model)
+            self._local_reminder_timer = QTimer(self)
+            self._local_reminder_timer.setInterval(30 * 1000)
+            self._local_reminder_timer.timeout.connect(self._check_local_reminders)
+            self._local_reminder_timer.start()
         # System-wide push-to-talk: Ctrl+Shift+Space from any app
         self.agent_hotkey = GlobalHotkey(self)
         self.agent_hotkey.activated.connect(self._agent_push_to_talk)
@@ -671,6 +734,46 @@ class DropSortMainWindow(QMainWindow):
         self.update_banner.update_clicked.connect(self._apply_pending_update)
         main_layout.addWidget(self.update_banner)
 
+        # Skydive-style status: the window names what DropSort is doing right now.
+        self.sky_bar = QFrame()
+        self.sky_bar.setObjectName("DropSortSkyBar")
+        self.sky_bar.setFixedHeight(46)
+        sky_lay = QHBoxLayout(self.sky_bar)
+        sky_lay.setContentsMargins(8, 7, 14, 7)
+        sky_lay.setSpacing(10)
+        sky_lay.setAlignment(Qt.AlignmentFlag.AlignVCenter)
+        self.sky_icon = QLabel()
+        self.sky_icon.setFixedSize(32, 32)
+        self.sky_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        sky_lay.addWidget(self.sky_icon)
+        self.sky_state = QLabel("Watching")
+        self.sky_state.setObjectName("DropSortSkyState")
+        self.sky_state.setAlignment(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft)
+        self.sky_state.setFixedHeight(32)
+        sky_lay.addWidget(self.sky_state, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.sky_step = QLabel("· Latest")
+        self.sky_step.setObjectName("DropSortSkyStep")
+        self.sky_step.setAlignment(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft)
+        self.sky_step.setFixedHeight(32)
+        sky_lay.addWidget(self.sky_step, 1, Qt.AlignmentFlag.AlignVCenter)
+        self._sky_working = ""
+        self.sky_bar.setMinimumWidth(320)
+        self.sky_bar.setMaximumWidth(460)
+        sky_row = QHBoxLayout()
+        sky_row.setContentsMargins(0, 0, 0, 0)
+        sky_row.addStretch(1)
+        sky_row.addWidget(self.sky_bar)
+        sky_row.addStretch(1)
+        main_layout.addLayout(sky_row)
+        self.sky_bar.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.sky_bar.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.sky_bar.setToolTip("Open Sunny")
+        self.sky_bar.installEventFilter(self)
+        self.sky_state.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.sky_step.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.sky_icon.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._style_sky_bar()
+
         # Top Command Bar
         top_bar = QHBoxLayout()
         top_bar.setSpacing(10)
@@ -683,6 +786,7 @@ class DropSortMainWindow(QMainWindow):
         top_bar.addWidget(self.search_bar, stretch=1)
 
         self.status_badge = StatusBadge(self.palette)
+        self.status_badge.hide()
         top_bar.addWidget(self.status_badge)
 
         self.toggle_watch_btn = QPushButton()
@@ -723,6 +827,7 @@ class DropSortMainWindow(QMainWindow):
 
         # Animated Progress Strip
         self.progress_strip = ProgressStrip(self.palette)
+        self.progress_strip.set_status_callback(self._on_sky_progress)
         main_layout.addWidget(self.progress_strip)
 
         # Page Header
@@ -1627,6 +1732,16 @@ class DropSortMainWindow(QMainWindow):
                 app_inst.removeEventFilter(self.tooltip_manager)
         self.watcher.stop()
         self.store.close()
+        if hasattr(self, "memory_store"):
+            try:
+                self.memory_store.close()
+            except Exception:
+                pass
+        if hasattr(self, "improve_store"):
+            try:
+                self.improve_store.close()
+            except Exception:
+                pass
         event.accept()
 
     def _quit_app(self) -> None:
@@ -1637,10 +1752,25 @@ class DropSortMainWindow(QMainWindow):
             if app_inst is not None:
                 app_inst.removeEventFilter(self.tooltip_manager)
         self.watcher.stop()
+        if hasattr(self, "smart_indexer"):
+            self.smart_indexer.stop(wait=2.0)
+        if getattr(self, "_agent_worker", None) is not None:
+            self._agent_queue.clear()
+            self._agent_worker.wait(3000)  # let a local-AI answer finish (bounded by its own timeout)
         if hasattr(self, "agent_hotkey"):
             self.agent_hotkey.unregister()
         if hasattr(self, "agent_speaker"):
             self.agent_speaker.stop()
+        if hasattr(self, "memory_store"):
+            try:
+                self.memory_store.close()
+            except Exception:
+                pass
+        if hasattr(self, "improve_store"):
+            try:
+                self.improve_store.close()
+            except Exception:
+                pass
         self.tray.hide()
         QApplication.quit()
 
@@ -1977,6 +2107,11 @@ class DropSortMainWindow(QMainWindow):
         return "folder"
 
     def eventFilter(self, watched, event) -> bool:  # noqa: N802
+        if watched is getattr(self, "sky_bar", None) and event.type() == QEvent.Type.MouseButtonRelease:
+            if hasattr(self, "floating_folder"):
+                self.floating_folder.set_expanded(True)
+                self.floating_folder.command_input.setFocus()
+            return True
         if hasattr(self, "sidebar_hover_pill"):
             ev_t = event.type()
             if self._sidebar_collapsed and ev_t == QEvent.Type.Enter:
@@ -2979,10 +3114,12 @@ class DropSortMainWindow(QMainWindow):
                     if le is not None:
                         sync_lineedit_clear_icon(le, self.palette)
                 self.progress_strip.apply_palette(self.palette)
+                self._style_sky_bar()
                 self.toast.apply_palette(self.palette)
                 self.popup_widget.apply_palette(self.palette)
                 if hasattr(self, "floating_folder"):
                     self.floating_folder.apply_palette(self.palette)
+                    self.floating_folder.set_reduce_motion(reduce_anim)
                 if hasattr(self, "drop_overlay"):
                     self.drop_overlay.apply_palette(self.palette)
 
@@ -3187,6 +3324,7 @@ class DropSortMainWindow(QMainWindow):
         title, sub = titles[index]
         self.page_title.setText(title)
         self.page_subtitle.setText(sub)
+        self._refresh_sky_bar()
         self._refresh_nav_styles()
         if index == 1 and not self._all_plans:
             self._start_background_scan()
@@ -3829,6 +3967,62 @@ class DropSortMainWindow(QMainWindow):
             btn.style().unpolish(btn)
             btn.style().polish(btn)
 
+    def _style_sky_bar(self) -> None:
+        if not hasattr(self, "sky_bar"):
+            return
+        from dropsort.ui.theme import bar_chrome
+
+        font = self.palette.font_family
+        chrome = bar_chrome(self.palette)
+        sky_radius = 23 if self.palette.os_style == "macos" else chrome.radius_bar
+        self.sky_bar.setStyleSheet(
+            f"QFrame#DropSortSkyBar {{ background-color: {chrome.bg}; border: {chrome.border}; "
+            f"border-radius: {sky_radius}px; }}"
+            f"QFrame#DropSortSkyBar:hover {{ background-color: {chrome.bg_hover}; }}"
+        )
+        self.sky_state.setStyleSheet(
+            f"color: {chrome.text}; font-family: {font}; font-size: 13px; font-weight: 650; background: transparent;"
+        )
+        self.sky_step.setStyleSheet(
+            f"color: {chrome.text_muted}; font-family: {font}; font-size: 13px; background: transparent;"
+        )
+        icon = Path(__file__).resolve().parent / "dropsort_icon.png"
+        pix = QPixmap(str(icon))
+        if not pix.isNull():
+            self.sky_icon.setPixmap(
+                pix.scaled(22, 22, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+            )
+        icon_radius = 16 if self.palette.os_style == "macos" else 8
+        self.sky_icon.setStyleSheet(
+            f"background: {self.palette.bg_surface_alt}; border-radius: {icon_radius}px;"
+        )
+
+    def _on_sky_progress(self, detail: str) -> None:
+        self._sky_working = detail or ""
+        self._refresh_sky_bar()
+
+    def _on_sunny_bar_expanded(self, expanded: bool) -> None:
+        """One status bar at a time: the Sunny bar replaces the window bar while it is open."""
+        if hasattr(self, "sky_bar"):
+            self.sky_bar.setVisible(not bool(expanded))
+
+    def _refresh_sky_bar(self) -> None:
+        if not hasattr(self, "sky_state"):
+            return
+        if self._sky_working:
+            self.sky_state.setText("Working")
+            step = self._sky_working
+        else:
+            running = bool(getattr(self, "watcher", None) and self.watcher.is_running)
+            self.sky_state.setText("Watching" if running else "Paused")
+            step = self.page_title.text() if hasattr(self, "page_title") else "Latest"
+            if not running and getattr(self, "_snooze_remaining_secs", 0) > 0:
+                mins = max(1, (self._snooze_remaining_secs + 59) // 60)
+                step = f"{step} · {mins}m left"
+        if len(step) > 48:
+            step = step[:47].rstrip() + "…"
+        self.sky_step.setText("· " + step)
+
     def _sync_watch_state(self) -> None:
         running = self.watcher.is_running
         snooze_note = ""
@@ -3836,6 +4030,7 @@ class DropSortMainWindow(QMainWindow):
             mins = max(1, (self._snooze_remaining_secs + 59) // 60)
             snooze_note = f"{mins}m left"
         self.status_badge.set_watching(running, self.palette, snooze_note=snooze_note)
+        self._refresh_sky_bar()
         last_ts = self.store.get_last_sorted_timestamp()
         last_txt = f"Last sorted: {format_clock_time(last_ts)}" if last_ts else "No sorted files yet"
         missing_dirs = [d for d in self.config.watch_dirs if not Path(d).expanduser().exists()]
@@ -3876,7 +4071,7 @@ class DropSortMainWindow(QMainWindow):
             msg = "Listening. Speak your request, no wake word needed."
         else:
             msg = "Type a request, or drop files on the folder."
-        self.floating_folder.activate_expanded(msg)
+        self.floating_folder.activate_expanded(msg, focus_input=True)
         self.floating_folder.command_input.setFocus()
 
     def _toggle_floating_folder_from_tray(self) -> None:
@@ -3917,7 +4112,7 @@ class DropSortMainWindow(QMainWindow):
                 self._apply_voice_pack_indicator(pack, auto_expand=False, show_ready_restart=False)
             else:
                 self._apply_voice_pack_indicator(pack, auto_expand=False, show_ready_restart=False)
-                self.floating_folder.set_reply_text("Voice is on. Say “drop”, then your request.")
+                self.floating_folder.set_reply_text("Voice is on. Say “drop” or “Hey Sunny”, then your request.")
             return
 
         detail = self.voice_listener.last_detail or str(pack.get("detail") or "Microphone or OS Speech Recognition unavailable.")
@@ -4056,7 +4251,7 @@ class DropSortMainWindow(QMainWindow):
             self.floating_folder.set_agent_state(voice_active=active, voice_detail=detail)
             if active:
                 self.floating_folder.set_voice_download_state(False)
-                self.floating_folder.set_reply_text("Voice is on. Say “drop”, then your request.")
+                self.floating_folder.set_reply_text("Voice is on. Say “drop” or “Hey Sunny”, then your request.")
                 if hasattr(self, "voice_pack_status_lbl"):
                     self.voice_pack_status_lbl.setText("Listening offline")
                     self.voice_pack_bar.setVisible(False)
@@ -4073,9 +4268,299 @@ class DropSortMainWindow(QMainWindow):
         parser = make_ollama_parser(self.config)
         return parser(text, **kwargs) if parser is not None else None
 
+    agent_background = True  # run slow agent work on a worker thread (tests may switch this off)
+
     def execute_agent_command(self, raw_text: str, from_voice: bool = False) -> AgentIntent:
-        """Execute a typed or voice command through the agent (understand → confirm → act → reply)."""
-        intent, result = self.agent_session.handle(raw_text, from_voice=from_voice)
+        """Execute a typed or voice command through the agent (understand → confirm → act → reply).
+
+        The rules answer instantly on the UI thread. Anything slow (asking local AI, reading PDFs,
+        scanning folders) runs on a worker so the app never freezes; results come back here."""
+        sess = self.agent_session
+        self._flush_doc_windows()
+        self._agent_stop_requested = False
+        if from_voice and self.agent_speaker.is_speaking:
+            self.agent_speaker.stop()  # you spoke over Sunny ("yes", "stop"): stop talking and listen
+        if not self.agent_background:
+            intent, result = sess.handle(raw_text, from_voice=from_voice)
+            return self._present_agent_result(intent, result, from_voice)
+        if self._agent_worker is not None:
+            self._agent_queue.append((raw_text, from_voice))  # one request at a time, in order
+            self.floating_folder.activate_expanded("Got it — I'll do that next.")
+            return AgentIntent("queued")
+        # Rules-first understand so "open chrome then youtube" isn't sent to the AI planner
+        # just because it contains the word "then".
+        intent = sess.understand(raw_text, from_voice, use_llm=False)
+        if intent.action == "ignored":
+            return intent
+        # Instant local opens (apps / YouTube) — never wait on a background worker
+        if intent.action in ("browse_web", "launch_thing", "close_thing", "minimize_thing", "maximize_thing"):
+            intent, result = sess.handle(raw_text, from_voice=from_voice, intent=intent)
+            return self._present_agent_result(intent, result, from_voice)
+        if sess.is_plan(raw_text) and sess.pending is None and not sess.in_dialog() and intent.action == "unknown":
+            if sess._split_steps(raw_text, from_voice) is not None:  # every part is a known command: no AI needed
+                intent, result = sess.handle(raw_text, from_voice=from_voice)
+                return self._present_agent_result(intent, result, from_voice)
+            return self._start_agent_worker(lambda: sess.ai_plan(raw_text, from_voice), raw_text, from_voice)
+        if intent.action == "confirm" and sess.pending is not None and sess.pending.plan:
+            # an approved plan runs in the background; steps that touch the UI hop back to this thread
+            return self._start_agent_worker(lambda: sess.handle(raw_text, from_voice, intent=intent), raw_text, from_voice)
+        if intent.action == "confirm" and sess.pending is not None and sess.pending.intent.action in {"build_app", "revise_built"}:
+            self.floating_folder.set_thinking(True)
+            self._live_lines = []
+            label = "Researching, then updating…" if sess.pending.intent.action == "revise_built" else "Researching, then building…"
+            self.floating_folder.activate_expanded(label)
+            self.floating_folder.set_suggestions([])
+            return self._start_agent_worker(lambda: sess.handle(raw_text, from_voice, intent=intent), raw_text, from_voice)
+        if intent.action not in AGENT_BACKGROUND_SAFE:
+            intent, result = sess.handle(raw_text, from_voice=from_voice, intent=intent)
+            return self._present_agent_result(intent, result, from_voice)
+
+        # Instant feedback before Calendar/Reminders AppleScript (can take a few seconds)
+        if intent.action == "assistant_brief":
+            self.floating_folder.set_thinking(True)
+            self.floating_folder.activate_expanded("Gathering your day…")
+            self.floating_folder.set_suggestions([])
+        if intent.action == "look_screen":
+            self.floating_folder.set_thinking(True)
+            self.floating_folder.activate_expanded("Looking at your screen…")
+            self.floating_folder.set_suggestions([])
+        if intent.action == "click_screen":
+            self.floating_folder.set_thinking(True)
+            self.floating_folder.activate_expanded("Clicking…")
+            self.floating_folder.set_suggestions([])
+        if intent.action == "point_screen":
+            self.floating_folder.set_thinking(True)
+            self.floating_folder.activate_expanded("Pointing…")
+            self.floating_folder.set_suggestions([])
+        if intent.action in ("type_screen", "press_key"):
+            self.floating_folder.set_thinking(True)
+            self.floating_folder.activate_expanded("Typing…" if intent.action == "type_screen" else "Pressing the key…")
+            self.floating_folder.set_suggestions([])
+        if intent.action == "scroll_screen":
+            self.floating_folder.set_thinking(True)
+            self.floating_folder.activate_expanded("Scrolling…")
+            self.floating_folder.set_suggestions([])
+        if intent.action == "nav_screen":
+            self.floating_folder.set_thinking(True)
+            self.floating_folder.activate_expanded("Going back…" if (intent.args or {}).get("direction") != "forward" else "Going forward…")
+            self.floating_folder.set_suggestions([])
+        if intent.action == "reload_screen":
+            self.floating_folder.set_thinking(True)
+            self.floating_folder.activate_expanded("Reloading…")
+            self.floating_folder.set_suggestions([])
+        if intent.action == "tab_screen":
+            self.floating_folder.set_thinking(True)
+            tab_action = (intent.args or {}).get("action")
+            tab_status = {
+                "close": "Closing the tab…",
+                "next": "Next tab…",
+                "previous": "Previous tab…",
+            }.get(tab_action, "Opening a new tab…")
+            self.floating_folder.activate_expanded(tab_status)
+            self.floating_folder.set_suggestions([])
+        if intent.action == "switch_screen":
+            self.floating_folder.set_thinking(True)
+            self.floating_folder.activate_expanded("Switching…")
+            self.floating_folder.set_suggestions([])
+        if intent.action == "read_screen":
+            self.floating_folder.set_thinking(True)
+            self.floating_folder.activate_expanded("Reading the page…")
+            self.floating_folder.set_suggestions([])
+        if intent.action == "build_app":
+            self.floating_folder.set_thinking(True)
+            self.floating_folder.activate_expanded("Building the app…")
+            self.floating_folder.set_suggestions([])
+        if intent.action == "think_task":
+            self.floating_folder.set_thinking(True)
+            kind = str((intent.args or {}).get("kind") or "")
+            self.floating_folder.activate_expanded("Researching…" if kind == "research" else "Working it out…")
+            self.floating_folder.set_suggestions([])
+        if intent.action in ("edit_screen", "view_screen", "media_screen", "drag_screen"):
+            self.floating_folder.set_thinking(True)
+            labels = {
+                "edit_screen": "Working in the page…",
+                "view_screen": "Changing the view…",
+                "media_screen": "Using the video…",
+                "drag_screen": "Dragging…",
+            }
+            self.floating_folder.activate_expanded(labels[intent.action])
+            self.floating_folder.set_suggestions([])
+
+        return self._start_agent_worker(lambda: sess.resolve_in_background(intent, raw_text, from_voice), raw_text, from_voice)
+
+    def _start_agent_worker(self, fn, raw_text: str, from_voice: bool) -> AgentIntent:
+        worker = _AgentWorker(fn, self)
+        self._agent_worker = worker
+        worker.done.connect(lambda out, rt=raw_text, fv=from_voice: self._on_agent_worker_done(out, rt, fv))
+        worker.finished.connect(worker.deleteLater)
+        QTimer.singleShot(300, lambda w=worker, fv=from_voice: self._agent_show_thinking(w, fv))
+        worker.start()
+        return AgentIntent("working")
+
+    def play_agent_click(self, x: float, y: float) -> None:
+        """Show Sunny's pointer travelling to a screen point and clicking. Called from the click worker."""
+        import threading
+
+        finished = threading.Event()
+
+        def start() -> None:
+            cursor = getattr(self, "_agent_cursor", None)
+            if cursor is None:
+                from dropsort.ui.agent_cursor import AgentCursor
+
+                cursor = AgentCursor()
+                self._agent_cursor = cursor
+            folder = getattr(self, "floating_folder", None)
+            if folder is not None and folder.isVisible():
+                center = folder.frameGeometry().center()
+                origin = (float(center.x()), float(center.y()))
+            else:
+                from PySide6.QtGui import QCursor
+
+                pos = QCursor.pos()
+                origin = (float(pos.x()), float(pos.y()))
+            cursor.play(x, y, origin, finished.set)
+
+        if threading.current_thread() is threading.main_thread():
+            start()
+            return
+        started = threading.Event()
+        box = {"done": started}
+        self._ui_call_signal.emit((start, box))
+        if not started.wait(2):
+            return
+        finished.wait(2.5)
+
+    def play_agent_point(self, x: float, y: float) -> None:
+        """Show Sunny's pointer travelling to a control and holding a mark, without clicking."""
+        import threading
+
+        finished = threading.Event()
+
+        def start() -> None:
+            cursor = getattr(self, "_agent_cursor", None)
+            if cursor is None:
+                from dropsort.ui.agent_cursor import AgentCursor
+
+                cursor = AgentCursor()
+                self._agent_cursor = cursor
+            folder = getattr(self, "floating_folder", None)
+            if folder is not None and folder.isVisible():
+                center = folder.frameGeometry().center()
+                origin = (float(center.x()), float(center.y()))
+            else:
+                from PySide6.QtGui import QCursor
+
+                pos = QCursor.pos()
+                origin = (float(pos.x()), float(pos.y()))
+            cursor.point(x, y, origin, finished.set)
+
+        if threading.current_thread() is threading.main_thread():
+            start()
+            return
+        started = threading.Event()
+        box = {"done": started}
+        self._ui_call_signal.emit((start, box))
+        if not started.wait(2):
+            return
+        finished.wait(4.0)
+
+    def run_on_ui(self, fn):
+        """Run ``fn`` on the UI thread and return its result (called by plan steps on the worker thread)."""
+        import threading
+
+        if threading.current_thread() is threading.main_thread():
+            return fn()
+        box = {"done": threading.Event()}
+        self._ui_call_signal.emit((fn, box))
+        if not box["done"].wait(120):
+            raise TimeoutError("The app didn't respond in time.")
+        if "error" in box:
+            raise box["error"]
+        return box.get("result")
+
+    def _do_ui_call(self, payload) -> None:
+        fn, box = payload
+        try:
+            box["result"] = fn()
+        except Exception as exc:  # handed back to the worker
+            box["error"] = exc
+        finally:
+            box["done"].set()
+
+    def agent_progress(self, text: str) -> None:
+        """'Step 2 of 3: …' while a plan runs (safe from any thread)."""
+        self._agent_progress_signal.emit(text)
+
+    def _show_agent_progress(self, text: str) -> None:
+        if self._agent_worker is None:
+            return
+        self.floating_folder.set_thinking(True)
+        self.floating_folder.set_feedback_visible(False)
+        lines = list(getattr(self, "_live_lines", []) or [])
+        if text and (not lines or lines[-1] != text):
+            lines.append(text)
+        self._live_lines = lines[-16:]
+        shown = "\n".join(self._live_lines)
+        self.floating_folder.set_reply_text(shown)
+        self.floating_folder.set_step(self._live_lines[0] if self._live_lines else text)
+        self.floating_folder.set_suggestions([])
+
+    def _agent_show_thinking(self, worker, from_voice: bool) -> None:
+        if self._agent_worker is not worker:
+            return  # already answered: no flicker
+        self.floating_folder.set_thinking(True)
+        if from_voice:
+            self.floating_folder.activate_expanded("")
+        current = str(getattr(self.floating_folder, "_step", "") or "")
+        shown = str(getattr(self.floating_folder, "_reply_plain", "") or "")
+        if shown and shown not in {"Thinking", "Working"}:
+            self.floating_folder.set_step(shown)
+        elif current and current not in {"Thinking", "Working"}:
+            self.floating_folder.set_step(current)
+        else:
+            self.floating_folder.set_step("Thinking")
+            if not shown:
+                self.floating_folder.set_reply_text("Thinking about what to do next.")
+        self.floating_folder.set_suggestions([])
+
+    def _stop_agent_work(self) -> None:
+        """Stop on the bar: cut speech, drop the queued request, and ignore a late answer."""
+        speaking = bool(getattr(self, "agent_speaker", None) and self.agent_speaker.is_speaking)
+        working = self._agent_worker is not None or bool(getattr(self.floating_folder, "_thinking", False))
+        if getattr(self, "agent_speaker", None):
+            self.agent_speaker.stop()
+        if working or speaking or self._agent_queue:
+            self._agent_stop_requested = True
+            self._agent_queue.clear()
+            self.floating_folder.set_thinking(False)
+            self.floating_folder.set_suggestions([])
+            self.floating_folder.set_reply_text("Stopped.")
+            return
+        self.floating_folder.set_expanded(False)
+
+    def _on_agent_worker_done(self, out, raw_text: str, from_voice: bool) -> None:
+        self._agent_worker = None
+        self.floating_folder.set_thinking(False)
+        if getattr(self, "_agent_stop_requested", False):
+            self._agent_stop_requested = False
+            self._agent_queue.clear()
+            return
+        if not self._quitting:
+            if isinstance(out, Exception):
+                from dropsort.agent.tools import ToolResult
+
+                intent, result = AgentIntent("error"), ToolResult(f"That didn't work: {out}", ok=False)
+            else:
+                intent, result = out
+                if result is None:  # understood in the background, but the action needs the UI thread
+                    intent, result = self.agent_session.handle(raw_text, from_voice=from_voice, intent=intent)
+            self._present_agent_result(intent, result, from_voice)
+        if self._agent_queue and not self._quitting:
+            nxt_text, nxt_voice = self._agent_queue.pop(0)
+            QTimer.singleShot(0, lambda: self.execute_agent_command(nxt_text, from_voice=nxt_voice))
+
+    def _present_agent_result(self, intent: AgentIntent, result, from_voice: bool) -> AgentIntent:
         self.floating_folder.set_replies_enabled(bool(getattr(self.config, "voice_replies_enabled", True)))
         if result is None:
             return intent
@@ -4083,28 +4568,106 @@ class DropSortMainWindow(QMainWindow):
         reply = result.reply
         if intent.action == "hide_agent":
             return intent  # the tool already collapsed the panel
-        if from_voice or intent.action in ("activate", "confirm_needed"):
+        # Always expand so typed replies (brief me, help, …) aren't invisible on a collapsed card
+        if from_voice or intent.action in (
+            "activate", "confirm_needed", "question", "assistant_brief", "help",
+            "memory_list", "launch_thing", "close_thing", "minimize_thing", "maximize_thing", "browse_web", "look_screen", "click_screen",
+            "type_screen", "press_key", "scroll_screen", "point_screen", "nav_screen", "reload_screen", "tab_screen", "switch_screen",
+            "read_screen", "edit_screen", "view_screen", "media_screen", "drag_screen",
+            "find_page", "hide_thing", "window_thing", "screenshot_thing", "system_thing",
+            "mail_check", "mail_reply", "music_thing", "page_think", "fill_form", "compare_files",
+            "mac_next", "browser_next", "screen_next", "file_next", "alarm_set", "call_person",
+            "spotlight_find", "learned_recall", "summary_download", "summary_note", "page_ask", "pdf_read", "image_read", "doc_read",
+            "article_code", "redo_thing", "page_aloud", "desktop_thing", "calculate_thing", "ip_address",
+            "translate_selection", "print_document", "copy_desktop", "airdrop_file",
+            "window_close", "clipboard_clear", "screenshot_ahead", "window_display", "eject_disk",
+            "keyboard_light", "folder_make", "file_copy", "downloads_today", "open_site", "browser_ahead",
+            "mail_ahead", "messages_unread", "meeting_cancel", "article_quiz", "quiz_answer",
+            "article_code_save", "error_explain", "currency_convert", "time_until", "password_make",
+            "quit_front", "display_off", "open_launchpad", "notification_center", "hidden_files", "stopwatch",
+            "radio_status", "cpu_users", "rename_ask", "where_file", "compress_file", "copy_documents",
+            "downloads_yesterday", "save_image", "image_ocr", "image_rotate", "page_title", "page_html",
+            "text_bigger", "mail_blank", "mail_delete", "message_ask", "meeting_move", "selection_note",
+            "code_explain", "article_steps", "code_run", "days_until", "define_word", "translate_text", "coin_flip",
+            "dnd_until", "battery_health", "memory_free", "macos_version", "charger_status", "mic_mute", "finder_restart",
+            "open_spotlight", "media_bare", "video_extra", "browser_extra", "page_download", "pdf_split", "pdf_compress",
+            "largest_file", "word_count", "file_append", "say_again", "speech_rate", "time_in", "day_of", "die_roll",
+            "random_number", "unit_convert", "spell_word", "synonym_word", "selection_case",
+            "mac_name", "mac_uptime", "memory_users", "usb_devices", "airpods_status", "display_wake", "force_quit",
+            "log_out", "finder_window", "emoji_picker", "app_switcher", "activity_monitor", "wifi_settings",
+            "downloads_recent", "downloads_reveal", "download_rename", "alarm_cancel", "pomodoro", "text_smaller",
+            "speak_selection", "music_extra", "browser_later", "record_stop", "dictation_start", "image_edit",
+            "pdf_merge_these", "pdf_lock", "mail_search", "mail_mark_all", "note_latest", "note_delete_last",
+            "reminder_delete", "open_preview", "image_translate", "show_dock", "show_sunny", "count_to", "open_place",
+            "date_ask", "meeting_cancel_next", "mail_forward", "mail_flag", "tip_calc", "think_task", "build_app", "open_built", "revise_built", "choose_design",
+        ):
             self.floating_folder.activate_expanded(reply)
+        else:
+            self.floating_folder.set_expanded(True)
         self.floating_folder.set_reply_text(reply)
+        self.floating_folder.set_reply_images(list(getattr(result, "images", []) or []))
+        self._refresh_learning_status()
+        scored = bool(getattr(self.agent_session, "_outcome_fresh", False))
+        self.floating_folder.set_feedback_visible(scored)
         self.floating_folder.set_suggestions(
-            result.suggestions, primary_first=intent.action == "confirm_needed"
+            result.suggestions,
+            primary_first=intent.action == "confirm_needed" or (
+                bool(result.suggestions) and result.suggestions[0][0] == "Download"
+            ),
         )
 
-        if from_voice:
+        if intent.action == "question":
+            # a conversation: make clear any answer works, not only the buttons
+            self.floating_folder.set_input_hint("Type your own answer, or tap a suggestion")
+            self.floating_folder.command_input.setFocus()
+        elif intent.action == "confirm_needed" and result.suggestions:
+            self.floating_folder.set_input_hint("Tap a suggestion")
+        else:
+            self.floating_folder.set_input_hint("")
+        if from_voice and intent.action not in ("ignored", "queued"):
+            self._agent_followup_pending = True  # opens once Sunny has finished speaking (below)
+            self._screen_followup = intent.action in (
+                "look_screen", "click_screen", "point_screen", "type_screen", "press_key", "scroll_screen", "nav_screen", "reload_screen", "tab_screen", "switch_screen", "read_screen", "edit_screen", "view_screen", "media_screen", "drag_screen", "confirm_needed",
+            )
+        aloud = intent.action in {"page_aloud", "say_again", "speak_selection"}
+        rate = getattr(self.agent_session, "speech_rate", None)
+        if rate:
+            self.agent_speaker.rate = int(rate)
+        if from_voice or aloud:
             speak = bool(getattr(self.config, "voice_replies_enabled", True)) and self.agent_speaker.available()
             if intent.action == "activate":
                 self.agent_speaker.play_cue("wake")
             spoken = result.speak if result.speak is not None else reply
+            if from_voice:
+                QTimer.singleShot(150, self._maybe_open_followup)  # no speech (muted / silent reply): open right away
+            if spoken and intent.action in ("confirm_needed", "question"):
+                from dropsort.agent.tts import humanize
+
+                spoken = humanize(spoken)
             if speak and spoken:
-                self.agent_speaker.speak(spoken)
-            elif intent.action != "activate":
+                self.agent_speaker.speak(spoken, max_chars=4000 if aloud else 220)
+            elif from_voice and intent.action != "activate":
                 self.agent_speaker.play_cue("ok" if result.ok else "error")
         return intent
 
     VOICE_AWAKE_SECONDS = 6.0  # listening UI stays up this long after the last words addressed to us
 
+    def _maybe_open_followup(self) -> None:
+        """After an answer (and after Sunny stops talking), listen briefly for a follow-up without the wake word."""
+        if not self._agent_followup_pending or self.agent_speaker.is_speaking:
+            return
+        self._agent_followup_pending = False
+        if not self.agent_session.followups_enabled() or not getattr(self, "voice_listener", None) or not self.voice_listener.is_listening:
+            return
+        follow = 20.0 if getattr(self, "_screen_followup", False) else None
+        self._screen_followup = False
+        self.agent_session.open_conversation(follow)
+        self.floating_folder.set_input_hint("Still listening: say a follow-up, no wake word needed")
+        if not self._voice_awake_timer.isActive():
+            self._voice_awake_timer.start()
+
     def _voice_is_awake(self) -> bool:
-        return time.monotonic() < self._voice_awake_until or self.agent_session.in_followup()
+        return time.monotonic() < self._voice_awake_until or self.agent_session.in_followup() or self.agent_session.in_app_followup()
 
     def _wake_voice_ui(self) -> None:
         first = time.monotonic() >= self._voice_awake_until and not self.agent_session.in_followup()
@@ -4119,6 +4682,7 @@ class DropSortMainWindow(QMainWindow):
         """Live caption only for speech addressed to DropSort ("drop …", or during a conversation)."""
         from dropsort.agent.rules_nlu import has_leading_wake, leading_soundalike, normalize
 
+        self.agent_session.note_speech(text)
         if text and (has_leading_wake(text) or leading_soundalike(normalize(text))):
             self._wake_voice_ui()
         if self._voice_is_awake():
@@ -4136,8 +4700,186 @@ class DropSortMainWindow(QMainWindow):
         if self._voice_is_awake():
             return
         self._voice_awake_timer.stop()
+        if not self.agent_session.in_dialog():
+            self.floating_folder.set_input_hint("")
         self.floating_folder.set_caption("")
         self.floating_folder.set_hearing_state(False, 0.0)
+
+    def start_document_writer(self, spec, watch: bool, session) -> None:
+        """Write an agent document on a background thread: together with you in a live page, or quietly."""
+        from dropsort.agent import tools_docs
+        from dropsort.platform_utils import open_file, reveal_in_file_manager
+        from dropsort.ui.live_writer import DocumentWriterJob, LiveWriterWindow
+
+        job = DocumentWriterJob(self, spec, self)
+        self._doc_jobs = [j for j in getattr(self, "_doc_jobs", []) if j.running()] + [job]
+        reveal = tools_docs._reveal_label()
+        chips = [("Open", "open it"), (reveal, "show it in finder"), ("Undo", "undo that")]
+
+        def saved_first(dest: Path, model) -> None:
+            session.last_paths, session.last_records = [dest], []
+            session.add_undo(tools_docs.removal_undo(self, dest))
+            return None
+
+        if watch:
+            window = None
+
+            def save_fn(model, first: bool):
+                if first:
+                    dest = tools_docs.finalize_document(self, spec, model)
+                    saved_first(dest, model)
+                    self._doc_windows[str(dest)] = window
+                    summary = tools_docs.summary_line(dest, model)
+                    window.set_summary(f"Saved {summary} Keep typing, or say “add … to it”.")
+                    self.floating_folder.set_reply_text(f"Created {dest.name}\n{summary}")
+                    self.floating_folder.set_suggestions(chips)
+                    return dest
+                dest = window.done_path
+                tools_docs.write_document(dest, model)
+                tools_docs.DocRegistry(self.store).put(dest, model["kind"], model["title"], spec["purpose"], model)
+                return dest
+
+            window = LiveWriterWindow(self.palette, spec, save_fn=save_fn)
+            window.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+            job.event.connect(window.add_event)
+            job.finished.connect(lambda _events: window.stream_finished())
+            job.failed.connect(window.fail)
+            window.stop_requested.connect(job.stop)
+            window.open_requested.connect(lambda p: open_file(Path(p)))
+            window.reveal_requested.connect(lambda p: reveal_in_file_manager(Path(p)))
+            window.destroyed.connect(lambda *_: self._forget_doc_window(window))
+            window.show()
+            window.raise_()
+            window.activateWindow()
+            job.start()
+            return
+
+        def done(events) -> None:
+            try:
+                model = tools_docs.model_from_events(spec, events)
+                dest = tools_docs.finalize_document(self, spec, model)
+            except Exception as exc:
+                self._agent_announce("Document not created", f"Couldn't create {spec['title']}: {exc}", suggestions=[])
+                return
+            saved_first(dest, model)
+            self._agent_announce("Document ready", f"{dest.name} is ready\n{tools_docs.summary_line(dest, model)}", suggestions=chips)
+
+        def failed(msg: str) -> None:
+            if msg != "stopped":
+                self._agent_announce("Document not created", f"Couldn't write {spec['title']}.\n{msg[:160]}", suggestions=[])
+
+        job.finished.connect(done)
+        job.failed.connect(failed)
+        job.start()
+
+    @property
+    def _doc_windows(self):
+        if not hasattr(self, "_doc_windows_map"):
+            self._doc_windows_map = {}
+        return self._doc_windows_map
+
+    def _forget_doc_window(self, window) -> None:
+        for k, w in list(self._doc_windows.items()):
+            if w is window:
+                self._doc_windows.pop(k, None)
+
+    def _flush_doc_windows(self) -> None:
+        """Save any typing in open documents before Sunny edits them by voice."""
+        for w in list(self._doc_windows.values()):
+            try:
+                if w is not None and w._autosave.isActive():
+                    w._autosave.stop()
+                    w._save(first=False)
+            except RuntimeError:
+                pass  # window already gone
+
+    def on_agent_doc_removed(self, path) -> None:
+        """A document was removed (undo / trash): close its window without saving. Safe from any thread."""
+        self._doc_removed_signal.emit(str(path))
+
+    def on_agent_doc_saved(self, path, model) -> None:
+        """Sunny edited a document: if it's open on screen, show the change there. Safe from any thread."""
+        self._doc_saved_signal.emit(str(path), model)
+
+    def _close_doc_window(self, path: str) -> None:
+        w = self._doc_windows.pop(str(path), None)
+        if w is not None:
+            try:
+                w._save_fn = None
+                w._autosave.stop()
+                w.close()
+            except RuntimeError:
+                pass
+
+    def _refresh_doc_window(self, path: str, model) -> None:
+        w = self._doc_windows.get(str(path))
+        if w is not None:
+            try:
+                w.load_model(model)
+            except RuntimeError:
+                self._doc_windows.pop(str(path), None)
+
+    def open_document_editor(self, path) -> None:
+        """'Edit together': open a document Sunny made in the shared page (or bring it forward)."""
+        from dropsort.agent import tools_docs
+        from dropsort.platform_utils import open_file, reveal_in_file_manager
+        from dropsort.ui.live_writer import LiveWriterWindow
+
+        path = Path(path)
+        w = self._doc_windows.get(str(path))
+        if w is not None:
+            try:
+                w.show()
+                w.raise_()
+                w.activateWindow()
+                return
+            except RuntimeError:
+                self._doc_windows.pop(str(path), None)
+        doc = tools_docs.DocRegistry(self.store).get(path)
+        if doc is None:
+            return
+        model = doc["model"]
+        spec = {"title": model.get("title", path.stem), "kind": doc["kind"], "style": model.get("style", "bullets"),
+                "subtitle": model.get("subtitle", ""), "dest": str(path), "purpose": doc.get("purpose", "")}
+
+        def save_fn(new_model, _first: bool):
+            tools_docs.write_document(path, new_model)
+            tools_docs.DocRegistry(self.store).put(path, doc["kind"], new_model.get("title", spec["title"]), spec["purpose"], new_model)
+            return path
+
+        window = LiveWriterWindow(self.palette, spec, save_fn=save_fn)
+        window.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+        window.open_existing(path, model)
+        window.open_requested.connect(lambda p: open_file(Path(p)))
+        window.reveal_requested.connect(lambda p: reveal_in_file_manager(Path(p)))
+        window.destroyed.connect(lambda *_: self._forget_doc_window(window))
+        self._doc_windows[str(path)] = window
+        window.show()
+        window.raise_()
+        window.activateWindow()
+
+    def _preview_agent_voice(self) -> None:
+        """Let the user hear the voice they just picked."""
+        voice = str(self.agent_voice_combo.currentData() or "") if hasattr(self, "agent_voice_combo") else ""
+        self.agent_speaker.voice = voice
+        self.config.agent_voice = voice
+        self.config.safe_save()
+        self.agent_speaker.speak("Hi, I'm Sunny. This is how I'll sound when I answer you.")
+
+    def _open_voice_downloads(self) -> None:
+        """Open System Settings where Apple's natural (Premium) voices are downloaded."""
+        import subprocess as _sp
+
+        for url in (
+            "x-apple.systempreferences:com.apple.Accessibility-Settings.extension?SpokenContent",
+            "x-apple.systempreferences:com.apple.preference.universalaccess?SpeakableItems",
+        ):
+            try:
+                if _sp.run(["open", url], timeout=5).returncode == 0:
+                    break
+            except Exception:
+                continue
+        self._show_toast("In Spoken Content, open System Voice › Manage Voices and download a Premium voice.")
 
     def _agent_converse(self, text: str, **kwargs):
         converser = make_ollama_converser(self.config)
@@ -4231,8 +4973,76 @@ class DropSortMainWindow(QMainWindow):
         self.floating_folder.set_reply_text(question)
         self.floating_folder.set_suggestions([("Sort Now", "yes"), ("Not Now", "no")], primary_first=True)
 
+    # ------------------------------------------------------------------ timers and DropSort's own reminders
+    def start_timer(self, seconds: int, label: str) -> str:
+        """A countdown that rings with a sound, an alert in the panel and (if replies are on) Sunny's voice."""
+        if not hasattr(self, "_timers"):
+            self._timers = {}
+            self._timer_seq = 0
+        self._timer_seq += 1
+        tid = str(self._timer_seq)
+        qt = QTimer(self)
+        qt.setSingleShot(True)
+        qt.timeout.connect(lambda tid=tid: self._timer_done(tid))
+        qt.start(int(seconds * 1000))
+        self._timers[tid] = {"label": label, "ends": time.monotonic() + seconds, "secs": seconds, "qt": qt}
+        return tid
+
+    def timers(self):
+        now = time.monotonic()
+        return [(tid, t["label"], max(0.0, t["ends"] - now)) for tid, t in getattr(self, "_timers", {}).items()]
+
+    def cancel_timer(self, tid: str) -> bool:
+        t = getattr(self, "_timers", {}).pop(tid, None)
+        if t is None:
+            return False
+        t["qt"].stop()
+        return True
+
+    def _timer_done(self, tid: str) -> None:
+        from dropsort.agent.tools_life import _say_secs
+
+        t = getattr(self, "_timers", {}).pop(tid, None)
+        if t is None:
+            return
+        self.agent_speaker.play_cue("alarm")
+        what = f"Your {t['label']} timer is done." if t["label"] else f"Your {_say_secs(t['secs'])} timer is done."
+        self._agent_announce("Timer done", what, suggestions=[("Another 5 Minutes", f"set a timer for 5 minutes{' for ' + t['label'] if t['label'] else ''}")])
+
+    def _check_local_reminders(self) -> None:
+        """Reminders kept inside DropSort (no Apple Reminders): show them when they're due."""
+        from dropsort.agent.life_backends import LocalBackend, get_backend
+        from datetime import datetime as _dt
+
+        if self._quitting:
+            return
+        be = get_backend(self)
+        if not isinstance(be, LocalBackend):
+            return
+        for it in be.due_unnotified(_dt.now()):
+            self.agent_speaker.play_cue("alarm")
+            self._agent_announce("Reminder", f"Reminder: {it.title}", suggestions=[("Done", f"mark the reminder {it.title} as done")])
+
+    def _warm_up_agent_model(self) -> None:
+        """Load the local model and cache its instructions in the background, so the first request is fast."""
+        import threading
+
+        if self._quitting:
+            return
+        threading.Thread(target=lambda: self._agent_llm("status", categories=[], state_summary=""), daemon=True,
+                         name="dropsort-model-warmup").start()
+
+    def _run_smart_index(self) -> None:
+        if self._quitting or not getattr(self.config, "agent_smart_index", True):
+            return
+        if os.environ.get("QT_QPA_PLATFORM") == "offscreen":
+            return  # headless runs (tests, CI) never call local models in the background
+        self.smart_indexer.start()  # no-op while a pass is already running
+
     def _on_file_organized(self, record: MoveRecord) -> None:
         self._agent_check_watches(record)
+        if hasattr(self, "_smart_index_soon"):
+            self._smart_index_soon.start()
         dest = f"{record.category} / {record.subcategory}" if record.subcategory else record.category
         undo_cb = lambda rid=record.id: self._undo_move_direct(rid)
         self._show_toast(
@@ -5522,7 +6332,14 @@ class DropSortMainWindow(QMainWindow):
             import shutil as _sh
             ol = "Connected/Enabled" if self.config.use_ollama_fallback else "Disabled"
             ocr = "Available" if _sh.which("tesseract") else "Setup Required"
-            self.smart_status_lbl.setText(f"Local AI: {ol} ({self.config.ollama_model})  •  OCR Engine: {ocr}  •  Learning threshold: {getattr(self.config, 'learning_threshold', 3)} corrections")
+            mid = str(getattr(self.config, "ollama_mid_model", "") or "").strip()
+            smart = str(getattr(self.config, "ollama_smart_model", "") or "").strip()
+            models = self.config.ollama_model
+            if mid:
+                models += f" + {mid}"
+            if smart:
+                models += f" + {smart}"
+            self.smart_status_lbl.setText(f"Local AI: {ol} ({models})  •  OCR Engine: {ocr}  •  Learning threshold: {getattr(self.config, 'learning_threshold', 3)} corrections")
             while self.suggestions_layout.count():
                 it = self.suggestions_layout.takeAt(0)
                 w = it.widget()
@@ -6014,11 +6831,13 @@ class DropSortMainWindow(QMainWindow):
             self.config.safe_save()
         if safe_idx == 4:
             self._refresh_ai_ocr_readiness()
-        elif safe_idx == 8:
-            self._refresh_backups_list_ui()
+        elif safe_idx == 7:
+            self._refresh_memory_list_ui()
         elif safe_idx == 9:
-            self._refresh_shortcuts_ui()
+            self._refresh_backups_list_ui()
         elif safe_idx == 10:
+            self._refresh_shortcuts_ui()
+        elif safe_idx == 11:
             self._refresh_system_health()
 
     def _filter_settings_search(self, query: str) -> None:
@@ -6070,7 +6889,7 @@ class DropSortMainWindow(QMainWindow):
                 btn.setVisible(True)
         if hasattr(self, "settings_search_count_lbl"):
             if not q:
-                self.settings_search_count_lbl.setText("12 sections")
+                self.settings_search_count_lbl.setText("13 sections")
             else:
                 self.settings_search_count_lbl.setText("1 result" if total_matches == 1 else f"{total_matches} results")
         cur = self.settings_stack.currentIndex() if hasattr(self, "settings_stack") else 0
@@ -6180,9 +6999,124 @@ class DropSortMainWindow(QMainWindow):
             ConfirmDialog.notify(self, self.palette, "Restore Rejected", msg, tone="warning")
         self._apply_watch_state()
 
+    def _on_agent_feedback(self, worked: bool) -> None:
+        result = self.agent_session.note_feedback(bool(worked))
+        self.floating_folder.set_thinking(False)
+        self.floating_folder.set_reply_text(result.reply)
+        self.floating_folder.set_feedback_visible(False)
+        self.floating_folder.set_suggestions([])
+        self._refresh_learning_status()
+        if not worked:
+            self.floating_folder.command_input.setFocus()
+
+    def _refresh_learning_status(self) -> None:
+        try:
+            from dropsort.agent.improve import improve_for
+
+            report = improve_for(self).report()
+        except Exception:
+            return
+        if hasattr(self, "floating_folder"):
+            self.floating_folder.set_learning_text(report.short)
+        if hasattr(self, "improve_status_lbl"):
+            self.improve_status_lbl.setText(report.detail)
+
+    def _refresh_memory_list_ui(self) -> None:
+        if not hasattr(self, "memory_list_layout"):
+            return
+        from dropsort.agent.memory import KIND_LABELS, memory_for
+
+        while self.memory_list_layout.count():
+            item = self.memory_list_layout.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+        self._refresh_learning_status()
+        store = memory_for(self)
+        items = store.list_active()
+        if hasattr(self, "memory_empty_lbl"):
+            self.memory_empty_lbl.setVisible(not items)
+        if hasattr(self, "forget_all_memory_btn"):
+            self.forget_all_memory_btn.setEnabled(bool(items))
+        if hasattr(self, "undo_forget_all_memory_btn"):
+            self.undo_forget_all_memory_btn.setEnabled(bool(getattr(store, "_forget_all_backup", None)))
+        for m in items:
+            row = QWidget()
+            lay = QHBoxLayout(row)
+            lay.setContentsMargins(0, 2, 0, 2)
+            lay.setSpacing(8)
+            kind = KIND_LABELS.get(m.kind, m.kind)
+            text = QLabel(f"{kind} — {m.label}")
+            text.setObjectName("SettingDesc")
+            text.setWordWrap(True)
+            lay.addWidget(text, stretch=1)
+            forget_btn = QPushButton("Forget")
+            forget_btn.setObjectName("OutlinedBtn")
+            forget_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            forget_btn.setFixedWidth(72)
+            mid = int(m.id)
+            forget_btn.clicked.connect(lambda _c=False, i=mid: self._forget_memory_id(i))
+            lay.addWidget(forget_btn)
+            self.memory_list_layout.addWidget(row)
+
+    def _forget_memory_id(self, memory_id: int) -> None:
+        from dropsort.agent.memory import memory_for
+
+        store = memory_for(self)
+        item = store.forget_id(int(memory_id))
+        if item:
+            self._show_toast(f"Forgot “{item.label}”")
+        self._refresh_memory_list_ui()
+
+    def _forget_all_memories_dialog(self) -> None:
+        from dropsort.agent.memory import memory_for
+
+        store = memory_for(self)
+        n = len(store.list_active())
+        if n == 0:
+            self._show_toast("Nothing saved to forget")
+            return
+        ok = ConfirmDialog.ask(
+            parent=self,
+            palette=self.palette,
+            title="Forget everything Sunny remembers?",
+            message=(
+                f"Removes {n} memor{'y' if n == 1 else 'ies'} stored only on this Mac.\n"
+                "You can undo once with “Undo forget-all” right after."
+            ),
+            confirm_text="Forget everything",
+            cancel_text="Cancel",
+            tone="warning",
+        )
+        if not ok:
+            return
+        store.forget_all()
+        self._refresh_memory_list_ui()
+        self._show_toast(f"Forgot {n} memor{'y' if n == 1 else 'ies'}")
+
+    def _undo_forget_all_memories(self) -> None:
+        from dropsort.agent.memory import memory_for
+
+        store = memory_for(self)
+        restored = store.undo_forget_all()
+        self._refresh_memory_list_ui()
+        if restored:
+            self._show_toast(f"Restored {restored} memor{'y' if restored == 1 else 'ies'}")
+        else:
+            self._show_toast("Nothing to undo")
+
     def _reset_active_settings_section(self) -> None:
         sec_idx = self.settings_stack.currentIndex() if hasattr(self, "settings_stack") else 0
-        key_map = {0: "general", 1: "appearance", 3: "organization", 4: "ai_ocr", 5: "notifications", 6: "privacy", 7: "performance", 9: "shortcuts"}
+        key_map = {
+            0: "general",
+            1: "appearance",
+            3: "organization",
+            4: "ai_ocr",
+            5: "notifications",
+            6: "privacy",
+            8: "performance",
+            10: "shortcuts",
+        }
         sec_key = key_map.get(sec_idx)
         if not sec_key:
             self._show_toast("This section has no resettable preferences")
@@ -6238,7 +7172,10 @@ class DropSortMainWindow(QMainWindow):
             ("sw_voice_agent", getattr(self.config, "voice_agent_enabled", False)),
             ("sw_voice_agent_ai", getattr(self.config, "voice_agent_enabled", False)),
             ("sw_voice_replies", getattr(self.config, "voice_replies_enabled", True)),
+            ("sw_voice_followup", getattr(self.config, "voice_followup_enabled", True)),
             ("sw_agent_local_ai", getattr(self.config, "agent_local_ai", True)),
+            ("sw_agent_apple_apps", getattr(self.config, "agent_use_apple_apps", True)),
+            ("sw_agent_smart_index", getattr(self.config, "agent_smart_index", True)),
             ("sw_agent_confirm", getattr(self.config, "agent_confirm_risky", True)),
             ("sw_agent_hotkey", getattr(self.config, "agent_global_hotkey", True)),
             ("sw_agent_recap", getattr(self.config, "agent_weekly_recap", True)),
@@ -6271,6 +7208,8 @@ class DropSortMainWindow(QMainWindow):
             ("text_scale_combo", self.config.text_scale_pct),
             ("density_combo", self.config.display_density),
             ("default_page_combo", self.config.default_opening_page),
+            ("agent_voice_combo", getattr(self.config, "agent_voice", "")),
+            ("voice_pause_combo", float(getattr(self.config, "voice_pause_secs", 1.5) or 1.5)),
             ("org_mode_combo", self.config.organization_mode),
             ("dup_combo", self.config.duplicate_policy),
             ("confirm_thresh_combo", self.config.confirm_large_batch_threshold),
@@ -6299,6 +7238,8 @@ class DropSortMainWindow(QMainWindow):
             ("user_name_input", self.config.user_name),
             ("ollama_url_input", self.config.ollama_url),
             ("ollama_model_input", self.config.ollama_model),
+            ("ollama_mid_model_input", getattr(self.config, "ollama_mid_model", "")),
+            ("ollama_smart_model_input", getattr(self.config, "ollama_smart_model", "")),
             ("ai_vision_model_input", getattr(self.config, "ai_vision_model", "")),
             ("ocr_lang_input", self.config.ocr_languages),
             ("quiet_start_input", self.config.quiet_hours_start),
@@ -6630,6 +7571,10 @@ class DropSortMainWindow(QMainWindow):
             self.config.ai_vision_model = self.ai_vision_model_input.text().strip()
         self.config.ollama_url = self.ollama_url_input.text().strip() or "http://localhost:11434"
         self.config.ollama_model = self.ollama_model_input.text().strip() or "llama3.2"
+        if hasattr(self, "ollama_mid_model_input"):
+            self.config.ollama_mid_model = self.ollama_mid_model_input.text().strip()
+        if hasattr(self, "ollama_smart_model_input"):
+            self.config.ollama_smart_model = self.ollama_smart_model_input.text().strip()
         if hasattr(self, "sw_auto_updates"):
             self.config.auto_check_updates = self.sw_auto_updates.isChecked()
 
@@ -6644,12 +7589,25 @@ class DropSortMainWindow(QMainWindow):
             self.config.voice_agent_enabled = self.sw_voice_agent.isChecked()
         elif hasattr(self, "sw_voice_agent_ai"):
             self.config.voice_agent_enabled = self.sw_voice_agent_ai.isChecked()
+        if hasattr(self, "sw_voice_followup"):
+            self.config.voice_followup_enabled = self.sw_voice_followup.isChecked()
+            if not self.config.voice_followup_enabled:
+                self.agent_session.close_conversation()
         if hasattr(self, "sw_voice_replies"):
             self.config.voice_replies_enabled = self.sw_voice_replies.isChecked()
             if hasattr(self, "floating_folder"):
                 self.floating_folder.set_replies_enabled(self.config.voice_replies_enabled)
         if hasattr(self, "sw_agent_local_ai"):
             self.config.agent_local_ai = self.sw_agent_local_ai.isChecked()
+        if hasattr(self, "sw_agent_apple_apps"):
+            self.config.agent_use_apple_apps = self.sw_agent_apple_apps.isChecked()
+        if hasattr(self, "sw_agent_smart_index"):
+            was = bool(getattr(self.config, "agent_smart_index", True))
+            self.config.agent_smart_index = self.sw_agent_smart_index.isChecked()
+            if self.config.agent_smart_index and not was and hasattr(self, "smart_indexer"):
+                QTimer.singleShot(2000, self._run_smart_index)
+            elif not self.config.agent_smart_index and hasattr(self, "smart_indexer"):
+                self.smart_indexer.stop(wait=0.1)
         if hasattr(self, "sw_agent_confirm"):
             self.config.agent_confirm_risky = self.sw_agent_confirm.isChecked()
         if hasattr(self, "sw_agent_recap"):
@@ -6665,6 +7623,12 @@ class DropSortMainWindow(QMainWindow):
             self.config.remember_window_geometry = self.sw_remember_geometry.isChecked()
         if hasattr(self, "default_page_combo"):
             self.config.default_opening_page = int(self.default_page_combo.currentData() or 0)
+        if hasattr(self, "voice_pause_combo"):
+            self.config.voice_pause_secs = float(self.voice_pause_combo.currentData() or 1.5)
+            self.voice_listener.set_pause(self.config.voice_pause_secs)
+        if hasattr(self, "agent_voice_combo"):
+            self.config.agent_voice = str(self.agent_voice_combo.currentData() or "")
+            self.agent_speaker.voice = self.config.agent_voice
         if hasattr(self, "text_scale_combo"):
             self.config.text_scale_pct = int(self.text_scale_combo.currentData() or 100)
             if responsive.update(user_pct=self.config.text_scale_pct):

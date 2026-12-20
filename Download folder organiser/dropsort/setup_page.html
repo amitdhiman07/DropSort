@@ -26,12 +26,28 @@
   --red-soft: light-dark(#FDEEEC, #36191A);
 }
 * { box-sizing: border-box; min-width: 0; }
+[hidden] { display: none !important; }
 html, body { margin: 0; height: 100%; }
 body {
   background: var(--bg); color: var(--ink);
   font: 16px/1.55 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable Text", "Segoe UI", system-ui, Roboto, "Helvetica Neue", Arial, sans-serif;
   -webkit-font-smoothing: antialiased; overflow-x: clip; display: flex; flex-direction: column; min-height: 100%;
+  padding-top: 52px;
 }
+/* Original sky wash: slow light, no borrowed artwork. */
+body::before {
+  content: ""; position: fixed; inset: -8%; z-index: 0; pointer-events: none;
+  background:
+    radial-gradient(42% 34% at 16% 10%, rgba(64, 200, 255, .28), transparent 70%),
+    radial-gradient(36% 30% at 86% 6%, rgba(255, 186, 112, .22), transparent 68%),
+    radial-gradient(44% 38% at 72% 94%, rgba(168, 110, 255, .18), transparent 72%);
+  animation: sky-drift 18s ease-in-out infinite alternate;
+}
+@keyframes sky-drift {
+  from { transform: translate3d(0, 0, 0) scale(1); }
+  to { transform: translate3d(-2.2%, 1.6%, 0) scale(1.045); }
+}
+.top, .track, main, .closed { position: relative; z-index: 1; }
 
 /* Top bar */
 .top, .track { width: min(1160px, calc(100% - 2 * max(4vw, 20px))); margin-inline: auto; }
@@ -48,8 +64,40 @@ body {
 /* Step layout */
 main { flex: 1; display: flex; align-items: center; padding: clamp(20px, 4vh, 52px) max(4vw, 20px); }
 .step { display: none; width: min(1160px, 100%); margin: 0 auto; grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr); gap: clamp(32px, 6vw, 88px); align-items: center; }
-.step.on { display: grid; animation: in .25s ease-out; }
-@keyframes in { from { opacity: 0; transform: translateY(6px); } }
+.step.on { display: grid; }
+.step.enter { animation: sky-in .52s cubic-bezier(.2, .8, .2, 1) both; }
+.step.leave { display: grid; position: absolute; inset: 0; width: min(1160px, calc(100% - 2 * max(4vw, 20px))); margin: 0 auto; left: 0; right: 0; animation: sky-out .28s ease both; pointer-events: none; }
+main { position: relative; }
+@keyframes sky-in { from { opacity: 0; transform: translateY(22px) scale(.985); } to { opacity: 1; transform: none; } }
+@keyframes sky-out { to { opacity: 0; transform: translateY(-12px) scale(.992); } }
+#welcomeRows .file { animation: file-in .48s cubic-bezier(.2, .8, .2, 1) both; }
+@keyframes file-in { from { opacity: 0; transform: translateY(12px); } to { opacity: 1; transform: none; } }
+
+/* Skydive-style status: a quiet bar that names the current step while the page changes. */
+.skybar {
+  position: fixed; top: 10px; left: 50%; z-index: 8;
+  display: flex; align-items: center; gap: 10px;
+  min-width: min(420px, calc(100% - 28px)); max-width: calc(100% - 28px);
+  padding: 7px 14px 7px 8px;
+  background: light-dark(rgba(255,255,255,.86), rgba(44,44,46,.9)); color: light-dark(#1D1D1F, #F5F5F7);
+  border: 1px solid light-dark(rgba(0,0,0,.08), rgba(255,255,255,.10));
+  border-radius: 999px;
+  box-shadow: 0 12px 30px rgba(20, 14, 8, .22);
+  transform: translate(-50%, -16px); opacity: 0; pointer-events: none;
+  transition: transform .42s cubic-bezier(.2, .8, .2, 1), opacity .28s ease;
+}
+.skybar.on { transform: translate(-50%, 0); opacity: 1; }
+.skyorb {
+  width: 32px; height: 32px; border-radius: 50%; flex: none;
+  background: #f3ebe3 url("/icon.png") center / 22px no-repeat;
+  box-shadow: 0 0 0 0 rgba(255,255,255,.16);
+}
+.skybar.working .skyorb { animation: sky-work 1.15s ease-in-out infinite; }
+.skybar.ready .skyorb { animation: sky-ready 2.6s ease-in-out infinite; }
+.skystate { font-size: 13px; font-weight: 650; letter-spacing: -.01em; white-space: nowrap; }
+.skystep { font-size: 13px; color: light-dark(rgba(60,60,67,.62), rgba(235,235,245,.62)); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+@keyframes sky-work { 50% { transform: scale(1.08); box-shadow: 0 0 0 6px rgba(255,255,255,.08); } }
+@keyframes sky-ready { 50% { transform: scale(1.04); } }
 h1 { font-size: clamp(30px, 3.4vw, 40px); line-height: 1.1; letter-spacing: -.022em; font-weight: 680; margin: 0 0 14px; }
 h1:focus { outline: none; }
 .lead { font-size: 17.5px; color: var(--ink-2); margin: 0 0 24px; max-width: 34em; }
@@ -58,12 +106,27 @@ h1:focus { outline: none; }
 /* Buttons */
 .actions { display: flex; align-items: center; gap: 12px; margin-top: 26px; flex-wrap: wrap; }
 button { font: inherit; cursor: pointer; }
-.btn { height: 48px; padding: 0 22px; border-radius: 10px; font-size: 16px; font-weight: 600; border: 1px solid var(--line); background: var(--card); color: var(--ink); }
+.btn { height: 48px; padding: 0 22px; border-radius: 10px; font-size: 16px; font-weight: 600; border: 1px solid var(--line); background: var(--card); color: var(--ink); transition: background .16s ease, transform .16s ease, border-color .16s ease; }
 .btn:hover { background: var(--panel); }
+.btn:active { transform: scale(0.98); }
 .btn.primary { background: var(--blue); border-color: var(--blue); color: #fff; min-width: 148px; }
 .btn.primary:hover { background: var(--blue-hover); border-color: var(--blue-hover); }
-.btn:disabled { opacity: .4; cursor: default; }
+.btn:disabled { opacity: .4; cursor: default; transform: none; }
 .btn:focus-visible, .choice:focus-within, .agree:focus-within { outline: 2px solid var(--blue); outline-offset: 3px; }
+html[data-os="mac"] { --blue: light-dark(#007AFF, #0A84FF); --blue-hover: light-dark(#0066D6, #409CFF); }
+html[data-os="mac"] body { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", sans-serif; }
+html[data-os="mac"] .btn { border-radius: 980px; }
+html[data-os="mac"] .visual, html[data-os="mac"] .app, html[data-os="mac"] .items, html[data-os="mac"] .choice { border-radius: 16px; }
+html[data-os="mac"] .skybar { border-radius: 999px; backdrop-filter: blur(22px); -webkit-backdrop-filter: blur(22px); }
+html[data-os="windows"] { --blue: light-dark(#0067C0, #60CDFF); --blue-hover: light-dark(#005A9E, #4CC2FF); }
+html[data-os="windows"] body { font-family: "Segoe UI Variable", "Segoe UI", sans-serif; }
+html[data-os="windows"] .btn, html[data-os="windows"] .choice, html[data-os="windows"] .visual, html[data-os="windows"] .app { border-radius: 6px; }
+html[data-os="windows"] .skybar { border-radius: 8px; background: light-dark(#FFFFFF, #2B2B2B); box-shadow: 0 8px 20px rgba(0,0,0,.12); }
+html[data-os="windows"] .btn.primary { color: light-dark(#FFFFFF, #001F33); }
+html[data-os="linux"] { --blue: light-dark(#3584E4, #62A0EA); --blue-hover: light-dark(#1C71D8, #4B91E6); }
+html[data-os="linux"] body { font-family: Inter, Cantarell, Ubuntu, Roboto, sans-serif; }
+html[data-os="linux"] .btn, html[data-os="linux"] .choice { border-radius: 8px; }
+html[data-os="linux"] .skybar { border-radius: 12px; background: light-dark(#FFFFFF, #242529); box-shadow: 0 6px 16px rgba(0,0,0,.10); }
 .keyhint { font-size: 13px; color: var(--muted); }
 kbd { font: 12px/1 inherit; padding: 3px 6px; border: 1px solid var(--line); border-bottom-width: 2px; border-radius: 5px; background: var(--panel); color: var(--ink-2); }
 
@@ -73,7 +136,18 @@ kbd { font: 12px/1 inherit; padding: 3px 6px; border: 1px solid var(--line); bor
 .ticks li::before { content: ""; width: 20px; height: 20px; margin-top: 2px; border-radius: 50%; background: var(--green-soft) center / 11px no-repeat; background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%230A7A49' stroke-width='4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M20 6 9 17l-5-5'/%3E%3C/svg%3E"); }
 
 /* Right-hand visual: the product itself */
-.visual { background: var(--panel); border-radius: 20px; padding: clamp(18px, 3vw, 36px); }
+.visual { position: relative; background: var(--panel); border-radius: 20px; padding: clamp(18px, 3vw, 36px); }
+.skynote {
+  position: absolute; z-index: 2; max-width: 220px;
+  padding: 8px 11px; border-radius: 12px 12px 12px 4px;
+  background: #1c1916; color: #fff; font-size: 13px; line-height: 1.35;
+  box-shadow: 0 10px 24px rgba(20, 14, 8, .18);
+  opacity: 0; transform: translateY(6px); pointer-events: none;
+  transition: opacity .22s ease, transform .22s ease, top .28s ease;
+}
+.skynote.on { opacity: 1; transform: none; }
+.file.live { background: color-mix(in srgb, var(--blue) 8%, transparent); }
+.checklist .item.live { box-shadow: inset 3px 0 0 #c9842a; }
 .app { background: var(--card); border: 1px solid var(--line); border-radius: 14px; overflow: hidden; box-shadow: 0 1px 2px rgba(0,0,0,.04), 0 12px 32px rgba(0,0,0,.06); }
 .app-head { display: flex; justify-content: space-between; align-items: center; padding: 12px 16px; border-bottom: 1px solid var(--line); font-size: 13.5px; }
 .app-head b { font-weight: 600; }
@@ -113,7 +187,14 @@ kbd { font: 12px/1 inherit; padding: 3px 6px; border: 1px solid var(--line); bor
 
 /* Install */
 .bar { height: 8px; border-radius: 4px; background: var(--line); overflow: hidden; }
-.bar i { display: block; height: 100%; width: 0; background: var(--blue); border-radius: 4px; transition: width .6s ease; }
+.bar i { display: block; position: relative; height: 100%; width: 0; overflow: hidden; background: linear-gradient(90deg, #40C8FF, #5E5CE6 52%, #FFBA70); border-radius: 4px; transition: width .6s ease; }
+.bar.working i::after {
+  content: ""; position: absolute; inset: 0;
+  background: linear-gradient(90deg, transparent, rgba(255,255,255,.55), transparent);
+  transform: translateX(-100%);
+  animation: bar-sheen 1.5s ease-in-out infinite;
+}
+@keyframes bar-sheen { to { transform: translateX(100%); } }
 .status { display: flex; justify-content: space-between; gap: 16px; margin-top: 12px; font-size: 14.5px; }
 .status span:first-child { color: var(--ink-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .status span:last-child { color: var(--muted); font-variant-numeric: tabular-nums; flex: none; }
@@ -149,7 +230,8 @@ details pre { margin: 10px 0 0; max-height: 160px; overflow: auto; padding: 12px
 .av-btn svg { width: 34px; height: 34px; display: block; }
 
 /* Done */
-.badge-ok { width: 48px; height: 48px; border-radius: 50%; background: var(--green); display: grid; place-items: center; margin-bottom: 22px; }
+.badge-ok { width: 48px; height: 48px; border-radius: 50%; background: var(--green); display: grid; place-items: center; margin-bottom: 22px; animation: badge-in .5s cubic-bezier(.2, .8, .2, 1) both; }
+@keyframes badge-in { from { opacity: 0; transform: scale(.72); } to { opacity: 1; transform: none; } }
 .badge-ok::after { content: ""; width: 18px; height: 9px; border: solid #fff; border-width: 0 0 3.5px 3.5px; transform: translateY(-2px) rotate(-45deg); }
 .num { display: grid; grid-template-columns: 28px minmax(0, 1fr); gap: 12px; }
 .num em { font-style: normal; width: 26px; height: 26px; border-radius: 7px; background: var(--blue-soft); color: var(--blue); font-size: 13px; font-weight: 700; display: grid; place-items: center; }
@@ -169,9 +251,17 @@ details pre { margin: 10px 0 0; max-height: 160px; overflow: auto; padding: 12px
   .choice .size { grid-column: 2; }
 }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
+@media (max-width: 860px) {
+  .skybar { top: 8px; }
+}
 </style>
 </head>
 <body>
+<div class="skybar" id="skybar" aria-live="polite">
+  <span class="skyorb" aria-hidden="true"></span>
+  <span class="skystate" id="skystate">Ready</span>
+  <span class="skystep" id="skystep">· Set up DropSort</span>
+</div>
 <header class="top">
   <div class="brand"><img src="/icon.png" alt="">DropSort <span class="byline">by Amit Dhiman &amp; Athul</span></div>
   <div class="where" id="where" aria-live="polite"></div>
@@ -192,7 +282,8 @@ details pre { margin: 10px 0 0; max-height: 160px; overflow: auto; padding: 12px
       <div class="actions"><button class="btn primary" data-next>Get started</button><span class="keyhint">or press <kbd>Enter</kbd></span></div>
       <p class="small" style="margin-top:20px; color: var(--muted);">Created by <b style="color: var(--ink-2); font-weight: 600;">Amit Dhiman &amp; Athul</b></p>
     </div>
-    <div class="visual">
+    <div class="visual" id="welcomeVisual">
+      <div class="skynote" id="welcomeNote"></div>
       <div class="app">
         <div class="app-head"><b>Downloads</b><span id="sortedCount">Sorting…</span></div>
         <div id="welcomeRows"></div>
@@ -215,6 +306,7 @@ details pre { margin: 10px 0 0; max-height: 160px; overflow: auto; padding: 12px
         <div class="items">
           <div class="item"><b>Your files and folders</b><span>Moved on your disk, never uploaded.</span></div>
           <div class="item"><b>Text inside PDFs and screenshots</b><span>Read only to choose the right folder.</span></div>
+          <div class="item"><b>The window you ask Sunny to look at</b><span>Read on this Mac, only when you ask, then discarded.</span></div>
           <div class="item"><b>History, rules and settings</b><span>Saved in DropSort's app data folder.</span></div>
         </div>
       </div>
@@ -298,6 +390,8 @@ details pre { margin: 10px 0 0; max-height: 160px; overflow: auto; padding: 12px
 <script>
 {
   const TOKEN = "__DROPSORT_TOKEN__";
+  const ua = navigator.userAgent || "";
+  document.documentElement.dataset.os = /Windows/i.test(ua) ? "windows" : /Linux/i.test(ua) && !/Android/i.test(ua) ? "linux" : "mac";
   const $ = s => document.querySelector(s);
   const STEPS = ["welcome", "privacy", "sorting", "install"];
   const NAMES = { welcome: "Welcome", privacy: "Privacy", sorting: "Sorting", install: "Install" };
@@ -316,10 +410,30 @@ details pre { margin: 10px 0 0; max-height: 160px; overflow: auto; padding: 12px
   ];
   $("#welcomeRows").innerHTML = WELCOME.map(r => fileRow(r, true)).join("");
   const chips = [...document.querySelectorAll("#welcomeRows .to")];
+  const welcomeRows = [...document.querySelectorAll("#welcomeRows .file")];
+  const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  function placeNote(row, text) {
+    const note = $("#welcomeNote");
+    const visual = $("#welcomeVisual");
+    if (!note || !visual || !row) return;
+    const vr = visual.getBoundingClientRect();
+    const rr = row.getBoundingClientRect();
+    note.textContent = text;
+    note.style.top = Math.max(8, rr.top - vr.top - 8) + "px";
+    note.style.left = Math.min(visual.clientWidth - 228, Math.max(12, rr.right - vr.left - 210)) + "px";
+    note.classList.add("on");
+  }
   chips.forEach((c, i) => setTimeout(() => {
+    welcomeRows.forEach(r => r.classList.remove("live"));
+    if (welcomeRows[i]) welcomeRows[i].classList.add("live");
     c.classList.remove("wait");
+    placeNote(welcomeRows[i], `Moved to ${WELCOME[i][3]}`);
     $("#sortedCount").textContent = i === chips.length - 1 ? `${chips.length} files sorted` : "Sorting…";
-  }, 500 + i * 380));
+    if (i === chips.length - 1) setTimeout(() => {
+      $("#welcomeNote").classList.remove("on");
+      welcomeRows.forEach(r => r.classList.remove("live"));
+    }, 1400);
+  }, reduceMotion ? 0 : 500 + i * 380));
 
   // Sorting: same files, different results per option.
   const RULES = [
@@ -342,13 +456,54 @@ details pre { margin: 10px 0 0; max-height: 160px; overflow: auto; padding: 12px
     return (await fetch(path, o)).json();
   };
 
+  const SKY = {
+    welcome: ["Ready", "Set up DropSort"],
+    privacy: ["Ready", "Your files stay here"],
+    sorting: ["Ready", "How files are sorted"],
+    install: ["Working", "Installing DropSort"],
+    done: ["Done", "DropSort is ready"],
+  };
+  function setSky(kind, detail) {
+    const bar = $("#skybar");
+    const [state, fallback] = SKY[kind] || ["Ready", kind];
+    bar.classList.add("on");
+    bar.classList.toggle("working", kind === "install");
+    bar.classList.toggle("ready", kind !== "install");
+    $("#skystate").textContent = state;
+    $("#skystep").textContent = "· " + (detail || fallback);
+  }
   function show(name) {
+    const prev = step;
+    const prevEl = prev ? document.querySelector("#s-" + prev) : null;
+    const nextEl = document.querySelector("#s-" + name);
     step = name;
-    document.querySelectorAll(".step").forEach(s => s.classList.toggle("on", s.id === "s-" + name));
+    const animate = !reduceMotion && prev && prev !== name && prevEl && nextEl;
+    if (animate) {
+      prevEl.classList.add("leave");
+      prevEl.classList.remove("enter");
+      setTimeout(() => prevEl.classList.remove("on", "leave"), 280);
+    } else {
+      document.querySelectorAll(".step").forEach(s => s.classList.remove("on", "enter", "leave"));
+    }
+    nextEl.classList.add("on");
+    if (!reduceMotion) {
+      nextEl.classList.remove("enter");
+      void nextEl.offsetWidth;
+      nextEl.classList.add("enter");
+    }
     const i = name === "done" ? 4 : STEPS.indexOf(name);
     document.querySelectorAll("#track i").forEach((b, j) => b.classList.toggle("on", j <= i));
     $("#where").innerHTML = name === "done" ? "<b>Setup complete</b>" : `Step ${i + 1} of 4<span> · <b>${NAMES[name]}</b></span>`;
-    const h = document.querySelector(`#s-${name} h1`);
+    setSky(name);
+    if (name === "welcome" && !reduceMotion) {
+      welcomeRows.forEach((row, i) => {
+        row.style.animation = "none";
+        void row.offsetWidth;
+        row.style.animation = "";
+        row.style.animationDelay = (0.04 + i * 0.06) + "s";
+      });
+    }
+    const h = nextEl.querySelector("h1");
     if (h) { h.tabIndex = -1; h.focus({ preventScroll: true }); }
     window.scrollTo(0, 0);
   }
@@ -441,8 +596,14 @@ details pre { margin: 10px 0 0; max-height: 160px; overflow: auto; padding: 12px
     const pct = Math.max(0, Math.min(100, state.pct));
     $("#fill").style.width = pct + "%";
     $("#bar").setAttribute("aria-valuenow", pct);
+    $("#bar").classList.toggle("working", !err && pct < 100);
     $("#pct").textContent = pct + "%";
     $("#detail").textContent = err ? "Stopped" : (state.detail || "Preparing…");
+    setSky(err ? "install" : "install", err ? "Stopped" : (state.detail || "Preparing…"));
+    if (err) {
+      $("#skybar").classList.remove("working");
+      $("#skystate").textContent = "Stopped";
+    }
     $("#elapsed").textContent = state.elapsed ? `Elapsed ${mmss(state.elapsed)}` : "";
     const list = $("#checklist"); list.textContent = "";
     state.steps.forEach(s => {
@@ -453,7 +614,9 @@ details pre { margin: 10px 0 0; max-height: 160px; overflow: auto; padding: 12px
       const sm = document.createElement("small"); sm.textContent = s.status === "pending" ? "Waiting" : s.note;
       body.append(b, sm);
       const p = document.createElement("span"); p.className = "pct"; p.textContent = s.status === "active" ? s.pct + "%" : "";
-      row.append(d, body, p); list.appendChild(row);
+      row.append(d, body, p);
+      if (s.status === "active") row.classList.add("live");
+      list.appendChild(row);
     });
     $("#log").textContent = (state.history || []).join("\n") + (err && state.log_path ? `\n\nFull log: ${state.log_path}` : "");
     if (err) $("#retry").focus({ preventScroll: true });

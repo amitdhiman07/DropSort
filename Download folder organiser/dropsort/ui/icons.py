@@ -122,6 +122,15 @@ _SVG_PATHS = {
     "chevron_right": """
         <path d="M9.5 6.5L15 12l-5.5 5.5" stroke="{color}" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
     """,
+    "thumb_up": """
+        <path d="M7.2 10.6v8.6H5.2A1.7 1.7 0 013.5 17.5v-5.2A1.7 1.7 0 015.2 10.6h2zm0 0l2.8-5.4A1.8 1.8 0 0111.6 4c1.1 0 1.9.9 1.7 2l-.5 2.8H18a1.8 1.8 0 011.8 2.1l-1.1 5.6A2 2 0 0116.7 19.2H7.2" stroke="{color}" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+    """,
+    "thumb_down": """
+        <path d="M16.8 13.4V4.8h2A1.7 1.7 0 0120.5 6.5v5.2a1.7 1.7 0 01-1.7 1.7h-2zm0 0l-2.8 5.4A1.8 1.8 0 0112.4 20c-1.1 0-1.9-.9-1.7-2l.5-2.8H6a1.8 1.8 0 01-1.8-2.1l1.1-5.6A2 2 0 017.3 4.8h9.5" stroke="{color}" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+    """,
+    "chevron_down": """
+        <path d="M6.5 9.5L12 15l5.5-5.5" stroke="{color}" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+    """,
     "check": """
         <path d="M5.5 12.5l4.2 4.2 8.8-9.4" stroke="{color}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
     """,

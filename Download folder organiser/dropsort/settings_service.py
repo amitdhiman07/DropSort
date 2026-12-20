@@ -40,6 +40,9 @@ LOCAL_MODEL_PRESETS: List[Tuple[str, str, str]] = [
     ("qwen2.5:1.5b", "Qwen 2.5 Mini (1.5B · ~1.0 GB) — High JSON accuracy", "text"),
     ("llama3.2:1b", "Llama 3.2 Lite (1B · ~1.3 GB) — Balanced 8 GB laptops", "text"),
     ("llama3.2", "Llama 3.2 Standard (3B · ~2.0 GB) — Best 16 GB+ laptops", "text"),
+    ("gemma4:12b", "Gemma 4 12B (~8 GB) — Daily Sunny model, tools and vision", "text"),
+    ("gpt-oss:20b", "GPT-OSS 20B (~14 GB) — Middle model for hard text when memory is tight", "text"),
+    ("qwen3.8:27b", "Qwen3.8 27B (~18 GB) — Smart model for coding, writing, maths", "text"),
     ("moondream", "Moondream Vision (1.8B · ~1.7 GB) — Light image & screenshot AI", "vision"),
     ("llama3.2-vision", "Llama 3.2 Vision (11B · ~7.9 GB) — Detailed vision (16 GB+)", "vision"),
 ]
@@ -622,6 +625,8 @@ SECTION_RESET_FIELDS: Dict[str, Tuple[str, ...]] = {
         "ai_smart_rename",
         "ollama_url",
         "ollama_model",
+        "ollama_mid_model",
+        "ollama_smart_model",
         "local_only_ai",
     ),
     "notifications": (

@@ -28,6 +28,7 @@ class ToolResult:
     speak: Optional[str] = None  # text for TTS; None = read the reply, "" = stay silent
     ok: bool = True
     suggestions: List[Tuple[str, str]] = field(default_factory=list)  # (button label, command) follow-ups
+    images: List[str] = field(default_factory=list)  # local image paths shown with the reply
 
 
 @dataclass
@@ -111,8 +112,57 @@ TOOL_SPECS: Dict[str, ToolSpec] = {
             risky=True,
             always_confirm=True,
         ),
+        ToolSpec("reminder_add", "Set a reminder (Apple Reminders).", {"title": {"type": "string"}, "when": {"type": "string", "description": "natural time, e.g. 'tomorrow at 5pm', 'on Friday', 'in 2 hours'"}}, ("title",)),
+        ToolSpec("reminder_list", "List open reminders, optionally for a day.", {"when": {"type": "string", "description": "today, tomorrow, this week"}}),
+        ToolSpec("reminder_done", "Mark a reminder as done.", {"query": {"type": "string"}}, ("query",)),
+        ToolSpec("calendar_list", "Say what's on the calendar for a day or week.", {"when": {"type": "string", "description": "today, tomorrow, this week, friday"}}),
+        ToolSpec("calendar_free", "Check whether the user is free at a time.", {"when": {"type": "string"}}),
+        ToolSpec("event_add", "Add an event to the calendar.", {"title": {"type": "string"}, "when": {"type": "string"}, "minutes": {"type": "integer"}}, ("title", "when")),
+        ToolSpec("timer_start", "Start a countdown timer.", {"minutes": {"type": "number"}, "label": {"type": "string"}}, ("minutes",)),
+        ToolSpec("timer_status", "Say how long is left on timers."),
+        ToolSpec("timer_cancel", "Cancel a timer.", {"label": {"type": "string"}}),
+        ToolSpec("note_add", "Save a quick note (Apple Notes).", {"body": {"type": "string"}}, ("body",)),
+        ToolSpec("note_find", "Find notes about something.", {"query": {"type": "string"}}, ("query",)),
+        ToolSpec("send_email", "Send the open Mail draft. Use this only when the user asks to send the email.", risky=True, always_confirm=True),
+        ToolSpec("draft_email", "Open an email draft in Mail (never sends): recipient, subject/about, and optionally the previous step's files attached.",
+                 {"to": {"type": "string", "description": "email address or a name like 'my accountant'"}, "about": {"type": "string"},
+                  "body": {"type": "string"}, "attach_results": {"type": "boolean"}}),
+        ToolSpec("doc_change", "Change an existing document: the user says what to change (asks if they didn't).", {"target": {"type": "string"}, "instruction": {"type": "string"}}),
+        ToolSpec("doc_revise", "Rewrite a document Sunny made according to an instruction (asks first).", {"path": {"type": "string"}, "instruction": {"type": "string"}}, ("instruction",), risky=True, always_confirm=True),
+        ToolSpec(
+            "file_revise",
+            "Rewrite a text, markdown, code, or Word (.docx) file according to an instruction (asks first, keeps a backup).",
+            {"path": {"type": "string"}, "instruction": {"type": "string"}},
+            ("instruction",),
+            risky=True,
+            always_confirm=True,
+        ),
+        ToolSpec("doc_open_editor", "Open a document Sunny made in the shared editing page.", {"target": {"type": "string"}}),
+        ToolSpec("trash_refuse", "Explain that DropSort never empties the Trash or deletes permanently, and how to restore files.", {"kind": {"type": "string", "enum": ["empty_trash", "restore"]}}),
         ToolSpec("trash_duplicates", "Trash redundant duplicate copies, keeping one of each.", risky=True, always_confirm=True),
-        ToolSpec("rename_file", "Rename a sorted file.", {"query": {"type": "string"}, **_P_TYPE, "new_name": {"type": "string"}}, ("new_name",)),
+        ToolSpec("rename_file", "Rename a file (asks first).", {"query": {"type": "string"}, **_P_TYPE, "new_name": {"type": "string"}}, ("new_name",), risky=True, always_confirm=True),
+        ToolSpec("sheet_info", "Describe a spreadsheet (CSV/Excel): rows and columns.", {"sheet": {"type": "string", "description": "sheet name or number in a workbook; * for all sheets"}, "query": {"type": "string", "description": "file name words"}, "kind": {"type": "string", "enum": ["summary", "rows", "columns", "sheets"]}}),
+        ToolSpec("sheet_stats", "Total / average / highest / lowest of a spreadsheet column.", {"sheet": {"type": "string", "description": "sheet name or number in a workbook; * for all sheets"}, "query": {"type": "string"}, "column": {"type": "string"}, "op": {"type": "string", "enum": ["sum", "average", "max", "min"]}}, ("column",)),
+        ToolSpec(
+            "sheet_calc",
+            "Two-column spreadsheet math (add/subtract/multiply/divide), or run a remembered named formula on a file.",
+            {
+                "query": {"type": "string", "description": "file name words"},
+                "sheet": {"type": "string"},
+                "op": {"type": "string", "enum": ["add", "subtract", "multiply", "divide"]},
+                "left": {"type": "string", "description": "left column"},
+                "right": {"type": "string", "description": "right column"},
+                "expression": {"type": "string"},
+                "formula_name": {"type": "string", "description": "remembered formula name, e.g. profit"},
+            },
+        ),
+        ToolSpec("sheet_sort", "Sort a spreadsheet by a column (asks first, keeps a backup).", {"sheet": {"type": "string", "description": "sheet name or number in a workbook; * for all sheets"}, "query": {"type": "string"}, "column": {"type": "string"}, "descending": {"type": "boolean"}}, ("column",), risky=True, always_confirm=True),
+        ToolSpec("sheet_dedupe", "Remove duplicate rows from a spreadsheet (asks first).", {"sheet": {"type": "string", "description": "sheet name or number in a workbook; * for all sheets"}, "query": {"type": "string"}, "column": {"type": "string"}}, risky=True, always_confirm=True),
+        ToolSpec("sheet_delete_column", "Delete a column from a spreadsheet (asks first).", {"sheet": {"type": "string", "description": "sheet name or number in a workbook; * for all sheets"}, "query": {"type": "string"}, "column": {"type": "string"}}, ("column",), risky=True, always_confirm=True),
+        ToolSpec("sheet_rename_column", "Rename a spreadsheet column (asks first).", {"sheet": {"type": "string", "description": "sheet name or number in a workbook; * for all sheets"}, "query": {"type": "string"}, "column": {"type": "string"}, "new_name": {"type": "string"}}, ("column", "new_name"), risky=True, always_confirm=True),
+        ToolSpec("sheet_filter", "Save the rows matching a condition to a new spreadsheet (asks first).", {"sheet": {"type": "string", "description": "sheet name or number in a workbook; * for all sheets"}, "query": {"type": "string"}, "column": {"type": "string"}, "op": {"type": "string", "enum": ["=", ">", "<", ">=", "<=", "contains"]}, "value": {"type": "string"}}, ("column", "value"), risky=True, always_confirm=True),
+        ToolSpec("sheet_convert", "Save a spreadsheet as CSV or Excel (new file, asks first).", {"sheet": {"type": "string", "description": "sheet name or number in a workbook; * for all sheets"}, "query": {"type": "string"}, "format": {"type": "string", "enum": ["csv", "xlsx"]}}, ("format",), risky=True, always_confirm=True),
+        ToolSpec("edit_replace", "Find and replace text in a text file or spreadsheet (asks first, keeps a backup).", {"sheet": {"type": "string", "description": "sheet name or number in a workbook; * for all sheets"}, "query": {"type": "string"}, "find": {"type": "string"}, "replace": {"type": "string"}}, ("find",), risky=True, always_confirm=True),
         ToolSpec("open_with", "Open a file in a specific application.", {"query": {"type": "string"}, **_P_TYPE, "app": {"type": "string"}}, ("app",)),
         ToolSpec("share_file", "Start an email with the file attached.", {"query": {"type": "string"}, **_P_TYPE}),
         ToolSpec("watch_for", "Notify the user when a matching file is downloaded.", {"query": {"type": "string"}, **_P_TYPE}),
@@ -131,6 +181,18 @@ TOOL_SPECS: Dict[str, ToolSpec] = {
         ),
         ToolSpec("open_folder", "Open a folder by name in Finder/Explorer.", {"folder": {"type": "string"}}, ("folder",)),
         ToolSpec("open_file", "Open a file by name or description, e.g. 'the car image' or 'the Stripe invoice'.", {"query": {"type": "string"}, **_P_TYPE}, ("query",)),
+        ToolSpec(
+            "create_document",
+            "Create a new document: checklist, to-do list, notes, agenda, plan, letter, report, shopping or packing list, budget or tracker spreadsheet.",
+            {"kind": {"type": "string", "enum": ["checklist", "todo", "shopping", "packing", "agenda", "notes", "plan", "letter", "report", "budget", "tracker", "document"]},
+             "purpose": {"type": "string", "description": "what it's for, e.g. 'my Goa trip'"}, "name": {"type": "string"},
+             "format": {"type": "string", "enum": ["docx", "md", "txt", "xlsx"]},
+             "from_results": {"type": "boolean", "description": "true = a spreadsheet of the files from the previous step"}},
+            ("kind",), risky=True, always_confirm=True,
+        ),
+        ToolSpec("doc_add_item", "Add items to a document DropSort made (checklist, list, notes).", {"item": {"type": "string"}, "target": {"type": "string"}}, ("item",)),
+        ToolSpec("doc_remove_item", "Remove an item from a document DropSort made (asks first).", {"item": {"type": "string"}, "target": {"type": "string"}}, ("item",), risky=True, always_confirm=True),
+        ToolSpec("doc_check_item", "Check off (or uncheck) an item in a checklist DropSort made.", {"item": {"type": "string"}, "done": {"type": "boolean"}, "target": {"type": "string"}}, ("item",)),
         ToolSpec("pending_files", "Say how many files are waiting to be sorted (pending), and where they will go."),
         ToolSpec("show_pending", "Open the Preview page listing the pending files."),
         ToolSpec("mute_replies", "Turn off spoken replies (answers appear on screen only)."),
@@ -401,8 +463,8 @@ def run_hide_agent(host: Any, intent: AgentIntent, session: Any) -> ToolResult:
 def run_help(host: Any, intent: AgentIntent, session: Any) -> ToolResult:
     return ToolResult(
         HELP_TEXT,
-        speak="You can ask me to find a file, total your invoices, move or bundle files, free up space, or pause sorting.",
-        suggestions=[("This Week", "what did you sort this week"), ("Free Up Space", "how much space can i free")],
+        speak="I can brief your day, set reminders, remember facts, find files, draft email, and keep downloads tidy. Everything stays on this computer.",
+        suggestions=[("Brief Me", "brief me"), ("Open Downloads", "open downloads"), ("Open Chrome", "open chrome")],
     )
 
 
@@ -417,12 +479,26 @@ def run_search(host: Any, intent: AgentIntent, session: Any) -> ToolResult:
         recs = query_records(host, query="", days=days, file_type=ftype, limit=200)
         if recs:
             recs = [r for r in recs if any(w in r.filename.lower() for w in query.lower().split())] or recs[:0]
+    if query:
+        # a document Sunny made, named like this, comes first ("where is development" -> development.docx)
+        made = [p_ for p_ in agent_doc_paths(host) if p_.exists() and name_match_quality(query, p_.name) >= 3 and (not ftype or _ext_ok(p_, ftype))]
+        best_rec = max((name_match_quality(query, r.filename) for r in recs), default=0)
+        if made and name_match_quality(query, made[0].name) >= best_rec:
+            if session is not None:
+                session.last_paths, session.last_records = list(made), []
+            top = made[0]
+            return ToolResult(f"{top.name}\nin {top.parent.name}. Sunny made this one.", speak=f"{top.stem} is in {top.parent.name}.",
+                              suggestions=[("Open", "open it"), (_reveal_label(), "show it in finder")])
     desc = _describe_filter(query, ftype, str(a.get("period_label") or ""), len(recs) or 2)
     if not recs and (query or ftype) and not days:
         # Not in DropSort's history: look at the files actually sitting in the watched folders
         from dropsort.agent.tools_folders import disk_search_result
 
         found = disk_search_result(host, session, query, ftype, str(a.get("period_label") or ""))
+        if found is None and query:
+            from dropsort.agent.tools_folders import smart_search_result
+
+            found = smart_search_result(host, session, query, ftype, str(a.get("period_label") or ""))
         if found is not None:
             return found
     if not recs:
@@ -478,7 +554,25 @@ def run_open_last(host: Any, intent: AgentIntent, session: Any) -> ToolResult:
     ftype = str(a.get("file_type") or "")
     reveal = bool(a.get("reveal"))
     index = a.get("index")
+    if a.get("made"):  # "the document you just made"
+        made = [p_ for p_ in agent_doc_paths(host) if p_.exists()]
+        if not made:
+            return ToolResult("I haven't made any documents yet. Try: create a checklist for my trip.", ok=False)
+        path = made[0]
+        ok = reveal_in_file_manager(path) if reveal else open_file(path)
+        if not ok:
+            return ToolResult(f"Couldn't open {path.name}.", ok=False)
+        if session is not None:
+            session.last_paths, session.last_records = [path], []
+        verb = "Here it is" if reveal else "Opened"
+        return ToolResult(f"{verb}: {path.name}\nin {path.parent.name}.", speak="")
     last_paths = [p for p in (getattr(session, "last_paths", None) or []) if Path(p).exists()]
+    if not last_paths and not query and not ftype:
+        from dropsort.agent.tools_build import last_created
+
+        created = last_created(host, session)
+        if created is not None:
+            last_paths = [created]
     if index is not None and not last_paths:
         recs = [r for r in (getattr(session, "last_records", None) or []) if Path(r.dest_path).exists()]
         if not recs:
@@ -768,46 +862,126 @@ def run_show_pending(host: Any, intent: AgentIntent, session: Any) -> ToolResult
     return ToolResult("Opened Preview.", speak="")
 
 
+def name_match_quality(query: str, name: str) -> int:
+    """How well a file name matches what was said: 4 exact, 3 starts with it, 2 has every word, 1 contains it, 0 no."""
+    q = re.sub(r"\.(?:docx?|xlsx?|csv|tsv|pdf|txt|md|png|jpe?g|heic|gif|zip|dmg|pptx?|mp3|mp4|mov)$", "", (query or "").strip(), flags=re.I)
+    q = normalize(re.sub(r"[_\-]+", " ", q))
+    stem = normalize(re.sub(r"[_\-.]+", " ", Path(name).stem))
+    if not q or not stem:
+        return 0
+    if stem == q or stem.rstrip("s") == q.rstrip("s"):
+        return 4
+    if stem.startswith(q + " ") or stem.startswith(q):
+        return 3
+    words, stem_words = q.split(), stem.split()
+    if all(any(v in stem_words for v in _word_variants(w)) for w in words):
+        return 2
+    if all(w in stem for w in words):
+        return 1
+    return 0
+
+
+def agent_doc_paths(host: Any) -> List[Path]:
+    """Documents Sunny created (newest first), wherever they were saved."""
+    try:
+        from dropsort.agent.tools_docs import DocRegistry
+
+        return [Path(d["path"]) for d in DocRegistry(host.store).recent(100)]
+    except Exception:
+        return []
+
+
+def find_files_to_open(host: Any, query: str, ftype: str, days: float, session: Any) -> List[Tuple[Path, Any, int]]:
+    """Every place a named file could be: documents Sunny made, files in the current conversation,
+    the sorting history and the watched folders. Ranked by how well the name matches, then context,
+    then recency, so "open development" opens development.docx, not a file that merely mentions it."""
+    from dropsort.agent.tools_folders import find_on_disk
+
+    found: Dict[str, Tuple[Path, Any, int, int]] = {}  # path -> (path, record, quality, context bonus)
+
+    def add(path: Path, rec: Any = None, bonus: int = 0) -> None:
+        if not path.exists() or (ftype and not _ext_ok(path, ftype)):
+            return
+        q = name_match_quality(query, path.name)
+        if rec is None and q == 0:
+            return  # a file on disk with an unrelated name
+        key = str(path)
+        old = found.get(key)
+        if old is None or (q, bonus) > (old[2], old[3]):
+            found[key] = (path, rec if rec is not None else (old[1] if old else None), q, max(bonus, old[3] if old else 0))
+
+    context = [Path(p) for p in (getattr(session, "last_paths", None) or [])]
+    context += [Path(r.dest_path) for r in (getattr(session, "last_records", None) or [])]
+    for p_ in context:
+        add(p_, bonus=1)
+    for p_ in agent_doc_paths(host):
+        add(p_, bonus=1)
+    for r in query_records(host, query=query, days=days, file_type=ftype, limit=50):
+        add(Path(r.dest_path), rec=r)
+    for p_ in find_on_disk(host, query, ftype):
+        add(p_)
+
+    def mtime(p_: Path) -> float:
+        try:
+            return p_.stat().st_mtime
+        except OSError:
+            return 0.0
+
+    ranked = sorted(found.values(), key=lambda t: (t[2], t[3], mtime(t[0])), reverse=True)
+    return [(p_, rec, q) for p_, rec, q, _b in ranked]
+
+
+def _ext_ok(path: Path, ftype: str) -> bool:
+    spec = FILE_TYPES.get(ftype) or {}
+    exts = tuple(spec.get("exts", ()))  # type: ignore[arg-type]
+    return not exts or path.suffix.lower() in exts
+
+
 def run_open_file(host: Any, intent: AgentIntent, session: Any) -> ToolResult:
-    """'open the car image': find the best match (sorted history first, then the folders on disk) and open it."""
+    """'open development', 'open the car image': the best-named match anywhere; then content as a fallback."""
     from dropsort.platform_utils import open_file
+    from dropsort.agent.tools_folders import _rel_label
 
     a = intent.args or {}
     query = str(a.get("query") or "")
     ftype = str(a.get("file_type") or "")
     days = float(a.get("days") or 0)
-    recs = [r for r in query_records(host, query=query, days=days, file_type=ftype, limit=50) if Path(r.dest_path).exists()]
     label = _describe_filter(query, ftype, "", 1)
-    if recs:
-        top = recs[0]
-        if not open_file(Path(top.dest_path)):
-            return ToolResult(f"Couldn't open {top.filename}.", ok=False)
-        reply = f"Opened {top.filename}\nfrom {_dest_label(top)}."
-        sugg = [(_reveal_label(), "show it in finder")]
-        if len(recs) > 1:
-            reply += f" {_plural(len(recs) - 1, 'other match')}: say “open the second one”."
-            sugg.append(("Show All", "show all"))
-        return ToolResult(reply, records=[top] + recs[1:], speak=f"Opening {top.filename}.", suggestions=sugg)
-    from dropsort.agent.tools_folders import _rel_label, find_on_disk
+    ranked = find_files_to_open(host, query, ftype, days, session)
+    why = ""
+    if not ranked and query:
+        try:
+            from dropsort.agent.smart_index import smart_search
 
-    paths = find_on_disk(host, query, ftype)
-    if paths:
-        if session is not None:
-            session.last_paths = list(paths)
-            session.last_records = []
-        top = paths[0]
-        if not open_file(top):
-            return ToolResult(f"Couldn't open {top.name}.", ok=False)
-        reply = f"Opened {top.name}\nfrom {_rel_label(host, top.parent)}."
-        if len(paths) > 1:
-            reply += f" {_plural(len(paths) - 1, 'other match')}: say “open the second one”."
-        return ToolResult(reply, speak=f"Opening {top.name}.", suggestions=[(_reveal_label(), "show it in finder")])
-    return ToolResult(
-        f"I couldn't find {('a ' + label) if not label.endswith('s') else label} to open.\nTry another word from the file name, or ask “where is …”.",
-        speak=f"I couldn't find {query or label}.",
-        ok=False,
-        suggestions=[("Recent Files", "what did you sort this week")],
-    )
+            hits = smart_search(host, query, ftype)
+        except Exception:
+            hits = []
+        if hits:
+            from dropsort.agent.tools_folders import _why
+
+            ranked, why = [(h.path, None, 0) for h in hits], _why(hits[0])
+    if not ranked:
+        return ToolResult(
+            f"I couldn't find {('a ' + label) if not label.endswith('s') else label} to open.\nTry another word from the file name, or ask “where is …”.",
+            speak=f"I couldn't find {query or label}.",
+            ok=False,
+            suggestions=[("Recent Files", "what did you sort this week")],
+        )
+    top, rec, quality = ranked[0]
+    if not open_file(top):
+        return ToolResult(f"Couldn't open {top.name}.", ok=False)
+    if session is not None:  # the context for "open the second one", "add … to it", "rename it"
+        session.last_paths = [p_ for p_, _r, _q in ranked]
+        session.last_records = []
+    made = top in agent_doc_paths(host)
+    where = _rel_label(host, top.parent) if rec is None else _dest_label(rec)
+    if made:
+        where = top.parent.name
+    reply = f"Opened {top.name}\nfrom {where}." + (" Sunny made this one." if made else "") + (f" {why}" if why else "")
+    others = [p_ for p_, _r, q in ranked[1:] if q >= 1]  # other files whose *name* matches (not just their text)
+    if others:
+        reply += f" {_plural(len(others), 'other match')}: say “open the second one”."
+    return ToolResult(reply, speak=f"Opening {top.stem}.", suggestions=[(_reveal_label(), "show it in finder")])
 
 
 def run_small_talk(host: Any, intent: AgentIntent, session: Any) -> ToolResult:
@@ -829,12 +1003,22 @@ def run_small_talk(host: Any, intent: AgentIntent, session: Any) -> ToolResult:
     if kind == "greeting":
         hour = datetime.now().hour
         hello = "Good morning." if hour < 12 else ("Good afternoon." if hour < 18 else "Good evening.")
-        reply = f"{hello} {state}"
+        reply = f"{hello} Say “brief me” for today's calendar, reminders, and files."
+        chips = [("Brief Me", "brief me"), ("Examples", "help")]
     elif kind == "how_are_you":
-        reply = f"All good. {state}"
-    elif kind == "who":
-        reply = "I'm DropSort. I keep your downloads organized, and I can find, open, count, move or summarize your files. Just ask."
+        reply = f"Doing well, thanks for asking. {state}"
+    elif kind == "doing":
+        reply = f"Helping with your day and keeping downloads tidy. {state}"
+        chips = [("Brief Me", "brief me")]
+    elif kind == "meet":
+        reply = "Nice to meet you too. I'm Sunny — local assistant for life and work. Ask me to brief your day, remember something, or find a file."
+        chips = [("Brief Me", "brief me"), ("Examples", "help")]
+    elif kind == "sorry":
+        reply = "No problem. What would you like to do?"
         chips = [("Examples", "help")]
+    elif kind == "who":
+        reply = "I'm Sunny, your local life and work assistant. I help with your day, reminders, files, and memory — all on this computer."
+        chips = [("Brief Me", "brief me"), ("Examples", "help")]
     elif kind == "presence":
         reply = f"I'm here. {state}"
     elif kind == "time":
@@ -872,7 +1056,7 @@ def run_mute_replies(host: Any, intent: AgentIntent, session: Any) -> ToolResult
         speaker.stop()
     _set_voice_replies(host, False)
     return ToolResult(
-        "Spoken replies off\nAnswers will appear here only. Say “drop, unmute” to turn them back on.",
+        "Spoken replies off\nAnswers will appear here only. Say “Sunny, unmute” to turn them back on.",
         speak="",
         suggestions=[("Unmute", "unmute")],
     )

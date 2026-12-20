@@ -17,6 +17,7 @@ from PySide6.QtCore import (
 )
 from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (
+    QGraphicsOpacityEffect,
     QLabel,
     QProgressBar,
     QStackedWidget,
@@ -53,10 +54,11 @@ class AnimatedStackedWidget(QStackedWidget):
             self._anim.stop()
             self._anim = None
         if self._active_widget:
+            self._active_widget.setGraphicsEffect(None)
             self._active_widget.move(0, 0)
             self._active_widget = None
 
-    def setCurrentIndexAnimated(self, index: int, duration_ms: int = 125) -> None:
+    def setCurrentIndexAnimated(self, index: int, duration_ms: int = 280) -> None:
         if index == self.currentIndex() or index < 0 or index >= self.count():
             return
         if (
@@ -76,12 +78,16 @@ class AnimatedStackedWidget(QStackedWidget):
         if not new_widget:
             return
 
-        # Animate the live incoming widget directly (no overlay NSView -> impossible to flash black)
+        # Fade the incoming page. Moving a laid-out widget fights the layout and stutters.
         new_widget.resize(self.size())
-        anim = QPropertyAnimation(new_widget, b"pos", self)
+        new_widget.move(0, 0)
+        effect = QGraphicsOpacityEffect(new_widget)
+        effect.setOpacity(0.0)
+        new_widget.setGraphicsEffect(effect)
+        anim = QPropertyAnimation(effect, b"opacity", self)
         anim.setDuration(duration_ms)
-        anim.setStartValue(QPoint(0, 14))
-        anim.setEndValue(QPoint(0, 0))
+        anim.setStartValue(0.0)
+        anim.setEndValue(1.0)
         anim.setEasingCurve(QEasingCurve.Type.OutCubic)
         anim.finished.connect(self._finish_active_transition)
 

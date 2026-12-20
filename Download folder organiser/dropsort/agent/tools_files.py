@@ -58,10 +58,20 @@ def record_text(host: Any, rec: "MoveRecord", max_chars: int = 12000) -> str:
     try:
         if suffix in (".txt", ".md", ".csv", ".json", ".log", ".html", ".xml"):
             return path.read_text(encoding="utf-8", errors="ignore")[:max_chars]
+        cfg = getattr(host, "config", None)
+        use_ocr = bool(getattr(cfg, "use_ocr_fallback", True))
+        langs = str(getattr(cfg, "ocr_languages", "eng") or "eng")
         if suffix == ".pdf":
-            from dropsort.pdf_analyzer import extract_pdf_text
+            from dropsort.pdf_analyzer import extract_pdf_text, extract_pdf_text_with_ocr
 
-            return extract_pdf_text(path, max_pages=4, max_chars=max_chars)
+            text = extract_pdf_text(path, max_pages=4, max_chars=max_chars)
+            if use_ocr and len(text.strip()) < 40:
+                text = extract_pdf_text_with_ocr(path, max_pages=2, languages=langs) or text
+            return text[:max_chars]
+        if suffix in {".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff", ".bmp", ".heic"} and use_ocr:
+            from dropsort.pdf_analyzer import extract_image_text_with_ocr
+
+            return extract_image_text_with_ocr(path, max_chars=max_chars)[:max_chars]
     except Exception:
         return ""
     return ""
@@ -193,6 +203,12 @@ def run_summarize(host: Any, intent: AgentIntent, session: Any) -> ToolResult:
         tot = extract_total(text)
         if tot:
             summary += f" Total: {_fmt_money(*tot)}."
+    try:
+        from dropsort.agent.learned import learned_for
+
+        learned_for(host).remember(rec.filename, rec.filename, summary)
+    except Exception:
+        pass
     return ToolResult(f"{rec.filename}\n{summary}", records=[rec], speak=summary, suggestions=[("Open", "open it")])
 
 
@@ -281,9 +297,10 @@ def run_bundle_files(host: Any, intent: AgentIntent, session: Any) -> ToolResult
         reveal_in_file_manager(target)
     except Exception:
         pass
+    if session is not None:  # "…then email it": the next step works with the new zip / folder
+        session.last_paths, session.last_records = [target], []
     return ToolResult(
         f"Copied {_plural(copied, 'file')} into {target.name} on your {target.parent.name}.",
-        records=list(recs),
         undo=_undo,
         speak=f"{copied} files copied to {target.stem}.",
         suggestions=[("Undo", "undo that")],

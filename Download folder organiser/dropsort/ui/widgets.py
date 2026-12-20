@@ -232,7 +232,7 @@ class MaterialSwitch(QWidget):
         radius = (h - 2) / 2.0
 
         off_bg = QColor(self._palette.switch_off_bg)
-        on_bg = QColor("#1680FB")
+        on_bg = QColor(self._palette.accent or "#007AFF")
         t = self._pos
         blended = QColor(
             int(off_bg.red() + (on_bg.red() - off_bg.red()) * t),
@@ -364,6 +364,7 @@ class ProgressStrip(QFrame):
         self._height_anim.setDuration(180)
         self._height_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
         self._height_anim.finished.connect(self._on_collapsed)
+        self._status_cb = None
 
         self._val_anim = QPropertyAnimation(self.bar, b"value", self)
         self._val_anim.setDuration(150)
@@ -381,7 +382,17 @@ class ProgressStrip(QFrame):
             f"color: {palette.text_muted}; font-size: 12px; font-weight: 600; background: transparent;"
         )
 
+    def set_status_callback(self, callback) -> None:
+        """Notify the window status bar while a scan, sort, or restore is running."""
+        self._status_cb = callback
+
+    def _notify_status(self, text: str = "") -> None:
+        if self._status_cb is not None:
+            self._status_cb(text)
+
     def update_progress(self, action_label: str, current: int, total: int, filename: str) -> None:
+        step = filename or action_label
+        self._notify_status(step)
         if self.isHidden() or self.maximumHeight() == 0:
             self.show()
             self._height_anim.stop()
@@ -407,6 +418,7 @@ class ProgressStrip(QFrame):
             self._pct.setText(f"{current}/{total} ({pct}%)")
 
     def finish(self) -> None:
+        self._notify_status("")
         self.spinner.stop()
         self._height_anim.stop()
         self._height_anim.setStartValue(self.maximumHeight() or 64)
@@ -837,11 +849,13 @@ class SidebarHoverPill(QLabel):
 
     def apply_palette(self, palette: Palette) -> None:
         self._palette = palette
-        bg = "#1680FB" if palette.name == "light" else "#2563EB"
-        border = "#3B95FF" if palette.name == "light" else "#60A5FA"
+        bg = palette.accent
+        border = palette.accent_hover
+        radius = 8 if palette.os_style == "macos" else (4 if palette.os_style == "windows" else 9)
         self.setStyleSheet(
-            f"QLabel {{ background-color: {bg}; color: #FFFFFF; border: 1px solid {border}; "
-            f"border-radius: 14px; padding: 6px 14px; font-size: 12.5px; font-weight: 600; }}"
+            f"QLabel {{ background-color: {bg}; color: {palette.accent_text_on}; border: 1px solid {border}; "
+            f"border-radius: {radius}px; padding: 6px 14px; font-size: 12.5px; font-weight: 600; "
+            f"font-family: {palette.font_family}; }}"
         )
 
     def show_for_widget(self, target: QWidget, text: str) -> None:
@@ -2212,31 +2226,33 @@ class PrimaryActionButton(QPushButton):
 
     def _colors(self):
         dark = self._is_dark()
-        rest = QColor("#222938" if dark else "#EFF3F8")
-        hover = QColor("#2C354A" if dark else "#E3E9F2")
-        pressed = QColor("#151D2B" if dark else "#FFFFFF")
-        focus = QColor("#5674F4" if dark else "#84A0FF")
+        pal = self._palette
+        rest = QColor(getattr(pal, "accent", "#007AFF"))
+        hover = QColor(getattr(pal, "accent_hover", "#0066D6"))
+        pressed = QColor(hover).darker(112)
+        focus = QColor(getattr(pal, "accent_hover", "#409CFF"))
         loading = QColor("#1FBFA8")
-        success = QColor("#192534" if dark else "#FFFFFF")
+        success = QColor(getattr(pal, "success_bg", "#E8F7EF"))
+        on_accent = QColor(getattr(pal, "accent_text_on", "#FFFFFF"))
 
         if not self.isEnabled():
-            fill = QColor("#181E29" if dark else "#DCE2EA")
-            fg = QColor("#64748B" if dark else "#94A3B8")
+            fill = QColor(getattr(pal, "bg_input", "#DCE2EA"))
+            fg = QColor(getattr(pal, "text_muted", "#94A3B8"))
             return fill, fg
 
         if self._loading:
             return loading, QColor("#FFFFFF")
         if self._success:
-            return success, QColor("#F8FAFC" if dark else "#0F172A")
+            return success, QColor(getattr(pal, "success", "#0B7A4B"))
 
-        fg = QColor("#F1F5F9" if dark else "#111827")
+        fg = on_accent
         fill = _mix(rest, hover, self._hover_t)
         if (self._focus_visible and self.hasFocus()) or self._force_focus_preview:
             fill = focus
-            fg = QColor("#FFFFFF" if dark else "#0F172A")
+            fg = on_accent
         if self._press_t > 0.0:
             fill = _mix(fill, pressed, self._press_t)
-            fg = QColor("#F8FAFC" if dark else "#111827")
+            fg = on_accent
         return fill, fg
 
     def _draw_diamond_icon(self, p: QPainter, center: QPoint, color: QColor, size: float = 9.0) -> None:
@@ -2286,15 +2302,23 @@ class PrimaryActionButton(QPushButton):
             -body.width() * squeeze / 2,
             -body.height() * squeeze / 2,
         )
-        radius = body.height() / 2.0
+        os_style = getattr(self._palette, "os_style", "macos")
+        if self._collapsed:
+            radius = body.height() / 2.0
+        elif os_style == "windows":
+            radius = 4.0
+        elif os_style == "linux":
+            radius = 9.0
+        else:
+            radius = 8.0
 
-        # Outer halo ring on keyboard focus (matches periwinkle focus pill in design)
+        # Outer halo ring on keyboard focus, in the current OS accent.
         if focus_active:
-            ring = QColor("#8BA4FF" if dark else "#BAC9FF")
+            ring = QColor(getattr(self._palette, "accent", "#007AFF"))
             ring.setAlpha(155)
             p.setPen(QPen(ring, 2.0))
             p.setBrush(Qt.BrushStyle.NoBrush)
-            p.drawRoundedRect(outer, outer.height() / 2.0, outer.height() / 2.0)
+            p.drawRoundedRect(outer, radius if not self._collapsed else outer.height() / 2.0, radius if not self._collapsed else outer.height() / 2.0)
 
         # Pill fill (subtle vertical depth gradient on rest/hover/loading)
         path = QPainterPath()
@@ -2306,8 +2330,9 @@ class PrimaryActionButton(QPushButton):
             p.fillPath(path, grad)
         elif focus_active:
             grad = QLinearGradient(body.topLeft(), body.bottomRight())
-            grad.setColorAt(0.0, QColor("#5F7DF7" if dark else "#8BA6FF"))
-            grad.setColorAt(1.0, QColor("#4C6BEB" if dark else "#7894FF"))
+            accent = QColor(getattr(self._palette, "accent_hover", "#409CFF"))
+            grad.setColorAt(0.0, accent.lighter(108))
+            grad.setColorAt(1.0, accent)
             p.fillPath(path, grad)
         else:
             grad = QLinearGradient(body.topLeft(), body.bottomLeft())
@@ -2327,16 +2352,16 @@ class PrimaryActionButton(QPushButton):
             border_c = QColor("#34D399" if dark else "#86EFAC")
             border_w = 1.25
         elif self._press_t > 0.35:
-            border_c = QColor("#6088FF" if dark else "#3B66F5")
+            border_c = QColor(getattr(self._palette, "accent_hover", "#0066D6"))
             border_w = 1.5
         elif focus_active:
-            border_c = QColor("#839FFF" if dark else "#6889FF")
+            border_c = QColor(getattr(self._palette, "accent", "#007AFF"))
             border_w = 1.2
         elif self._hover_t > 0.35:
-            border_c = QColor(255, 255, 255, 65 if dark else 230)
+            border_c = QColor(getattr(self._palette, "accent_hover", "#409CFF"))
             border_w = 1.2
         else:
-            border_c = QColor("#333D52" if dark else "#DCE3EC")
+            border_c = QColor(getattr(self._palette, "accent", "#007AFF"))
             border_w = 1.0
 
         p.setPen(QPen(border_c, border_w))
@@ -2425,7 +2450,7 @@ class PrimaryActionButton(QPushButton):
             text = self._label
             icon_s = 14
             side_pad = 13.0
-            icon_c = "#6088FF" if dark else "#3B66F5"
+            icon_c = fg.name()
             left_pm = render_svg_pixmap(self._icon_name, color=icon_c, size=icon_s)
             right_pm = render_svg_pixmap("downloads", color=icon_c, size=icon_s)
             p.drawPixmap(QRectF(body.left() + side_pad, body.center().y() - icon_s / 2.0, icon_s, icon_s).toRect(), left_pm)

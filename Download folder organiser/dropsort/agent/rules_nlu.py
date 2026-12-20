@@ -32,12 +32,15 @@ class AgentIntent:
 _WAKE_EXACT = {
     "drop", "drops", "dropped", "dropping", "dropsort", "drob", "drawp", "drap", "drup",
     "drope", "droop",
+    # the agent's name, and how speech engines tend to spell it ("Sunday" is left out: too common)
+    "sunny", "sonny", "sunnie", "sunni", "suny",
 }
 _BARE_WAKE_PHRASES = {
     "drop", "drops", "drop folder", "drop a folder", "drop an folder", "hey drop", "dropsort",
     "hey dropsort", "hi drop", "ok drop", "okay drop",
+    "sunny", "hey sunny", "hi sunny", "ok sunny", "okay sunny", "hello sunny", "sonny", "hey sonny",
 }
-_WAKE_LEADERS = {"hey", "hi", "ok", "okay", "yo", "please"}
+_WAKE_LEADERS = {"hey", "hi", "ok", "okay", "yo", "please", "hello"}
 # What speech engines often hear instead of "drop". Only trusted as the first word, and only when
 # a real command follows (see parse), so "true story" or "drew a picture" never wake the agent.
 _WAKE_SOUNDALIKES = {"true", "drew", "troop", "trope", "drub", "dr", "draw", "drug", "drum", "trap", "strap", "jobs", "drops", "dropbox"}
@@ -60,7 +63,9 @@ def normalize(text: str) -> str:
     """Lower-case, strip punctuation (keeping apostrophes out), collapse whitespace."""
     t = (text or "").lower().replace("’", "'")
     t = re.sub(r"'s\b", "", t)  # possessives / contractions: "last week's" -> "last week", "where's" -> "where"
-    t = re.sub(r"[^\w\s/.]", " ", t)
+    t = re.sub(r"(?<=\d):(?=\d{2}\b)", "\x00", t)  # keep clock times: "5:30" stays "5:30"
+    t = re.sub(r"[^\w\s/.\x00]", " ", t)
+    t = t.replace("\x00", ":")
     t = re.sub(r"(?<!\w)\.|\.(?!\w)", " ", t)  # keep dots only inside tokens like stripe.com
     return " ".join(t.split()).strip()
 
@@ -263,7 +268,8 @@ _STOP_QUERY_WORDS = {
     "the", "a", "an", "my", "me", "for", "file", "files", "that", "which", "i", "downloaded", "download",
     "got", "saved", "received", "from", "of", "some", "all", "any", "please", "can", "you", "is", "was",
     "were", "it", "where", "s", "did", "put", "this", "those", "these", "last", "latest", "recent", "newest",
-    "most", "recently", "one", "ones",
+    "most", "recently", "one", "ones", "about", "with", "showing", "shows", "containing", "contains",
+    "regarding", "featuring", "having", "has", "there", "letter", "letters", "document", "documents",
 }
 
 
@@ -325,6 +331,35 @@ ACTIVATE_REPLY = "Listening."
 
 _YES = {"yes", "yeah", "yep", "yup", "sure", "do it", "go ahead", "confirm", "ok", "okay", "please do", "yes please", "correct", "affirmative", "go for it"}
 _NO = {"no", "nope", "nah", "cancel", "stop", "never mind", "nevermind", "don't", "dont", "forget it", "no thanks", "abort"}
+
+
+_YES_RE = re.compile(
+    r"^(?:yes|yeah|yea|yep|yup|ya|yah|sure|ok|okay|alright|all right|absolutely|definitely|of course|certainly|correct|"
+    r"confirm|confirmed|affirmative|go ahead|go for it|go on|do it|do that|please do|let s do it|let s go|sounds good|"
+    r"sounds great|that right|that s right|right|fine|perfect|great|proceed|yes sir|sure thing|why not|"
+    r"(?:create|make|sort|move|rename|save|replace|run|send) it)"  # never "delete it": that's a command, not a yes
+    r"(?:\s+(?:yes|yeah|sure|ok|okay|please|thanks|thank you|go ahead|do it|then|now|absolutely|of course|sunny|drop))*$"
+)
+_NO_RE = re.compile(
+    r"^(?:no|nope|nah|no way|not now|not yet|not really|don t|dont|do not|don t do it|do not do it|cancel|cancel it|cancel that|"
+    r"stop|stop it|wait|hold on|hang on|never ?mind|forget it|no thanks|no thank you|abort|skip|skip it|leave it|negative|"
+    r"not this time|maybe later|later)"
+    r"(?:\s+(?:no|please|thanks|thank you|then|now|for now|sunny|drop|cancel|stop|don t|wait|not really|not now|thanks though))*$"
+)
+
+
+def yes_no(text: str) -> str:
+    """'yeah sure, go ahead' -> 'yes'; 'not now thanks' -> 'no'; anything else -> ''."""
+    t = normalize(text)
+    t = re.sub(r"^(?:(?:hey|ok|okay|hi)\s+)?(?:sunny|sonny|drop|dropsort)\s+", "", t).strip()
+    t = re.sub(r"\s+(?:sunny|drop)$", "", t).strip()
+    if not t:
+        return ""
+    if _NO_RE.match(t):
+        return "no"
+    if _YES_RE.match(t):
+        return "yes"
+    return ""
 
 
 def _starts(cmd: str, words: Iterable[str]) -> Optional[str]:
@@ -447,8 +482,11 @@ def parse(
         return AgentIntent("teach_alias", args={"phrase": normalize(tm.group(1)), "command": normalize(tm.group(2))}, had_wake=had_wake)
 
     alias_cmd = (aliases or {}).get(cmd)
-    intent = _parse_command(normalize(alias_cmd) if alias_cmd else cmd, categories)
+    intent = _parse_command(normalize(alias_cmd) if alias_cmd else cmd, categories, raw=raw_text or "")
     intent.had_wake = had_wake
+    for key in ("find", "replace", "new_name", "value", "name", "purpose", "item", "instruction", "to", "about", "title", "body", "label", "query"):
+        if isinstance(intent.args.get(key), str) and intent.args[key]:
+            intent.args[key] = restore_case(raw_text, intent.args[key])
     if soundalike and intent.action in ("unknown", "small_talk", "confirm", "cancel"):
         return AgentIntent("ignored", confidence=0.0)  # "true story": not a misheard "drop"
     if intent.action == "unknown":
@@ -460,8 +498,11 @@ def parse(
 
 
 _POLITE_PREFIX = re.compile(
-    r"^(?:(?:hey|hi|ok|okay|so|um|uh|well|please|kindly|quick question)\s+)+"
-    r"|^(?:can|could|would|will) you (?:please |kindly )?(?:tell me |show me |let me know |check |find out )?"
+    r"^(?:(?:hey|hi|ok|okay|so|um|uh|well|please|kindly|quick question|just)\s+)+"
+    r"|^(?:can|could|would|will)\s+you\s+(?:please\s+|kindly\s+|just\s+)?"
+    r"(?:(?:tell me|let me know|check|find out)\s+|show me\s+(?=(?:where|how|what|which|if|whether|who|in which|in what)\b))?"
+    r"|^(?:i want|i need|i would like|i d like)\s+you\s+to\s+"
+    r"|^go ahead and\s+"
     r"|^(?:do you know|i want to know|i d like to know|i would like to know|i wonder|i need to know|any idea|tell me|let me know|show me)\s+(?=(?:where|how|what|which|if|whether|who|in which|in what)\b)"
     r"|^(?:i need|i want|help me|i m looking for|i am looking for)\s+(?:to\s+)?(?=(?:find|locate|see|know|open)\b)"
 )
@@ -494,22 +535,69 @@ def _ordinal_index(cmd: str) -> Optional[int]:
     return _ORDINAL_WORDS[m.group(1)] if m else None
 
 
+_CHAT_FILLER = re.compile(
+    r"\b(?:today|tonight|this morning|this afternoon|this evening|right now|now|there|again|lately|"
+    r"buddy|mate|my friend|friend|dude|bro|man|drop|dropsort|please|so much|very much|a lot|then|anyway|by the way|btw)\b"
+)
+_GREETING = re.compile(r"^(?:hi|hello|hey|hiya|yo|howdy|greetings|good (?:morning|afternoon|evening|day)|morning|evening)\b\s*")
+
+# Words that mean the request is about files or DropSort's work, not a chat with it
+FILE_WORDS = re.compile(
+    r"\b(?:files?|folders?|pdfs?|images?|photos?|pictures?|pics?|screenshots?|documents?|docs?|invoices?|receipts?|"
+    r"downloads?|downloaded|spreadsheets?|sheets?|excel|csv|xlsx?|videos?|songs?|music|audio|zips?|archives?|installers?|"
+    r"sort|sorted|sorting|organi[sz]e|find|open|move|rename|delete|trash|search|show|count|how many|duplicates?|space|"
+    r"pause|resume|undo|backup|zip|total|summari[sz]e|recent|pending|rows?|columns?)\b"
+)
+
+
+_SCREEN_REQUEST = re.compile(
+    r"\b(?:scroll|scrolling|page down|page up|click|point at|hover|highlight|type|press enter|press return|"
+    r"unlike|like this|dislike|next tab|previous tab|read this page|select all|copy that|"
+    r"zoom in|zoom out|full screen|pause the video|play the video|mute the video|drag |"
+    r"on my screen|on the screen|what do you see|look at (?:my |the )?screen)\b"
+)
+
+
+def is_conversational(text: str) -> bool:
+    """Talking *to* DropSort ("how are you", "what are you up to") with nothing about files in it."""
+    t = normalize(text)
+    if _SCREEN_REQUEST.search(t):
+        return False
+    return bool(re.search(r"\b(?:you|your|yours|yourself|u|ur)\b", t)) and not FILE_WORDS.search(t)
+
+
+_SMALL_TALK = (
+    ("how_are_you", r"how are you(?: doing| feeling| holding up| keeping)?|how r u|how are u|how(?: s| is) it going|"
+                    r"how(?: s| is) your day(?: going| been)?|how was your day|how(?: s| is| has) everything(?: been)?|how(?: s| is) life|"
+                    r"you good|you ok(?:ay)?|are you (?:ok(?:ay)?|alright|all right|good|well|fine|doing (?:ok(?:ay)?|well|good))|how have you been|how you doing"),
+    ("doing", r"what are you (?:doing|up to|working on)|what(?: s| is)? up|whats up|sup|what(?: s| is) going on|what(?: s| is) new with you"),
+    ("who", r"who are you|what are you|what(?: s| is) your name|who made you|who built you|what is dropsort|what s dropsort|introduce yourself|tell me about yourself"),
+    ("presence", r"are you (?:there|listening|awake|on)|you there|can you hear me|do you hear me|are you still there"),
+    ("praise", r"(?:good|great|nice|awesome|perfect|excellent) (?:job|work)|well done|nice|great|awesome|perfect|cool|amazing|"
+               r"you(?: re| are) (?:great|awesome|amazing|the best|brilliant|smart|helpful|a star)|you rock|love you|love it|good (?:boy|girl|bot)"),
+    ("meet", r"nice to meet you|pleased to meet you|good to meet you"),
+    ("sorry", r"sorry|my bad|my mistake|never ?mind|forget it|ignore that"),
+    ("time", r"what time is it|what(?: s| is)? the time|time please|tell me the time|current time"),
+    ("date", r"what(?: s| is)? the date|what day is it|what(?: s| is)? today(?: s)? date|today(?: s)? date|what(?: s| is)? today"),
+)
+
+
 def _small_talk_kind(cmd: str) -> str:
-    if re.match(r"^(?:hi|hello|hey|hiya|yo|good (?:morning|afternoon|evening)|morning|evening)(?: there| drop| dropsort)?$", cmd):
-        return "greeting"
-    if re.match(r"^(?:how are you|how are you doing|how s it going|how is it going|how are things going|you good|how do you do|what s up with you)$", cmd):
-        return "how_are_you"
-    if re.match(r"^(?:who are you|what are you|what is your name|what s your name|who made you|what is dropsort|what s dropsort|introduce yourself)$", cmd):
-        return "who"
-    if re.match(r"^(?:are you there|you there|are you listening|can you hear me|do you hear me|hello are you there)$", cmd):
-        return "presence"
-    if re.match(r"^(?:what time is it|what(?: s| is)? the time|time please|tell me the time|current time)$", cmd):
-        return "time"
-    if re.match(r"^(?:what(?: s| is)? the date|what day is it|what(?: s| is)? today(?: s)? date|today(?: s)? date|what(?: s| is)? today)$", cmd):
-        return "date"
-    if re.match(r"^(?:good job|nice|great|awesome|perfect|well done|cool|nice work|good work|you re great|love it)$", cmd):
-        return "praise"
-    return ""
+    """'how are you today', 'hey good morning, how are you', 'what are you up to' -> a small-talk kind."""
+    raw = cmd
+    for pat_kind in ("time", "date"):  # "today" matters here, so check before dropping fillers
+        pat = dict(_SMALL_TALK)[pat_kind]
+        if re.fullmatch(pat, raw):
+            return pat_kind
+    c = " ".join(_CHAT_FILLER.sub(" ", raw).split())
+    greeted = bool(_GREETING.match(c))
+    rest = _GREETING.sub("", c).strip() if greeted else c
+    if not rest:
+        return "greeting" if greeted else ""
+    for kind, pat in _SMALL_TALK:
+        if re.fullmatch(pat, rest):
+            return kind
+    return "greeting" if greeted and not FILE_WORDS.search(rest) and len(rest.split()) <= 2 else ""
 
 
 def tidy_request(cmd: str) -> str:
@@ -593,17 +681,544 @@ def _search_intent(text: str) -> Optional[AgentIntent]:
     return None
 
 
-def _parse_command(cmd: str, categories: Sequence[str]) -> AgentIntent:
+_SHEET_HINT = re.compile(r"\b(?:spreadsheet|sheet|excel|workbook|csv|xlsx|xls|tsv|table)\b|\.(?:csv|xlsx|xls|tsv)\b")
+_PRONOUN_FILE = r"(?:it|that|this|them|the file|that file|this file|the sheet|that sheet|this sheet|the spreadsheet|that spreadsheet|this spreadsheet|the table)"
+
+
+def _file_ref(text: str) -> str:
+    """'the budget.xlsx spreadsheet' -> 'budget'; 'it' / 'the sheet' -> '' (the last file)."""
+    t = (text or "").strip()
+    if re.fullmatch(_PRONOUN_FILE, t):
+        return ""
+    t = re.sub(r"\.(?:csv|xlsx|tsv|xls|txt|md|pdf|json|html)\b", " ", t)
+    t = re.sub(r"\b(?:the|my|our|this|that|spreadsheet|sheet|excel|excel file|workbook|file|csv|csv file|xlsx|table|document|list)\b", " ", t)
+    return " ".join(t.split())
+
+
+def restore_case(raw: str, lowered: str) -> str:
+    """The user's own capitalisation for a phrase the parser lower-cased ('acme corp' -> 'Acme Corp')."""
+    words = lowered.split()
+    if not words:
+        return lowered
+    pat = r"[\W_]*".join(re.escape(w) for w in words)
+    found = [m.group(0) for m in re.finditer(rf"(?<![\w]){pat}(?![\w])", raw or "", flags=re.I)]
+    if not found:
+        return lowered
+    # "the Monday standup called Standup": prefer the spelling the user capitalised
+    return next((f for f in found if any(c.isupper() for c in f)), found[0])
+
+
+_SHEET_WORD = r"(?:sheet|tab|worksheet)"
+_SHEET_NAME = r"(?!(?:by|where|to|as|from|of|in|on|with|and|the)\b)[a-z0-9]+(?:\s(?!(?:by|where|to|as|from|of|in|on|with|and)\b)[a-z0-9]+)?"
+
+
+def extract_sheet(cmd: str) -> Tuple[str, str]:
+    """Pull a sheet reference out of a command. Returns (sheet, command without it).
+
+    sheet is a name / number / ordinal, "*" for all sheets, or "" when none was mentioned.
+    'sort the Jan sheet of budget.xlsx by date' -> ('jan', 'sort budget.xlsx by date')."""
+    patterns = (
+        (r"(?P<lead>\b(?:across|in|on|for|from|of)\s+)?(?:all|every|each)(?:\s+of\s+the|\s+the)?\s+(?:sheets?|tabs?|worksheets?)\b(?P<tail>\s+(?:of|in|from)\b)?", "*"),
+        (rf"(?P<lead>\b(?:in|on|from|of)\s+)?(?:the\s+)?(?P<s>first|second|third|fourth|fifth|last|1st|2nd|3rd|4th|5th)\s+{_SHEET_WORD}\b(?P<tail>\s+(?:of|in|from)\b)?", None),
+        (rf"(?P<lead>\b(?:in|on|from|of)\s+)?(?:the\s+)?{_SHEET_WORD}\s+(?P<s>\d+|{_SHEET_NAME})\b(?P<tail>\s+(?:of|in|from)\b)?", None),
+        (rf"(?P<lead>\b(?:in|on|from)\s+)?(?:the\s+)?(?P<s>{_SHEET_NAME})\s+{_SHEET_WORD}\b(?P<tail>\s+(?:of|in|from)\b)", None),
+        (rf"(?P<lead>\b(?:in|on|from)\s+)the\s+(?P<s>{_SHEET_NAME})\s+{_SHEET_WORD}\b(?P<tail>)", "needs_file"),
+    )
+    for pat, mode in patterns:
+        m = re.search(pat, cmd)
+        if not m:
+            continue
+        if mode == "needs_file" and not re.search(r"\.(?:xlsx|xls|csv)\b", cmd[: m.start()] + cmd[m.end():]):
+            continue
+        sheet = "*" if mode == "*" else m.group("s").strip()
+        keep = (m.group("lead") or "") if (m.group("lead") and m.group("tail")) else ""
+        if keep.strip() in ("across", "for", "of"):
+            keep = "in "  # 'total of amount across all sheets in X' -> 'total of amount in X'
+        elif mode == "*" and m.group("tail") and not keep:
+            keep = m.group("tail").strip() + " "
+        rest = (cmd[: m.start()] + " " + keep + " " + cmd[m.end():]).strip()
+        return sheet, " ".join(rest.split())
+    return "", cmd
+
+
+def _sheet_intent(cmd: str) -> Optional[AgentIntent]:
+    """Spreadsheet reads and edits (CSV / Excel). Checked early so 'remove duplicate rows from X'
+    isn't 'trash duplicate files' and 'total of Amount in X' isn't an invoice total."""
+    f = r"(?P<file>.+?)"
+    m = re.match(rf"^(?:what|which|list|show(?: me)?|tell me|name)\s+(?:the\s+|all\s+)?(?:sheets|tabs|worksheets)\s+(?:are\s+)?(?:in|of|does|do|inside)\s+{f}(?:\s+have)?$", cmd) or re.match(
+        rf"^how many\s+(?:sheets|tabs|worksheets)\s+(?:are\s+)?(?:in|does|do)\s+{f}(?:\s+have)?$", cmd
+    )
+    if m:
+        return AgentIntent("sheet_info", args={"query": _file_ref(m.group("file")), "kind": "sheets"})
+    sheet, stripped = extract_sheet(cmd)
+    out = None
+    if sheet:
+        out = _sheet_core(stripped)
+        if out is not None:
+            out.args["sheet"] = sheet
+    if out is None:
+        out = _sheet_core(cmd)
+    if out is not None:
+        em = re.search(r"\.(csv|xlsx|xls|tsv|txt|md|json|html)\b", cmd)
+        if em:
+            out.args["ext"] = "." + em.group(1)  # "ledger.xls" means the .xls, not a newer ledger.xlsx
+    return out
+
+
+def _sheet_core(cmd: str) -> Optional[AgentIntent]:
+    f = r"(?P<file>.+?)"
+    # sort
+    m = re.match(rf"^(?:sort|order|arrange|reorder)\s+{f}\s+by\s+(?P<col>.+?)(?P<dir>\s+(?:descending|desc|newest first|latest first|largest first|highest first|biggest first|most first|z to a|high to low|in reverse|reversed|reverse order))?(?:\s+(?:ascending|asc|oldest first|smallest first|lowest first|a to z|low to high))?$", cmd)
+    if m and (_SHEET_HINT.search(m.group("file")) or re.fullmatch(_PRONOUN_FILE, m.group("file"))):
+        return AgentIntent("sheet_sort", args={"query": _file_ref(m.group("file")), "column": m.group("col").strip(), "descending": bool(m.group("dir"))})
+    # duplicates (rows)
+    m = re.match(rf"^(?:remove|delete|drop|get rid of|clean up|clear|strip)\s+(?:the\s+|all\s+|any\s+)?(?:duplicates?|duplicated|repeated|repeating|double)\s*(?P<rows>rows|entries|lines|records|ones|values)?\s+(?:from|in)\s+{f}(?:\s+(?:by|based on|using)\s+(?P<col>.+))?$", cmd) or re.match(
+        rf"^(?:dedupe|de dupe|deduplicate)\s+{f}(?:\s+(?:by|based on|using)\s+(?P<col>.+))?$", cmd
+    )
+    if m and ("rows" not in m.groupdict() or m.group("rows") or _SHEET_HINT.search(m.group("file")) or re.fullmatch(_PRONOUN_FILE, m.group("file"))):
+        return AgentIntent("sheet_dedupe", args={"query": _file_ref(m.group("file")), "column": (m.group("col") or "").strip()})
+    # delete a column
+    m = re.match(rf"^(?:delete|remove|drop|get rid of)\s+(?:the\s+)?(?:column\s+(?P<c1>.+?)|(?P<c2>.+?)\s+column)\s+(?:from|in)\s+{f}$", cmd)
+    if m:
+        return AgentIntent("sheet_delete_column", args={"query": _file_ref(m.group("file")), "column": (m.group("c1") or m.group("c2")).strip()})
+    # rename a column
+    m = re.match(rf"^(?:rename|change)\s+(?:the\s+)?(?:column\s+(?P<c1>.+?)|(?P<c2>.+?)\s+column|(?P<c3>.+?)\s+header)\s+(?:to|as|into)\s+(?P<new>.+?)(?:\s+in\s+{f})?$", cmd)
+    if m:
+        return AgentIntent("sheet_rename_column", args={
+            "query": _file_ref(m.group("file") or ""), "column": (m.group("c1") or m.group("c2") or m.group("c3")).strip(), "new_name": m.group("new").strip(),
+        })
+    # filter rows into a new file
+    m = re.match(rf"^(?:show|find|get|filter|list|pull|extract|copy|save|keep)\s+(?:me\s+)?(?:the\s+|all\s+|only\s+)?(?:rows|entries|records|lines)\s+(?:in|from|of)\s+{f}\s+(?:where|with|that have|having|whose)\s+(?P<cond>.+)$", cmd) or re.match(
+        rf"^filter\s+{f}\s+(?:where|by|for|to)\s+(?P<cond>.+)$", cmd
+    )
+    if m:
+        cm = re.match(
+            r"^(?:the\s+)?(?P<col>.+?)\s+(?P<op>is greater than or equal to|is at least|is less than or equal to|is at most|is greater than|is more than|is over|is above|"
+            r"greater than|more than|over|above|after|is after|is less than|is under|is below|less than|under|below|before|is before|contains|includes|has|"
+            r"is equal to|equals|is not|is|=|>=|<=|>|<)\s+(?P<val>.+)$",
+            m.group("cond"),
+        )
+        if cm:
+            op_word = cm.group("op")
+            op = (">=" if "least" in op_word or op_word == ">=" or "or equal" in op_word and "greater" in op_word else
+                  "<=" if "most" in op_word or op_word == "<=" or "or equal" in op_word else
+                  ">" if re.search(r"greater|more|over|above|after|>", op_word) else
+                  "<" if re.search(r"less|under|below|before|<", op_word) else
+                  "contains" if re.search(r"contain|include|has", op_word) else "=")
+            return AgentIntent("sheet_filter", args={"query": _file_ref(m.group("file")), "column": cm.group("col").strip(), "op": op, "value": cm.group("val").strip()})
+    # convert
+    m = re.match(rf"^(?:convert|export|save|turn|change)\s+{f}\s+(?:to|as|into)\s+(?:an?\s+)?(?P<fmt>csv|excel|xlsx|spreadsheet)(?:\s+file)?$", cmd)
+    if m:
+        return AgentIntent("sheet_convert", args={"query": _file_ref(m.group("file")), "format": "csv" if m.group("fmt") == "csv" else "xlsx"})
+    # two-column math (read-only): "revenue minus cost in budget", "subtract cost from revenue in it"
+    m = re.match(
+        rf"^(?:what(?:'?s| is|s)?\s+(?:the\s+)?|tell me\s+(?:the\s+)?|show me\s+(?:the\s+)?|calculate\s+(?:the\s+)?|compute\s+(?:the\s+)?)?"
+        rf"(?:subtract|take)\s+(?P<right>.+?)\s+from\s+(?P<left>.+?)\s+(?:in|of|from|on|for)\s+{f}$",
+        cmd,
+    )
+    if m and (_SHEET_HINT.search(m.group("file")) or re.fullmatch(_PRONOUN_FILE, m.group("file"))):
+        return AgentIntent(
+            "sheet_calc",
+            args={
+                "query": _file_ref(m.group("file")),
+                "op": "subtract",
+                "left": m.group("left").strip(),
+                "right": m.group("right").strip(),
+            },
+        )
+    m = re.match(
+        rf"^(?:what(?:'?s| is|s)?\s+(?:the\s+)?|tell me\s+(?:the\s+)?|show me\s+(?:the\s+)?|calculate\s+(?:the\s+)?|compute\s+(?:the\s+)?)?"
+        rf"(?P<left>.+?)\s+(?P<op>minus|plus|times|multiplied by|divided by)\s+(?P<right>.+?)\s+(?:in|of|from|on|for)\s+{f}$",
+        cmd,
+    )
+    if m and (_SHEET_HINT.search(m.group("file")) or re.fullmatch(_PRONOUN_FILE, m.group("file"))):
+        raw_op = m.group("op")
+        op = (
+            "subtract"
+            if raw_op == "minus"
+            else "add"
+            if raw_op == "plus"
+            else "multiply"
+            if "times" in raw_op or "multipl" in raw_op
+            else "divide"
+        )
+        return AgentIntent(
+            "sheet_calc",
+            args={
+                "query": _file_ref(m.group("file")),
+                "op": op,
+                "left": m.group("left").strip(),
+                "right": m.group("right").strip(),
+                "expression": f"{m.group('left').strip()} {raw_op} {m.group('right').strip()}",
+            },
+        )
+    m = re.match(
+        rf"^(?:add|sum)\s+(?P<left>.+?)\s+(?:and|to|plus)\s+(?P<right>.+?)\s+(?:in|of|from|on|for)\s+{f}$",
+        cmd,
+    )
+    if m and (_SHEET_HINT.search(m.group("file")) or re.fullmatch(_PRONOUN_FILE, m.group("file"))):
+        return AgentIntent(
+            "sheet_calc",
+            args={"query": _file_ref(m.group("file")), "op": "add", "left": m.group("left").strip(), "right": m.group("right").strip()},
+        )
+    m = re.match(
+        rf"^(?:multiply)\s+(?P<left>.+?)\s+(?:by|and|with)\s+(?P<right>.+?)\s+(?:in|of|from|on|for)\s+{f}$",
+        cmd,
+    )
+    if m and (_SHEET_HINT.search(m.group("file")) or re.fullmatch(_PRONOUN_FILE, m.group("file"))):
+        return AgentIntent(
+            "sheet_calc",
+            args={"query": _file_ref(m.group("file")), "op": "multiply", "left": m.group("left").strip(), "right": m.group("right").strip()},
+        )
+    m = re.match(
+        rf"^(?:divide)\s+(?P<left>.+?)\s+by\s+(?P<right>.+?)\s+(?:in|of|from|on|for)\s+{f}$",
+        cmd,
+    )
+    if m and (_SHEET_HINT.search(m.group("file")) or re.fullmatch(_PRONOUN_FILE, m.group("file"))):
+        return AgentIntent(
+            "sheet_calc",
+            args={"query": _file_ref(m.group("file")), "op": "divide", "left": m.group("left").strip(), "right": m.group("right").strip()},
+        )
+    # remembered formula: "run profit on budget", "what's the profit in invoices.xlsx"
+    m = re.match(
+        rf"^(?:run|apply|use|calculate|compute)\s+(?:the\s+)?(?P<name>[\w][\w\s\-']{{0,40}}?)\s+"
+        rf"(?:formula\s+)?(?:on|for|in|against)\s+{f}$",
+        cmd,
+    ) or re.match(
+        rf"^(?:what(?:'?s| is|s)?\s+(?:the\s+)?|tell me\s+(?:the\s+)?|show me\s+(?:the\s+)?)"
+        rf"(?P<name>[\w][\w\s\-']{{0,40}}?)\s+(?:in|of|for|on)\s+{f}$",
+        cmd,
+    )
+    if m and (_SHEET_HINT.search(m.group("file")) or re.fullmatch(_PRONOUN_FILE, m.group("file"))):
+        name = m.group("name").strip()
+        # Don't steal single-column stats ("total of amount in X" already handled below with different shape)
+        if name.lower() not in (
+            "total", "sum", "average", "mean", "maximum", "max", "minimum", "min",
+            "highest", "lowest", "largest", "smallest", "biggest", "columns", "rows",
+        ):
+            return AgentIntent(
+                "sheet_calc",
+                args={"query": _file_ref(m.group("file")), "formula_name": name},
+            )
+    # stats (read-only)
+    m = re.match(
+        rf"^(?:what s |what is |whats |tell me |show me |give me |calculate |find |get |count up |add up |sum up )?(?:the\s+)?(?P<op>total|sum|average|mean|maximum|max|minimum|min|highest|lowest|largest|smallest|biggest)?\b\s*"
+        rf"(?:of\s+)?(?:the\s+|all\s+)?(?P<col>.+?)(?:\s+column)?\s+(?:in|of|from|on)\s+{f}$",
+        cmd,
+    )
+    adds_up = bool(re.match(r"^(?:count up|add up|sum up)\b", cmd))
+    if m and not m.group("op") and not adds_up:
+        m = None  # without "total / average / …", only "count up / add up / sum up X in F" is a calculation
+    if m and (_SHEET_HINT.search(m.group("file")) or re.fullmatch(_PRONOUN_FILE, m.group("file")) or (m.group("op") or "sum") not in ("total", "sum") or adds_up):
+        op = {"total": "sum", "sum": "sum", "average": "average", "mean": "average", "maximum": "max", "max": "max", "highest": "max",
+              "largest": "max", "biggest": "max", "minimum": "min", "min": "min", "lowest": "min", "smallest": "min"}[m.group("op") or "sum"]
+        return AgentIntent("sheet_stats", args={"query": _file_ref(m.group("file")), "column": m.group("col").strip(), "op": op})
+    # info (read-only)
+    m = re.match(rf"^how many\s+(?:rows|lines|entries|records)\s+(?:are\s+)?(?:in|does|do)\s+{f}(?:\s+have)?$", cmd)
+    if m:
+        return AgentIntent("sheet_info", args={"query": _file_ref(m.group("file")), "kind": "rows"})
+    m = re.match(rf"^(?:what|which|list|show(?: me)?|tell me)\s+(?:the\s+)?(?:columns|headers|fields)\s+(?:are\s+)?(?:in|of|does|do)\s+{f}(?:\s+have)?$", cmd)
+    if m:
+        return AgentIntent("sheet_info", args={"query": _file_ref(m.group("file")), "kind": "columns"})
+    # find & replace
+    m = re.match(rf"^(?:replace|swap)\s+(?P<a>.+?)\s+(?:with|by|for)\s+(?P<b>.+?)\s+in\s+{f}$", cmd) or re.match(
+        rf"^change\s+(?:every\s+|all\s+)?(?P<a>.+?)\s+to\s+(?P<b>.+?)\s+in\s+{f}$", cmd
+    )
+    if m:
+        return AgentIntent("edit_replace", args={"query": _file_ref(m.group("file")), "find": m.group("a").strip().strip("“”\"'"), "replace": m.group("b").strip().strip("“”\"'")})
+    return None
+
+
+_TRASH_PLACE = r"(?:the\s+|my\s+)?(?:trash|trash can|bin|recycle bin|recycling bin|garbage|rubbish|dustbin)"
+_TRASH_VERB = r"(?:delete|trash|remove|bin|get rid of|throw away|throw out|toss|discard|erase|scrap|dump|chuck)"
+
+
+def _trash_target(what: str) -> Optional[Dict[str, object]]:
+    w = re.sub(r"\s+(?:please|now|for me|right now)$", "", what.strip())
+    w = re.sub(r"^(?:the|my)\s+(?=(?:file|files|doc|document)\b)", "", w)
+    if re.search(r"\b(?:columns?|rows?|lines?|entries|records|cells?|duplicates?|duplicated|repeated|dupes?|rules?|shortcuts?)\b", w):
+        return None  # spreadsheet edits, duplicate clean-up and rules have their own commands
+    if re.fullmatch(r"(?:it|that|this|that file|this file|file|the file|that one|this one|that document|this document|the document)", w):
+        return {"refers_last": True}
+    if re.fullmatch(r"(?:them|those|these|all of them|these files|those files|them all|all those|all these)", w):
+        return {"refers_last": True, "plural": True}
+    if re.fullmatch(rf"(?:the\s+)?(?:{_ORDINALS})(?:\s+(?:one|file|result|match))?|(?:number|no)\s+\d+", w):
+        idx = _ordinal_index(w)
+        if idx is not None:
+            return {"index": idx}
+    if re.fullmatch(r"(?:the\s+|that\s+|my\s+)?(?:new\s+|latest\s+)?(?:doc|document|file|checklist|list|notes|letter|agenda|plan|budget|report|one|thing)?\s*"
+                    r"(?:that\s+|which\s+)?(?:you|u|sunny)\s+(?:just\s+)?(?:made|created|wrote|generated)|what\s+you\s+(?:just\s+)?(?:made|created)", w):
+        return {"made": True}
+    fa = _filter_args(w)
+    if not (fa.get("query") or fa.get("file_type") or fa.get("days") or fa.get("start") or fa.get("older_than_days")):
+        return None
+    return fa
+
+
+def _trash_intent(cmd: str) -> Optional[AgentIntent]:
+    if re.match(rf"^(?:empty|clear|clean out|clean)\s+{_TRASH_PLACE}$", cmd):
+        return AgentIntent("trash_refuse", args={"kind": "empty_trash"})
+    if re.match(rf"^(?:restore|recover|undelete|bring back|get back)\s+.+?\s+from\s+{_TRASH_PLACE}$", cmd) or re.match(
+        r"^(?:undelete|recover)\s+(?:it|that|them|the file|my file)$", cmd
+    ):
+        return AgentIntent("trash_refuse", args={"kind": "restore"})
+    permanent = bool(re.search(r"\b(?:permanently|forever|for good|completely|for ever)\b", cmd)) or bool(re.match(r"^(?:shred|wipe)\b", cmd))
+    c = re.sub(r"\s*\b(?:permanently|forever|for good|completely|for ever)\b\s*", " ", cmd).strip()
+    c = re.sub(r"^(?:shred|wipe)\b", "delete", c)
+    m = (re.match(rf"^(?:move|put|send|throw|drag|drop|toss|chuck)\s+(?P<what>.+?)\s+(?:to|in|into|in to)\s+{_TRASH_PLACE}$", c)
+         or re.match(r"^(?:throw|toss|chuck)\s+(?P<what>.+?)\s+(?:away|out)$", c)
+         or re.match(rf"^{_TRASH_VERB}\s+(?P<what>.+)$", c))
+    if not m:
+        return None
+    target = _trash_target(m.group("what"))
+    if target is None:
+        return None
+    if permanent:
+        target["permanent"] = True
+    return AgentIntent("trash_files", args=target)
+
+
+def _parse_command(cmd: str, categories: Sequence[str], raw: str = "") -> AgentIntent:
     cmd = tidy_request(cmd)
     # --- confirmations (meaningful only when the agent is awaiting one)
-    if cmd in _YES:
+    if cmd in _YES or yes_no(cmd) == "yes":
         return AgentIntent("confirm")
-    if cmd in _NO:
+    if cmd in _NO or (yes_no(cmd) == "no" and not re.match(r"^(?:wait|hold on|hang on)\b", cmd)):
         return AgentIntent("cancel")
+
+    # "help me solve …" is a task, not the command list
+    if cmd.startswith("help me"):
+        from dropsort.agent.tools_think import parse_think
+
+        helped = parse_think(cmd, raw=raw or "")
+        if helped is not None:
+            return helped
 
     # --- help
     if _starts(cmd, ("help", "what can you do", "what can i say", "commands", "how do i use you")):
         return AgentIntent("help")
+    if _starts(cmd, (
+        "are you improving", "are you learning", "are you getting better",
+        "how are you improving", "learning status", "improvement status", "did you learn",
+    )):
+        return AgentIntent("improve_status")
+
+    # --- look at the window in front, only when asked
+    from dropsort.agent.screen_scroll import parse_scroll
+    from dropsort.agent.screen_type import parse_key, parse_send_click, parse_type, parse_type_correction
+    from dropsort.agent.tools_screen import (
+        parse_click, parse_drag, parse_edit, parse_like, parse_look, parse_media, parse_nav, parse_point,
+        parse_read, parse_reload, parse_save_page, parse_switch, parse_tab, parse_view,
+    )
+
+    corrected_type = parse_type_correction(raw or cmd, recent=False)
+    if corrected_type is not None:
+        return corrected_type
+
+    from dropsort.agent.tools_build import parse_open_built
+
+    opened_built = parse_open_built(cmd, raw=raw or "")
+    if opened_built is not None:
+        return opened_built
+    from dropsort.agent.tools_ahead import parse_ahead
+
+    ahead = parse_ahead(cmd, raw=raw or "")
+    if ahead is not None:
+        return ahead
+    from dropsort.agent.tools_step import parse_step
+
+    step = parse_step(cmd, raw=raw or "")
+    if step is not None:
+        return step
+    from dropsort.agent.tools_extra import parse_extra
+
+    extra = parse_extra(cmd, raw=raw or "")
+    if extra is not None:
+        return extra
+    from dropsort.agent.tools_build import parse_build
+
+    built = parse_build(cmd, raw=raw or "")
+    if built is not None:
+        return built
+    from dropsort.agent.tools_think import parse_think
+
+    # Research that asks for an answer should learn it, not only open a search page.
+    researched = parse_think(cmd, raw=raw or "")
+    if researched is not None and researched.args.get("kind") == "research":
+        return researched
+    from dropsort.agent.tools_later import parse_later
+
+    later = parse_later(cmd, raw=raw or "")
+    if later is not None:
+        return later
+    thought = parse_think(cmd, raw=raw or "")
+    if thought is not None:
+        return thought
+
+    looked = parse_look(cmd)
+    if looked is not None:
+        return looked
+    liked = parse_like(cmd)
+    if liked is not None:
+        return liked
+    media = parse_media(cmd)
+    if media is not None:
+        return media
+    read = parse_read(cmd)
+    if read is not None:
+        return read
+    edited = parse_edit(cmd)
+    if edited is not None:
+        return edited
+    viewed = parse_view(cmd)
+    if viewed is not None:
+        return viewed
+    dragged = parse_drag(cmd)
+    if dragged is not None:
+        return dragged
+    from dropsort.agent.tools_more import parse_more
+
+    more = parse_more(cmd, raw=raw or "")
+    if more is not None:
+        return more
+    from dropsort.agent.tools_next import parse_next
+
+    nxt = parse_next(cmd, raw=raw or "")
+    if nxt is not None:
+        return nxt
+    saved = parse_save_page(cmd)
+    if saved is not None:
+        return saved
+    pointed = parse_point(cmd)
+    if pointed is not None:
+        return pointed
+    keyed = parse_key(cmd)
+    if keyed is not None:
+        return keyed
+    scrolled = parse_scroll(cmd)
+    if scrolled is not None:
+        return scrolled
+    moved = parse_nav(cmd)
+    if moved is not None:
+        return moved
+    reloaded = parse_reload(cmd)
+    if reloaded is not None:
+        return reloaded
+    tabbed = parse_tab(cmd)
+    if tabbed is not None:
+        return tabbed
+    switched = parse_switch(cmd)
+    if switched is not None:
+        return switched
+    sent = parse_send_click(cmd)
+    if sent is not None:
+        return sent
+    typed = parse_type(cmd, raw=raw or "")
+    if typed is not None:
+        return typed
+    clicked = parse_click(cmd)
+    if clicked is not None:
+        return clicked
+
+    # --- "i want to see UFC video on YouTube": names its website, so it isn't about files
+    if re.search(r"\b(?:on|in|from|at)\b", cmd):
+        from dropsort.agent.tools_browse import parse_site_search
+
+        named = parse_site_search(cmd)
+        if named is not None:
+            return named
+
+    # --- Phase 3 memory (before small talk so "forget it" stays cancel-ish via small_talk sorry)
+    from dropsort.agent.tools_memory import parse_memory
+
+    mem = parse_memory(cmd)
+    if mem is not None:
+        return mem
+
+    # --- Phase 4 everyday assistant brief (before greeting small-talk so "good morning" is useful)
+    from dropsort.agent.tools_assistant import parse_assistant
+
+    brief = parse_assistant(cmd)
+    if brief is not None:
+        return brief
+
+    # --- small talk ("how are you today", "what are you up to"): before any rule that could see file words
+    kind = _small_talk_kind(cmd)
+    if kind:
+        return AgentIntent("small_talk", args={"kind": kind})
+
+    # "open the document you just made", "open the new checklist", "where's the doc you created"
+    made = re.match(
+        r"^(?P<verb>open|show|reveal|where is|where s|where|find)\s+(?:me\s+)?(?:the\s+|that\s+|my\s+)?(?:new\s+|latest\s+|last\s+)?"
+        r"(?:doc|document|file|checklist|list|notes|letter|agenda|plan|budget|report|one|thing)?\s*(?:that\s+|which\s+)?"
+        r"(?:you|u|sunny)\s+(?:just\s+)?(?:made|created|wrote|did|generated|prepared)(?:\s+(?:for me|now|earlier|today))?$",
+        cmd,
+    ) or re.match(r"^(?P<verb>open|show|reveal|where is|where s|find)\s+(?:the\s+|my\s+)?(?:new|latest)\s+(?:doc|document|checklist|list|notes|letter|agenda|plan|budget|report)$", cmd) or re.match(
+        r"^(?P<verb>open|show|reveal|where is|where s|find)\s+(?:me\s+)?(?:what|whatever|the thing)\s+(?:you|u|sunny)\s+(?:just\s+)?(?:made|created|wrote|did|generated)(?:\s+for me)?$", cmd
+    )
+    if not made:
+        made = re.match(r"^(?P<verb>)(?:what|whatever|the thing|the doc|the document)\s+(?:you|u|sunny)\s+(?:just\s+)?(?:made|created|wrote|generated)(?:\s+for me)?$", cmd)
+    if made:
+        reveal = made.group("verb") in ("reveal", "where is", "where s", "where", "find")
+        return AgentIntent("open_last", args={"query": "", "file_type": "", "reveal": reveal, "made": True})
+
+
+    # --- everyday life: reminders, calendar, timers, quick notes
+    from dropsort.agent.tools_life import parse_life
+
+    life = parse_life(cmd)
+    if life is not None:
+        return life
+
+    # --- results into a spreadsheet: "put them in a spreadsheet", "make a spreadsheet of those"
+    m = re.match(r"^(?:put|list|save|export|turn|collect|add|write)\s+(?:them|those|these|the results|the files|it|all of them|that)\s+"
+                 r"(?:in|into|to|as|onto)\s+(?:an?\s+|the\s+)?(?:spreadsheet|sheet|excel(?: file| sheet)?|table|xlsx|tracker)(?:\s+called\s+(?P<name>.+))?$", cmd) or re.match(
+        r"^(?:make|create|build|generate|give me)\s+(?:me\s+)?(?:an?\s+)?(?:spreadsheet|sheet|excel(?: file| sheet)?|table|tracker)\s+(?:of|with|from|for|listing)\s+"
+        r"(?:them|those|these|the results|the files|it|all of them|that)(?:\s+called\s+(?P<name>.+))?$", cmd)
+    if m:
+        return AgentIntent("create_document", args={"kind": "tracker", "from_results": True, "name": (m.group("name") or "").strip()})
+
+    # --- email drafts: "draft an email to Priya with them attached" (Sunny never sends)
+    from dropsort.agent.tools_mail import parse_email, parse_send_mail
+
+    send_mail = parse_send_mail(cmd)
+    if send_mail is not None:
+        return send_mail
+    em = parse_email(cmd)
+    if em is not None:
+        return em
+
+    # --- documents: "create a checklist for my trip", "add sunscreen to it", "mark passport as done"
+    from dropsort.agent.tools_docs import parse_create, parse_doc_edit
+
+    de = parse_doc_edit(cmd)
+    if de is not None:
+        return de
+    from dropsort.agent.tools_change import parse_change
+
+    dch = parse_change(cmd, raw=raw)
+    if dch is not None:
+        return dch
+    dc = parse_create(cmd)
+    if dc is not None:
+        return dc
+
+    # --- maximize a window before spreadsheet stats, so "maximize" is not read as "max"
+    from dropsort.agent.tools_launch import parse_maximize
+
+    maximized = parse_maximize(cmd, raw=raw or "")
+    if maximized is not None:
+        return maximized
+
+    # --- spreadsheet reads and edits, file find & replace (before deleting: "remove repeated rows from X")
+    si = _sheet_intent(cmd)
+    if si is not None:
+        return si
+
+    # --- deleting: always to the Trash, always confirmed
+    ti = _trash_intent(cmd)
+    if ti is not None:
+        return ti
 
     # --- "where is X / which folder has X": locate a file
     m = re.match(
@@ -802,6 +1417,13 @@ def _parse_command(cmd: str, categories: Sequence[str]) -> AgentIntent:
             return AgentIntent("pause", arg_seconds=secs, reply=f"Auto-sort paused for {nice}.")
         return AgentIntent("pause", reply="Auto-sort paused.")
 
+    if cmd.startswith("go to "):  # "go to youtube" / "go to downloads" is a place, not "go" (resume)
+        from dropsort.agent.tools_browse import parse_browse as _browse
+        from dropsort.agent.tools_launch import parse_launch as _launch
+
+        going = _browse(cmd, raw=raw or "") or _launch(cmd, raw=raw or "")
+        if going is not None:
+            return going
     if _starts(cmd, ("resume", "start", "unpause", "continue", "wake up", "watch", "go", "keep going", "start sorting", "start watching")):
         return AgentIntent("resume", reply="Auto-sort resumed.")
 
@@ -869,7 +1491,32 @@ def _parse_command(cmd: str, categories: Sequence[str]) -> AgentIntent:
     if re.match(r"^(show|see|list)\s+(?:me\s+)?(all|everything|them all|all of them|results|the results|more)\b", cmd):
         return AgentIntent("show_results")
 
-    # --- open window
+    # --- YouTube / browser search (before plain "open Chrome" so "open chrome then youtube" is a plan)
+    from dropsort.agent.tools_browse import parse_browse
+
+    browsed = parse_browse(cmd, raw=raw or "")
+    if browsed is not None:
+        return browsed
+
+    # --- close / quit apps on this Mac ("close chrome") before hide-agent / file search
+    from dropsort.agent.tools_launch import parse_close, parse_launch
+
+    closed = parse_close(cmd, raw=raw or "")
+    if closed is not None:
+        return closed
+
+    from dropsort.agent.tools_launch import parse_minimize
+
+    minimized = parse_minimize(cmd, raw=raw or "")
+    if minimized is not None:
+        return minimized
+
+    # --- open apps / places / URLs on this Mac (before file search so "open Chrome" isn't a filename hunt)
+    launched = parse_launch(cmd, raw=raw or "")
+    if launched is not None:
+        return launched
+
+    # --- open a file by description
     # "open the car image", "open the Stripe invoice", "play the interview recording"
     m = re.match(r"^(?:open|play|launch|view|read|watch|start|bring up)\s+(?:up\s+)?(?:the\s+|my\s+|a\s+|that\s+|this\s+)?(.+)$", cmd)
     if m and not re.fullmatch(_UI_TARGETS, m.group(1).strip()):
@@ -885,7 +1532,10 @@ def _parse_command(cmd: str, categories: Sequence[str]) -> AgentIntent:
         return AgentIntent("status")
 
     # --- hide
-    if _starts(cmd, ("sleep", "collapse", "hide", "close agent", "minimize", "go away", "bye", "goodbye", "that all", "thats all", "thanks", "thank you")):
+    if _starts(cmd, ("sleep", "collapse", "hide", "close agent", "go away", "bye", "goodbye", "that all", "thats all", "thanks", "thank you")):
+        return AgentIntent("hide_agent")
+    # Bare "minimize" still tucks Sunny away. "minimize this app" is handled above.
+    if cmd in {"minimize", "minimise", "minimize sunny", "minimize agent", "minimize the agent"}:
         return AgentIntent("hide_agent")
 
     # --- find / search
@@ -895,23 +1545,55 @@ def _parse_command(cmd: str, categories: Sequence[str]) -> AgentIntent:
         if found is not None:
             return found
 
-    kind = _small_talk_kind(cmd)
-    if kind:
-        return AgentIntent("small_talk", args={"kind": kind})
-
     return AgentIntent("unknown", reply=UNKNOWN_REPLY, confidence=0.0)
 
 
 UNKNOWN_REPLY = "Not a command I recognize. Try: find the Stripe invoice, or pause for 30 minutes."
 
 HELP_TEXT = (
-    "Examples\n"
+    "I'm Sunny — your local life & work assistant. Everything stays on this Mac.\n"
+    "\n"
+    "Day & life\n"
+    "Good morning / Brief me\n"
+    "Remind me to call the bank tomorrow at 5\n"
+    "Remember that my accountant is Priya\n"
+    "\n"
+    "Open on this Mac\n"
+    "What's on my screen\n"
+    "Read this page\n"
+    "Click Subscribe / Press the Search button\n"
+    "Type hello / Type hello into Search / Press Return\n"
+    "Scroll down / Scroll up / Page down\n"
+    "Next tab / Previous tab / Zoom in / Full screen\n"
+    "Select all / Copy that / Drag this to Search\n"
+    "Pause the video / Play the video / Mute the video\n"
+    "Paste that / Find hello on this page / Hide Chrome\n"
+    "Take a screenshot / Volume up / Battery\n"
+    "Bluetooth on / Dark mode / Sleep the Mac\n"
+    "What have you learned\n"
+    "Check my mail / Pause the music / Summarize this page\n"
+    "Are you improving\n"
+    "Open Chrome / Safari / Cursor / Slack / Calendar\n"
+    "Close Chrome / Quit Safari / Force quit Cursor\n"
+    "Minimize this app / Minimize Chrome\n"
+    "Close Chrome and Slack (several apps)\n"
+    "Open Chrome then YouTube (asks what to search, then confirm)\n"
+    "Open Downloads / Desktop / Documents\n"
+    "Open https://example.com\n"
+    "\n"
+    "Files & work\n"
     "Find the Stripe invoice from last week\n"
-    "How many PDFs do we have?\n"
-    "What's the total on November's invoices?\n"
-    "Collect this month's receipts into a zip\n"
-    "Move today's screenshots to Archive\n"
+    "Open the Stripe invoice\n"
+    "Edit the readme to add install steps\n"
+    "Make the contract shorter\n"
+    "In notes.txt, fix the typos\n"
+    "Revenue minus cost in budget.xlsx\n"
+    "Remember that profit is revenue minus cost\n"
+    "Run profit on invoices.xlsx\n"
+    "Explain this Python error\n"
+    "Write a short project update\n"
+    "Draft an email to Priya with them attached\n"
     "How much space can I free?\n"
-    "Pause for 30 minutes\n"
+    "\n"
     "Mute (turns off spoken replies)"
 )

@@ -156,13 +156,15 @@ def test_module06_settings_sections_privacy_ai_ocr_backups_health_and_shortcuts(
     assert shortcut_label("organize", "windows") == "Ctrl+O"
     assert detect_shortcut_conflicts({"find": "Ctrl+O"}, os_name="windows") != []
 
-    # MainWindow: 12 Settings sections, search highlighting/jumping, Dark & Light themes, Ctrl+Z text guard
+    # MainWindow: Settings sections, search highlighting/jumping, Dark & Light themes, Ctrl+Z text guard
     app = QApplication.instance() or QApplication([])
     with patch.object(DropSortConfig, "config_path", return_value=cfg_file):
         win = DropSortMainWindow(fresh, store2, skip_splash=True)
         win._switch_page(5)
-        assert win.settings_stack.count() == 12
-        for sec_i in range(12):
+        section_count = win.settings_stack.count()
+        assert section_count == len(win.settings_nav_buttons)
+        assert section_count >= 12
+        for sec_i in range(section_count):
             win._switch_settings_section(sec_i)
             app.processEvents()
             assert not win.settings_stack.currentWidget().grab().isNull()
@@ -173,7 +175,7 @@ def test_module06_settings_sections_privacy_ai_ocr_backups_health_and_shortcuts(
         assert win.settings_stack.currentIndex() == 5
         win.settings_search_input.clear()
 
-        # Dark theme works across all 12 Settings sections & re-colors compact header/nav icons
+        # Dark theme works across Settings sections & re-colors compact header/nav icons
         win.config.theme = "light"
         win._apply_theme()
         win._apply_header_density(True)
@@ -559,7 +561,9 @@ def test_responsive_six_state_pill_button_and_css_states(tmp_path: Path) -> None
         pal = get_palette(mode)
         qss = build_stylesheet(pal)
         assert "QPushButton#PrimaryActionBtn" in qss
-        assert "border-radius: 18px;" in qss
+        cta_radius = {"macos": 8, "windows": 4, "linux": 9}[pal.os_style]
+        assert f"QPushButton#PrimaryActionBtn, QPushButton#PillActionBtn" in qss
+        assert f"border-radius: {cta_radius}px;" in qss.split("QPushButton#PrimaryActionBtn, QPushButton#PillActionBtn")[1].split("}")[0]
         assert '[uiState="hover"]' in qss
         assert '[uiState="focus"]' in qss
         assert '[uiState="pressed"]' in qss

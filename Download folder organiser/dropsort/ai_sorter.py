@@ -435,12 +435,15 @@ _VISION_MODEL_HINTS = (
     "qwen2.5vl",
     "qwen2-vl",
     "qwen3-vl",
+    "qwen3.5",
+    "qwen3.8",
     "gemma3",
+    "gemma4",
     "pixtral",
     "mistral-small3.1",
     "cogvlm",
 )
-_VISION_FAMILIES = {"clip", "mllama", "qwen2vl", "qwen25vl", "qwen3vl", "gemma3", "pixtral", "vision"}
+_VISION_FAMILIES = {"clip", "mllama", "qwen2vl", "qwen25vl", "qwen3vl", "qwen35", "gemma3", "gemma4", "pixtral", "vision"}
 _VISION_TAGS_CACHE: Dict[str, Tuple[float, Optional[str]]] = {}
 
 

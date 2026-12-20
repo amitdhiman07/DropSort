@@ -357,6 +357,49 @@ def disk_search_result(host: Any, session: Any, query: str, ftype: str, label: s
     return ToolResult("\n".join(lines), speak=f"Found {len(paths)}. The most recent is {top.name}, in {top.parent.name}.", suggestions=chips)
 
 
+def _short(text: str, limit: int = 90) -> str:
+    t = re.split(r"(?<=[.!?])\s", " ".join(text.split()), maxsplit=1)[0].rstrip(".")
+    if len(t) > limit:
+        t = t[:limit].rsplit(" ", 1)[0].rstrip(",;:") + "…"
+    return t
+
+
+def _why(hit) -> str:
+    """One short line saying why a file matched its content."""
+    if hit.description:
+        d = _short(hit.description)
+        if hit.kind == "image":
+            return f"Shows {d[:1].lower()}{d[1:]}" + ("" if d.endswith("…") else ".")
+        return f"“{d}”" if d else ""
+    return "Matched by meaning." if hit.kind == "doc" else ""
+
+
+def smart_search_result(host: Any, session: Any, query: str, ftype: str, label: str) -> Optional[ToolResult]:
+    """Last resort: what's *inside* the files (image descriptions and meaning), via the local index."""
+    try:
+        from dropsort.agent.smart_index import smart_search
+
+        hits = smart_search(host, query, ftype)
+    except Exception:
+        hits = []
+    if not hits:
+        return None
+    paths = [h.path for h in hits]
+    if session is not None:
+        session.last_paths = list(paths)
+        session.last_records = []
+    top = hits[0]
+    where = _rel_label(host, top.path.parent)
+    chips = [("Open", "open it"), (_reveal_label(), "show it in finder")]
+    why = _why(top)
+    if len(hits) == 1:
+        lines = [top.path.name, f"in {where}"] + ([why] if why else [])
+        return ToolResult("\n".join(lines), speak=f"Found {top.path.name}, in {top.path.parent.name}.", suggestions=chips)
+    desc = _describe_filter(query, ftype, label, len(hits))
+    lines = [f"{len(hits)} {desc}. Best match:", f"{top.path.name}, in {where}"] + ([why] if why else [])
+    return ToolResult("\n".join(lines), speak=f"Found {len(hits)}. The best match is {top.path.name}.", suggestions=chips)
+
+
 HANDLERS_FOLDERS = {
     "folder_info": run_folder_info,
     "open_folder": run_open_folder,

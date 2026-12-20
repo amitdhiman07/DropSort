@@ -1,9 +1,14 @@
 /* Universal macOS 11.0+ (arm64 + x86_64) on-device Speech helper for DropSort Voice Agent.
  * Uses Apple's modern Speech.framework (SFSpeechRecognizer + AVAudioEngine) so macOS Sequoia
  * uses the on-device speech engine without triggering legacy 390 MB NSSpeechRecognizer downloads.
+ *
+ * Build (from this folder), then sign the helper first and DropSort.app second:
+ *   clang -fobjc-arc -Os -arch arm64 -arch x86_64 -mmacosx-version-min=11.0 -framework Foundation \
+ *     -framework AVFoundation -framework Speech -framework CoreAudio macos_speech_helper.m -o DropSortSpeech
  */
 
 #import <AVFoundation/AVFoundation.h>
+#import <CoreAudio/CoreAudio.h>
 #import <Foundation/Foundation.h>
 #import <Speech/Speech.h>
 
@@ -35,6 +40,9 @@
 @property (nonatomic, assign) NSInteger sessionId;
 @property (nonatomic, assign) NSTimeInterval sessionStartTs;
 @property (nonatomic, assign) NSTimeInterval lastTranscriptTs;
+@property (atomic, assign) NSTimeInterval lastBufferTs;
+@property (nonatomic, assign) NSTimeInterval lastAudioStartTs;
+@property (nonatomic, assign) NSInteger restartToken;
 @end
 
 @implementation DropSortSpeechController
@@ -149,19 +157,16 @@
     }];
 }
 
-- (void)beginAudioCapture {
-    if (self.stopping) {
-        return;
-    }
+/* Start capturing from the current default microphone. Returns nil when it works, else what went wrong. */
+- (NSString *)startAudioEngine {
+    self.lastAudioStartTs = [[NSDate date] timeIntervalSince1970];
+    self.lastBufferTs = self.lastAudioStartTs;
     self.audioEngine = [[AVAudioEngine alloc] init];
     AVAudioInputNode *inputNode = [self.audioEngine inputNode];
     AVAudioFormat *format = [inputNode outputFormatForBus:0];
     if (!format || format.channelCount == 0 || format.sampleRate <= 0) {
-        [self emitStatus:@"error"
-                  detail:@"No active microphone input device detected."
-                onDevice:self.recognizer.supportsOnDeviceRecognition];
-        [self shutdownWithCode:4];
-        return;
+        self.audioEngine = nil;
+        return @"No active microphone input device detected.";
     }
 
     __weak typeof(self) weakSelf = self;
@@ -171,6 +176,7 @@
         if (!s || s.stopping) {
             return;
         }
+        s.lastBufferTs = [[NSDate date] timeIntervalSince1970];
         if (s.request) {
             [s.request appendAudioPCMBuffer:buffer];
         }
@@ -213,13 +219,81 @@
     NSError *err = nil;
     [self.audioEngine prepare];
     if (![self.audioEngine startAndReturnError:&err]) {
-        [self emitStatus:@"error"
-                  detail:(err.localizedDescription ?: @"Could not start microphone audio capture.")
-                onDevice:self.recognizer.supportsOnDeviceRecognition];
-        [self shutdownWithCode:5];
+        [inputNode removeTapOnBus:0];
+        self.audioEngine = nil;
+        return err.localizedDescription ?: @"Could not start microphone audio capture.";
+    }
+    return nil;
+}
+
+/* The microphone changed or went quiet (AirPods connected, headset unplugged, Mac woke up): reopen it.
+ * If no microphone is ready yet, the one-second timer keeps trying. */
+- (void)restartAudio {
+    if (self.stopping) {
         return;
     }
+    if (self.audioEngine) {
+        [[self.audioEngine inputNode] removeTapOnBus:0];
+        [self.audioEngine stop];
+        self.audioEngine = nil;
+    }
+    self.noiseFloor = 0.0;  // a different microphone has a different background level
+    if (self.isHearing) {
+        self.isHearing = NO;
+        [self emitJSON:@{@"type": @"hearing", @"active": @NO, @"level": @0.0}];
+    }
+    if ([self startAudioEngine] == nil) {
+        [self startRecognitionSession];  // the new microphone may use another audio format
+    }
+}
 
+/* Devices announce a change several times in a row: act once, when it has settled. */
+- (void)scheduleAudioRestart {
+    NSInteger token = ++self.restartToken;
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) s = weakSelf;
+        if (s && token == s.restartToken) {
+            [s restartAudio];
+        }
+    });
+}
+
+- (void)watchAudioDevices {
+    __weak typeof(self) weakSelf = self;
+    [[NSNotificationCenter defaultCenter] addObserverForName:AVAudioEngineConfigurationChangeNotification
+                                                      object:nil
+                                                       queue:[NSOperationQueue mainQueue]
+                                                  usingBlock:^(NSNotification * _Nonnull note) {
+        __strong typeof(weakSelf) s = weakSelf;
+        if (s && note.object == s.audioEngine && !s.audioEngine.isRunning) {
+            [s scheduleAudioRestart];
+        }
+    }];
+    AudioObjectPropertyAddress addr = {
+        kAudioHardwarePropertyDefaultInputDevice, kAudioObjectPropertyScopeGlobal, 0 /* main element */
+    };
+    AudioObjectAddPropertyListenerBlock(kAudioObjectSystemObject, &addr, dispatch_get_main_queue(),
+                                        ^(UInt32 count, const AudioObjectPropertyAddress * _Nonnull changed) {
+        (void)count;
+        (void)changed;
+        [weakSelf scheduleAudioRestart];
+    });
+}
+
+- (void)beginAudioCapture {
+    if (self.stopping) {
+        return;
+    }
+    NSString *problem = [self startAudioEngine];
+    if (problem) {
+        [self emitStatus:@"error" detail:problem onDevice:self.recognizer.supportsOnDeviceRecognition];
+        [self shutdownWithCode:4];
+        return;
+    }
+    [self watchAudioDevices];
+
+    __weak typeof(self) weakSelf = self;
     [self startRecognitionSession];
     [self emitStatus:@"listening"
               detail:@"Listening offline for 'drop …' commands"
@@ -234,6 +308,12 @@
             return;
         }
         NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+        // Safety net for changes macOS doesn't announce: capture stopped, or no sound data arriving
+        BOOL dead = !s.audioEngine.isRunning || (now - s.lastBufferTs) > 4.0;
+        if (dead && (now - s.lastAudioStartTs) > 4.0) {
+            [s restartAudio];
+            return;
+        }
         NSTimeInterval age = now - s.sessionStartTs;
         BOOL quiet = !s.isHearing && (now - s.lastTranscriptTs) > 1.5;
         if ((age >= 45.0 && quiet) || age >= 58.0) {

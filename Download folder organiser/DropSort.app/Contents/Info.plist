@@ -34,5 +34,9 @@
     <string>DropSort listens locally via your microphone for hands-free 'drop …' voice commands.</string>
     <key>NSSpeechRecognitionUsageDescription</key>
     <string>DropSort uses on-device macOS Speech Recognition to process hands-free voice commands locally.</string>
+    <key>NSScreenCaptureUsageDescription</key>
+    <string>DropSort looks at the window in front only when you ask Sunny what is on your screen. The picture stays on this Mac.</string>
+    <key>NSAccessibilityUsageDescription</key>
+    <string>DropSort clicks a control in the window in front only when you ask Sunny to click it.</string>
 </dict>
 </plist>

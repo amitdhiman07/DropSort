@@ -174,11 +174,13 @@ def open_file(path: Path) -> bool:
     os_name = get_os_name()
     try:
         if os_name == "macos":
-            subprocess.Popen(["open", str(target)])
-        elif os_name == "windows":
+            opened = subprocess.run(["open", str(target)], capture_output=True, text=True, timeout=20)
+            return opened.returncode == 0
+        if os_name == "windows":
             os.startfile(os.path.normpath(str(target)))  # type: ignore[attr-defined]
         else:
-            subprocess.Popen(["xdg-open", str(target)])
+            opened = subprocess.run(["xdg-open", str(target)], capture_output=True, text=True, timeout=20)
+            return opened.returncode == 0
         return True
     except Exception:
         return False

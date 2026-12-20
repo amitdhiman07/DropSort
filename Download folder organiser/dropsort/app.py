@@ -77,6 +77,20 @@ def run_cli(args: argparse.Namespace) -> int:
     return 0
 
 
+def agent_keeps_main_window_closed(folder, now: float | None = None, window_s: float = 2.5) -> bool:
+    """True when Sunny was just summoned or clicked, so DropSort should stay closed."""
+    if folder is None:
+        return False
+    stamp = max(
+        float(getattr(folder, "_touched_at", 0.0) or 0.0),
+        float(getattr(folder, "_summoned_at", 0.0) or 0.0),
+    )
+    if stamp <= 0.0:
+        return False
+    clock = time.monotonic() if now is None else float(now)
+    return (clock - stamp) < window_s
+
+
 def run_gui(start_in_tray: bool = False) -> int:
     """Launch the PySide6 desktop and system tray application."""
     from pathlib import Path
@@ -134,17 +148,36 @@ def run_gui(start_in_tray: bool = False) -> int:
     responsive.install(user_pct=int(getattr(config, "text_scale_pct", 100) or 100))
     window = DropSortMainWindow(config=config, store=store, start_in_tray=start_in_tray)
 
+    def _agent_owns_activation() -> bool:
+        return agent_keeps_main_window_closed(getattr(window, "floating_folder", None))
+
     class _DockReopenFilter(QObject):
         def eventFilter(self, watched, event) -> bool:  # noqa: N802
             if event.type() == QEvent.Type.ApplicationActivate and (
                 not window.isVisible() or window.isMinimized()
             ):
-                window._show_window()
+                # "Hey Sunny" and a click on the mascot open only the agent.
+                folder = getattr(window, "floating_folder", None)
+                active = QApplication.activeWindow()
+                agent_active = folder is not None and (
+                    active is folder or active is getattr(folder, "_reveal", None)
+                )
+                if not _agent_owns_activation() and not agent_active:
+                    window._show_window()
             return False
 
     dock_filter = _DockReopenFilter(app)
     app.installEventFilter(dock_filter)
-    install_macos_dock_reopen_handler(lambda: QTimer.singleShot(0, window._show_window))
+
+    def _dock_reopen() -> None:
+        if _agent_owns_activation():
+            return
+        window._show_window()
+
+    install_macos_dock_reopen_handler(
+        lambda: QTimer.singleShot(0, _dock_reopen),
+        allow_reopen=lambda: not _agent_owns_activation(),
+    )
 
     def _on_new_connection() -> None:
         conn = instance_server.nextPendingConnection()
@@ -182,7 +215,6 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--watch", action="store_true", help="Run headless background watcher.")
     parser.add_argument("--latest", type=int, metavar="N", help="Print N latest organized files.")
     parser.add_argument("--tray", action="store_true", help="Start minimized in system tray / menu bar.")
-
     raw_argv = [a for a in (sys.argv[1:] if argv is None else argv) if not a.startswith("-psn_")]
     args = parser.parse_args(raw_argv)
     if args.dry_run or args.organize or args.undo or args.undo_batch or args.watch or args.latest:

@@ -143,6 +143,20 @@ def apply_native_macos_window(win_id: int, dark_mode: bool = False) -> bool:
         return False
 
 
+def _make_nonactivating_panel(lib, nswin: int) -> None:
+    """Let Sunny float above other apps without activating DropSort or raising its main window."""
+    sel_resp = lib.sel_registerName(b"respondsToSelector:")
+    sel_key = lib.sel_registerName(b"setBecomesKeyOnlyIfNeeded:")
+    if not (sel_resp and sel_key):
+        return
+    if not _fn(lib, ctypes.c_bool, ctypes.c_void_p)(nswin, sel_resp, sel_key):
+        return
+    # Borderless style was just set to 0. NSWindowStyleMaskNonactivatingPanel is 1 << 7.
+    sel_set_mask = lib.sel_registerName(b"setStyleMask:")
+    _fn(lib, None, ctypes.c_uint64)(nswin, sel_set_mask, 1 << 7)
+    _fn(lib, None, ctypes.c_bool)(nswin, sel_key, True)
+
+
 def _apply_borderless_translucent_style(lib, nswin: int) -> None:
     """Apply borderless AppKit style and disable native window shadow on translucent overlays."""
     sel_set_mask = lib.sel_registerName(b"setStyleMask:")
@@ -163,7 +177,7 @@ def _apply_borderless_translucent_style(lib, nswin: int) -> None:
             _fn(lib, None, ctypes.c_void_p)(nswin, sel_set_bg, clear_col)
 
 
-def configure_macos_floating_popup(win_id: int, order_front: bool = True) -> bool:
+def configure_macos_floating_popup(win_id: int, order_front: bool = True, nonactivating: bool = False) -> bool:
     """Keep floating popup notifications visible over Chrome/other apps without stealing focus."""
     lib = _load_objc()
     if lib is None:
@@ -174,6 +188,8 @@ def configure_macos_floating_popup(win_id: int, order_front: bool = True) -> boo
             return False
 
         _apply_borderless_translucent_style(lib, nswin)
+        if nonactivating:
+            _make_nonactivating_panel(lib, nswin)
 
         # Never hide when DropSort is in background (Chrome is active)
         sel_hide = lib.sel_registerName(b"setHidesOnDeactivate:")
@@ -248,9 +264,10 @@ def activate_macos_app() -> bool:
         return False
 
 
-def install_macos_dock_reopen_handler(on_reopen) -> bool:
+def install_macos_dock_reopen_handler(on_reopen, allow_reopen=None) -> bool:
     """Invoke ``on_reopen`` whenever the macOS Dock icon is clicked (applicationShouldHandleReopen:)."""
     _DOCK_REOPEN_STATE["callback"] = on_reopen
+    _DOCK_REOPEN_STATE["allow"] = allow_reopen
     if _DOCK_REOPEN_STATE["installed"]:
         return True
     lib = _load_objc()
@@ -281,6 +298,14 @@ def install_macos_dock_reopen_handler(on_reopen) -> bool:
             _DOCK_REOPEN_STATE["orig_imp"] = lib.method_getImplementation(method)
 
         def _dock_reopen_imp(self_id, sel_id, sender_id, has_visible):
+            allow = _DOCK_REOPEN_STATE.get("allow")
+            if callable(allow):
+                try:
+                    if not allow():
+                        # Clicking Sunny can look like a reopen while the main window is hidden.
+                        return True
+                except Exception:
+                    pass
             orig = _DOCK_REOPEN_STATE.get("orig_imp")
             if orig:
                 try:

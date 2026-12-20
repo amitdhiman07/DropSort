@@ -43,23 +43,23 @@ MACOS_LIGHT = Palette(
     name="light",
     os_style="macos",
     font_family='".AppleSystemUIFont", "SF Pro Text", "Helvetica Neue", "Arial"',
-    radius_card=14,
-    radius_btn=9,
-    radius_nav=9,
-    bg_canvas="#F7F8FA",
+    radius_card=12,
+    radius_btn=8,
+    radius_nav=8,
+    bg_canvas="#F5F5F7",
     bg_surface="#FFFFFF",
     bg_surface_alt="#F5F5F7",
-    bg_hover="#EAECEF",
-    bg_input="#EFEFF3",
-    bg_pill_active="#E6EFFE",
-    text_pill_active="#0066F5",
-    border="#E2E5EB",
-    border_subtle="#ECEDF2",
-    text_primary="#14151A",
-    text_secondary="#3F424A",
-    text_muted="#737884",
-    accent="#16181D",
-    accent_hover="#2A2D36",
+    bg_hover="#E8E8ED",
+    bg_input="#E8E8ED",
+    bg_pill_active="#E5F1FF",
+    text_pill_active="#007AFF",
+    border="#D8D8DE",
+    border_subtle="#E5E5EA",
+    text_primary="#1D1D1F",
+    text_secondary="#3A3A3C",
+    text_muted="#6E6E73",
+    accent="#007AFF",
+    accent_hover="#0066D6",
     accent_text_on="#FFFFFF",
     success="#0B7A4B",
     success_bg="#E8F7EF",
@@ -73,23 +73,23 @@ MACOS_DARK = Palette(
     name="dark",
     os_style="macos",
     font_family='".AppleSystemUIFont", "SF Pro Text", "Helvetica Neue", "Arial"',
-    radius_card=14,
-    radius_btn=9,
-    radius_nav=9,
-    bg_canvas="#0F1014",
-    bg_surface="#171920",
-    bg_surface_alt="#13151B",
-    bg_hover="#21242F",
-    bg_input="#1D2029",
-    bg_pill_active="#1B2E4E",
-    text_pill_active="#60A5FA",
-    border="#262A36",
-    border_subtle="#1E212B",
-    text_primary="#F4F5F8",
-    text_secondary="#C9CED8",
-    text_muted="#878D9B",
-    accent="#3765F6",
-    accent_hover="#4B76FF",
+    radius_card=12,
+    radius_btn=8,
+    radius_nav=8,
+    bg_canvas="#1C1C1E",
+    bg_surface="#2C2C2E",
+    bg_surface_alt="#242426",
+    bg_hover="#3A3A3C",
+    bg_input="#3A3A3C",
+    bg_pill_active="#0A3A66",
+    text_pill_active="#0A84FF",
+    border="#3A3A3C",
+    border_subtle="#2C2C2E",
+    text_primary="#F5F5F7",
+    text_secondary="#EBEBF5",
+    text_muted="#8E8E93",
+    accent="#0A84FF",
+    accent_hover="#409CFF",
     accent_text_on="#FFFFFF",
     success="#70FC8E",
     success_bg="#163223",
@@ -103,23 +103,23 @@ WINDOWS_LIGHT = Palette(
     name="light",
     os_style="windows",
     font_family='"Segoe UI Variable", "Inter", "Segoe UI", "Arial"',
-    radius_card=12,
-    radius_btn=8,
-    radius_nav=8,
-    bg_canvas="#FFFFFF",
+    radius_card=8,
+    radius_btn=4,
+    radius_nav=4,
+    bg_canvas="#F3F3F3",
     bg_surface="#FFFFFF",
-    bg_surface_alt="#F7F7F8",
-    bg_hover="#F1F2F5",
-    bg_input="#F4F5F7",
+    bg_surface_alt="#F9F9F9",
+    bg_hover="#F5F5F5",
+    bg_input="#FBFBFB",
     bg_pill_active="#EBF3FC",
     text_pill_active="#0067C0",
-    border="#E6E6EA",
-    border_subtle="#EFEFF3",
+    border="#E5E5E5",
+    border_subtle="#EDEDED",
     text_primary="#1A1A1A",
-    text_secondary="#3F3F46",
-    text_muted="#71717A",
-    accent="#1C1C1E",
-    accent_hover="#2E2E32",
+    text_secondary="#5C5C5C",
+    text_muted="#6B6B6B",
+    accent="#0067C0",
+    accent_hover="#005A9E",
     accent_text_on="#FFFFFF",
     success="#0B7A4B",
     success_bg="#E8F7EF",
@@ -134,8 +134,8 @@ WINDOWS_DARK = Palette(
     os_style="windows",
     font_family='"Segoe UI Variable", "Segoe UI", "Arial"',
     radius_card=8,
-    radius_btn=6,
-    radius_nav=6,
+    radius_btn=4,
+    radius_nav=4,
     bg_canvas="#202020",
     bg_surface="#2B2B2B",
     bg_surface_alt="#323232",
@@ -164,9 +164,9 @@ LINUX_LIGHT = Palette(
     os_style="linux",
     font_family='"Inter", "Ubuntu", "Cantarell", "Roboto", "Arial"',
     radius_card=12,
-    radius_btn=8,
-    radius_nav=10,
-    bg_canvas="#F4F5F7",
+    radius_btn=9,
+    radius_nav=9,
+    bg_canvas="#FAFAFA",
     bg_surface="#FFFFFF",
     bg_surface_alt="#FAFBFD",
     bg_hover="#EBEEF2",
@@ -194,9 +194,9 @@ LINUX_DARK = Palette(
     os_style="linux",
     font_family='"Inter", "Ubuntu", "Cantarell", "Roboto", "Arial"',
     radius_card=12,
-    radius_btn=8,
-    radius_nav=10,
-    bg_canvas="#1A1B1E",
+    radius_btn=9,
+    radius_nav=9,
+    bg_canvas="#242424",
     bg_surface="#242529",
     bg_surface_alt="#2B2D32",
     bg_hover="#31343A",
@@ -284,6 +284,120 @@ def get_palette(theme_name: str, os_name: Optional[str] = None) -> Palette:
     return LINUX_DARK if dark else LINUX_LIGHT
 
 
+@dataclass(frozen=True)
+class BarChrome:
+    """Status-bar and Sunny-bar look for one OS and theme."""
+
+    bg: str
+    bg_hover: str
+    border: str
+    text: str
+    text_muted: str
+    field: str
+    placeholder: str
+    button: str
+    button_hover: str
+    button_pressed: str
+    primary: str
+    primary_hover: str
+    primary_pressed: str
+    primary_text: str
+    focus: str
+    radius_bar: int
+    radius_ctl: int
+    radius_note: int
+
+
+def bar_chrome(p: Palette) -> BarChrome:
+    """Native bar chrome: macOS material, Windows Fluent, or Linux header bar."""
+    dark = p.name == "dark"
+    if p.os_style == "macos":
+        focus = "#0A84FF" if dark else "#007AFF"
+        if dark:
+            return BarChrome(
+                bg="rgba(44, 44, 46, 236)",
+                bg_hover="rgba(58, 58, 60, 242)",
+                border="1px solid rgba(255, 255, 255, 0.10)",
+                text="#F5F5F7",
+                text_muted="rgba(235, 235, 245, 0.62)",
+                field="rgba(255, 255, 255, 0.08)",
+                placeholder="rgba(235, 235, 245, 0.42)",
+                button="rgba(255, 255, 255, 0.10)",
+                button_hover="rgba(255, 255, 255, 0.16)",
+                button_pressed="rgba(255, 255, 255, 0.22)",
+                primary="#F5F5F7",
+                primary_hover="#FFFFFF",
+                primary_pressed="#D1D1D6",
+                primary_text="#1C1C1E",
+                focus=focus,
+                radius_bar=28,
+                radius_ctl=16,
+                radius_note=16,
+            )
+        return BarChrome(
+            bg="rgba(255, 255, 255, 236)",
+            bg_hover="rgba(245, 245, 247, 246)",
+            border="1px solid rgba(0, 0, 0, 0.08)",
+            text="#1D1D1F",
+            text_muted="rgba(60, 60, 67, 0.62)",
+            field="rgba(0, 0, 0, 0.05)",
+            placeholder="rgba(60, 60, 67, 0.45)",
+            button="rgba(0, 0, 0, 0.05)",
+            button_hover="rgba(0, 0, 0, 0.09)",
+            button_pressed="rgba(0, 0, 0, 0.14)",
+            primary="#1D1D1F",
+            primary_hover="#3A3A3C",
+            primary_pressed="#000000",
+            primary_text="#FFFFFF",
+            focus=focus,
+            radius_bar=28,
+            radius_ctl=16,
+            radius_note=16,
+        )
+    if p.os_style == "windows":
+        primary = p.accent if dark else "#0067C0"
+        return BarChrome(
+            bg=p.bg_surface,
+            bg_hover=p.bg_hover,
+            border=f"1px solid {p.border}",
+            text=p.text_primary,
+            text_muted=p.text_muted,
+            field=p.bg_input,
+            placeholder=p.text_muted,
+            button=p.bg_surface_alt,
+            button_hover=p.bg_hover,
+            button_pressed=p.border,
+            primary=primary,
+            primary_hover=p.accent_hover if dark else "#005A9E",
+            primary_pressed="#004578" if not dark else "#4CC2FF",
+            primary_text=p.accent_text_on if dark else "#FFFFFF",
+            focus=primary,
+            radius_bar=8,
+            radius_ctl=6,
+            radius_note=8,
+        )
+    return BarChrome(
+        bg=p.bg_surface,
+        bg_hover=p.bg_hover,
+        border=f"1px solid {p.border}",
+        text=p.text_primary,
+        text_muted=p.text_muted,
+        field=p.bg_input,
+        placeholder=p.text_muted,
+        button=p.bg_surface_alt,
+        button_hover=p.bg_hover,
+        button_pressed=p.border,
+        primary=p.accent,
+        primary_hover=p.accent_hover,
+        primary_pressed=p.accent_hover,
+        primary_text=p.accent_text_on,
+        focus=p.accent,
+        radius_bar=12,
+        radius_ctl=8,
+        radius_note=12,
+    )
+
+
 def category_color(category: str, theme_name: str = "light") -> str:
     table = CATEGORY_COLORS_DARK if theme_name == "dark" else CATEGORY_COLORS_LIGHT
     return table.get(category, "#6E6E73" if theme_name == "light" else "#98989D")
@@ -306,49 +420,128 @@ def build_stylesheet(p: Palette) -> str:
     chevron_name = "chevron_dark.png" if p.name == "dark" else "chevron_light.png"
     chevron_path = (ui_dir / chevron_name).as_posix()
     win_active_border = f"border-left: 3px solid {p.accent}; padding-left: 8px;" if p.os_style == "windows" else ""
-    # Editorial Frosted Sidebar Rail (Light & Dark adaptive)
-    if p.name == "light":
-        sidebar_bg = (
-            "qlineargradient(x1:0, y1:0, x2:0, y2:1, "
-            "stop:0 #F8FAFD, stop:0.55 #F1F5FB, stop:1 #EAF0F8)"
-        )
-        sidebar_border = "#E1E7F0"
-        toggle_bg = "#FFFFFF"
-        toggle_border = "#E2E8F0"
-        toggle_hover = "#F8FAFC"
-        nav_hover = "rgba(15, 23, 42, 0.045)"
-        nav_active_bg = "rgba(22, 128, 251, 0.09)"
-        nav_active_text = "#0F172A"
-        nav_inactive_text = "#64748B"
-        folders_card_bg = "#FFFFFF"
-        folders_card_border = "#E5EAF2"
-        folder_active_bg = "#F1F5FB"
-        folder_badge_bg = "#EFF2F7"
-        folder_badge_fg = "#64748B"
-        profile_bg = "rgba(255, 255, 255, 0.72)"
-        profile_border = "#E5EAF2"
-    else:
-        sidebar_bg = (
-            "qlineargradient(x1:0, y1:0, x2:0, y2:1, "
-            "stop:0 #1D212B, stop:0.55 #171B24, stop:1 #12151D)"
-        )
-        sidebar_border = "#282E3D"
-        toggle_bg = "#252B38"
-        toggle_border = "#353D4F"
-        toggle_hover = "#2E3646"
-        nav_hover = "rgba(248, 250, 252, 0.06)"
-        nav_active_bg = "rgba(96, 165, 250, 0.14)"
-        nav_active_text = "#F8FAFC"
-        nav_inactive_text = "#94A3B8"
-        folders_card_bg = "#202634"
-        folders_card_border = "#2D3446"
-        folder_active_bg = "#293142"
-        folder_badge_bg = "#2C3344"
-        folder_badge_fg = "#CBD5E1"
-        profile_bg = "rgba(32, 38, 52, 0.78)"
-        profile_border = "#2D3446"
-
     is_dark = p.name == "dark"
+    # Each OS gets its own sidebar material, selection color, and control radius.
+    if p.os_style == "macos":
+        focus = "#0A84FF" if is_dark else "#007AFF"
+        nav_radius = 8
+        chip_radius = 8
+        cta_radius = 8
+        scroll_w = 7
+        if is_dark:
+            sidebar_bg = "#1C1C1E"
+            sidebar_border = "#3A3A3C"
+            toggle_bg = "#2C2C2E"
+            toggle_border = "#3A3A3C"
+            toggle_hover = "#3A3A3C"
+            nav_hover = "rgba(255, 255, 255, 0.08)"
+            nav_active_bg = "rgba(10, 132, 255, 0.22)"
+            nav_active_text = "#FFFFFF"
+            nav_inactive_text = "#EBEBF5"
+            folders_card_bg = "#2C2C2E"
+            folders_card_border = "#3A3A3C"
+            folder_active_bg = "rgba(10, 132, 255, 0.18)"
+            folder_badge_bg = "#3A3A3C"
+            folder_badge_fg = "#EBEBF5"
+            profile_bg = "#2C2C2E"
+            profile_border = "#3A3A3C"
+        else:
+            sidebar_bg = "#F5F5F7"
+            sidebar_border = "#E5E5EA"
+            toggle_bg = "#FFFFFF"
+            toggle_border = "#E5E5EA"
+            toggle_hover = "#EBEBF0"
+            nav_hover = "rgba(0, 0, 0, 0.05)"
+            nav_active_bg = "rgba(0, 122, 255, 0.14)"
+            nav_active_text = "#007AFF"
+            nav_inactive_text = "#3A3A3C"
+            folders_card_bg = "#FFFFFF"
+            folders_card_border = "#E5E5EA"
+            folder_active_bg = "rgba(0, 122, 255, 0.10)"
+            folder_badge_bg = "#E5E5EA"
+            folder_badge_fg = "#3A3A3C"
+            profile_bg = "#FFFFFF"
+            profile_border = "#E5E5EA"
+    elif p.os_style == "windows":
+        focus = p.accent
+        nav_radius = 4
+        chip_radius = 4
+        cta_radius = 4
+        scroll_w = 12
+        if is_dark:
+            sidebar_bg = "#2B2B2B"
+            sidebar_border = "#3D3D3D"
+            toggle_bg = "#323232"
+            toggle_border = "#3D3D3D"
+            toggle_hover = "#3A3A3A"
+            nav_hover = "#353535"
+            nav_active_bg = "#1B3A57"
+            nav_active_text = "#FFFFFF"
+            nav_inactive_text = "#D6D6D6"
+            folders_card_bg = "#323232"
+            folders_card_border = "#3D3D3D"
+            folder_active_bg = "#1B3A57"
+            folder_badge_bg = "#3A3A3A"
+            folder_badge_fg = "#D6D6D6"
+            profile_bg = "#323232"
+            profile_border = "#3D3D3D"
+        else:
+            sidebar_bg = "#F9F9F9"
+            sidebar_border = "#E5E5E5"
+            toggle_bg = "#FFFFFF"
+            toggle_border = "#E5E5E5"
+            toggle_hover = "#F5F5F5"
+            nav_hover = "#F0F0F0"
+            nav_active_bg = "#EBF3FC"
+            nav_active_text = "#0067C0"
+            nav_inactive_text = "#1A1A1A"
+            folders_card_bg = "#FFFFFF"
+            folders_card_border = "#E5E5E5"
+            folder_active_bg = "#EBF3FC"
+            folder_badge_bg = "#F0F0F0"
+            folder_badge_fg = "#5C5C5C"
+            profile_bg = "#FFFFFF"
+            profile_border = "#E5E5E5"
+    else:
+        focus = p.accent
+        nav_radius = 9
+        chip_radius = 9
+        cta_radius = 9
+        scroll_w = 10
+        if is_dark:
+            sidebar_bg = "#242424"
+            sidebar_border = "#3A3A3A"
+            toggle_bg = "#303030"
+            toggle_border = "#3A3A3A"
+            toggle_hover = "#3A3A3A"
+            nav_hover = "#303030"
+            nav_active_bg = "#1C3D63"
+            nav_active_text = "#FFFFFF"
+            nav_inactive_text = "#DEDEDE"
+            folders_card_bg = "#2E2E2E"
+            folders_card_border = "#3A3A3A"
+            folder_active_bg = "#1C3D63"
+            folder_badge_bg = "#3A3A3A"
+            folder_badge_fg = "#DEDEDE"
+            profile_bg = "#2E2E2E"
+            profile_border = "#3A3A3A"
+        else:
+            sidebar_bg = "#EBEBEB"
+            sidebar_border = "#D0D0D0"
+            toggle_bg = "#FFFFFF"
+            toggle_border = "#D0D0D0"
+            toggle_hover = "#F6F5F4"
+            nav_hover = "#DEDEDE"
+            nav_active_bg = "#DCEBFF"
+            nav_active_text = "#1A5FB4"
+            nav_inactive_text = "#2E3436"
+            folders_card_bg = "#FFFFFF"
+            folders_card_border = "#D0D0D0"
+            folder_active_bg = "#DCEBFF"
+            folder_badge_bg = "#DEDEDE"
+            folder_badge_fg = "#5E5C64"
+            profile_bg = "#FFFFFF"
+            profile_border = "#D0D0D0"
 
     return f"""
     QMainWindow, QDialog, QWidget#CentralRoot {{
@@ -443,9 +636,9 @@ def build_stylesheet(p: Palette) -> str:
 
     QPushButton#SidebarAddBtn {{
         background-color: {p.accent};
-        color: #FFFFFF;
+        color: {p.accent_text_on};
         border: none;
-        border-radius: 12px;
+        border-radius: {p.radius_btn}px;
         min-height: 24px;
         max-height: 24px;
         padding: 0px 14px;
@@ -454,11 +647,11 @@ def build_stylesheet(p: Palette) -> str:
     }}
     QPushButton#SidebarAddBtn:hover {{
         background-color: {p.accent_hover};
-        color: #FFFFFF;
+        color: {p.accent_text_on};
     }}
     QPushButton#SidebarAddBtn[collapsed="true"] {{
         background-color: {p.accent};
-        color: #FFFFFF;
+        color: {p.accent_text_on};
         border: none;
         min-width: 40px;
         max-width: 40px;
@@ -474,10 +667,10 @@ def build_stylesheet(p: Palette) -> str:
 
     /* Responsive 6-state Pill CTA (default, hover, focus, pressed, loading, success) */
     QPushButton#PrimaryActionBtn, QPushButton#PillActionBtn {{
-        background-color: {"#222938" if is_dark else "#EFF3F8"};
-        color: {"#F1F5F9" if is_dark else "#111827"};
-        border: 1px solid {"#333D52" if is_dark else "#DCE3EC"};
-        border-radius: 18px;
+        background-color: {p.accent};
+        color: {p.accent_text_on};
+        border: 1px solid {p.accent};
+        border-radius: {cta_radius}px;
         min-height: 36px;
         max-height: 46px;
         padding: 0px 20px;
@@ -538,7 +731,7 @@ def build_stylesheet(p: Palette) -> str:
         padding: 0px 10px;
         min-height: 36px;
         max-height: 36px;
-        border-radius: 11px;
+        border-radius: {nav_radius}px;
         border: none;
         background-color: transparent;
         color: {nav_inactive_text};
@@ -674,11 +867,11 @@ def build_stylesheet(p: Palette) -> str:
     }}
     QLabel#FolderCountBadge[active="true"] {{
         background-color: {p.accent};
-        color: #FFFFFF;
+        color: {p.accent_text_on};
     }}
     QLabel#NavCountBadge {{
         background-color: {p.accent};
-        color: #FFFFFF;
+        color: {p.accent_text_on};
         border-radius: 10px;
         min-width: 20px;
         min-height: 20px;
@@ -688,7 +881,7 @@ def build_stylesheet(p: Palette) -> str:
     }}
     QLabel#NavCountBadge[active="true"] {{
         background-color: {p.accent};
-        color: #FFFFFF;
+        color: {p.accent_text_on};
     }}
 
     /* Sidebar Profile Footer */
@@ -734,7 +927,7 @@ def build_stylesheet(p: Palette) -> str:
         background-color: {p.accent_hover};
     }}
     QPushButton#PrimaryBtn:pressed {{
-        background-color: #1680FB;
+        background-color: {focus};
     }}
     QPushButton#PrimaryBtn:disabled {{
         background-color: {p.bg_input};
@@ -806,7 +999,7 @@ def build_stylesheet(p: Palette) -> str:
         background-color: transparent;
         color: {p.text_muted};
         border: 1px solid transparent;
-        border-radius: 8px;
+        border-radius: {chip_radius}px;
         min-height: 29px;
         max-height: 29px;
         padding: 0px 11px;
@@ -834,7 +1027,7 @@ def build_stylesheet(p: Palette) -> str:
     }}
     QFrame#SearchBar:focus-within {{
         background-color: {p.bg_surface};
-        border: 1px solid #1680FB;
+        border: 1px solid {focus};
     }}
     QLineEdit#SearchInput {{
         background: transparent;
@@ -854,7 +1047,7 @@ def build_stylesheet(p: Palette) -> str:
         font-size: 13px;
     }}
     QLineEdit:focus, QPlainTextEdit:focus {{
-        border: 1.5px solid #1680FB;
+        border: 1.5px solid {focus};
     }}
 
     QComboBox {{
@@ -965,11 +1158,13 @@ def build_stylesheet(p: Palette) -> str:
     }}
 
     QToolTip {{
-        background-color: #1D1D1F;
+        background-color: {"#2C2C2E" if p.os_style == "macos" else ("#2B2B2B" if p.os_style == "windows" else "#303030")};
         color: #FFFFFF;
-        border: 1px solid #3A3A3C;
+        border: 1px solid {"#3A3A3C" if p.os_style == "macos" else p.border};
+        border-radius: {4 if p.os_style == "windows" else 6}px;
         padding: 5px 9px;
         font-size: 12px;
+        font-family: {p.font_family};
     }}
 
     /* Smooth Progress Bar */
@@ -986,7 +1181,7 @@ def build_stylesheet(p: Palette) -> str:
         text-align: center;
     }}
     QProgressBar::chunk {{
-        background-color: #1680FB;
+        background-color: {focus};
         border-radius: 3px;
     }}
 
@@ -1047,7 +1242,7 @@ def build_stylesheet(p: Palette) -> str:
 
     QScrollBar:vertical {{
         background: transparent;
-        width: 8px;
+        width: {scroll_w}px;
         margin: 6px 2px;
     }}
     QScrollBar::handle:vertical {{

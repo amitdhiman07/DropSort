@@ -1,7 +1,8 @@
-"""Searchable 12-section Settings page for DropSort."""
+"""Searchable 13-section Settings page for DropSort."""
 
 from __future__ import annotations
 
+import sys
 from typing import TYPE_CHECKING, Dict, List, Tuple
 
 from PySide6.QtCore import QSize, Qt
@@ -37,6 +38,7 @@ SETTINGS_SECTION_SPECS: List[Tuple[str, str, str]] = [
     ("ai_ocr", "AI & Text Recognition", "ai ocr ollama llama model tesseract scan scanned local endpoint language pages"),
     ("notifications", "Notifications", "popup toast alert quiet hours dnd silent sound group"),
     ("privacy", "Privacy & Safety", "local only remote index purge redact paths protection retention trash"),
+    ("memory", "Memory", "sunny remember forget personal people places projects preferences routines"),
     ("performance", "Performance", "cpu memory workers threads cache disk space guard stability compact"),
     ("backup", "Backup & Restore", "backup restore snapshot zip reset factory checkpoint import export"),
     ("shortcuts", "Keyboard Shortcuts", "keybinding hotkey cmd ctrl undo find organize preview"),
@@ -110,7 +112,7 @@ def build_settings_page(win: DropSortMainWindow) -> QWidget:
     win.settings_search_input.textChanged.connect(win._filter_settings_search)
     tb_lay.addWidget(win.settings_search_input, stretch=1)
 
-    win.settings_search_count_lbl = QLabel("12 sections")
+    win.settings_search_count_lbl = QLabel("13 sections")
     win.settings_search_count_lbl.setObjectName("SettingDesc")
     tb_lay.addWidget(win.settings_search_count_lbl)
 
@@ -158,7 +160,7 @@ def build_settings_page(win: DropSortMainWindow) -> QWidget:
     win.settings_stack = QStackedWidget()
     win._settings_section_rows: Dict[int, List[Tuple[SettingRow, str]]] = {}
     win._settings_collapsible_map: Dict[int, List[Tuple[CollapsiblePanel, List[Tuple[SettingRow, str]]]]] = {}
-    win._settings_adv_indices = (7, 8, 9, 10)
+    win._settings_adv_indices = (8, 9, 10, 11)
     win._settings_adv_nav_expanded = False
     win._settings_adv_user_toggled = False
 
@@ -177,7 +179,7 @@ def build_settings_page(win: DropSortMainWindow) -> QWidget:
     win._settings_adv_nav_container.setVisible(False)
 
     for idx, (_key, title, _kw) in enumerate(SETTINGS_SECTION_SPECS):
-        if idx == 7:
+        if idx == 8:
             nav_lay.addSpacing(6)
             nav_lay.addWidget(win._settings_adv_nav_toggle)
             nav_lay.addWidget(win._settings_adv_nav_container)
@@ -257,7 +259,7 @@ def build_settings_page(win: DropSortMainWindow) -> QWidget:
     _add_row(0, sec0_rows, "Keep running when closed", "Closing the window keeps DropSort running in the menu bar or system tray.", win.sw_minimize_tray, "close tray minimize")
 
     win.sw_floating_folder = MaterialSwitch(getattr(win.config, "floating_folder_enabled", False), win.palette)
-    _add_row(0, sec0_rows, "Floating Folder Agent", "Show a draggable DropSort folder on your desktop for drop-to-sort and quick commands (off by default).", win.sw_floating_folder, "floating folder desktop agent drop enable disable")
+    _add_row(0, sec0_rows, "Floating Folder Agent", "Show Sunny on your desktop. Click the tile to talk or type. Drop files on it to sort (off by default).", win.sw_floating_folder, "floating folder desktop agent drop enable disable sunny")
 
     voice_ctrl = QWidget()
     vc_h = QHBoxLayout(voice_ctrl)
@@ -279,13 +281,48 @@ def build_settings_page(win: DropSortMainWindow) -> QWidget:
     vc_h.addWidget(win.voice_pack_bar)
     vc_h.addWidget(win.voice_pack_restart_btn)
     vc_h.addWidget(win.sw_voice_agent)
-    _add_row(0, sec0_rows, "Enable Voice Agent ('drop …')", "Say “drop” followed by a request, for example “drop, find the Stripe invoice”. Speech is processed on this device.", voice_ctrl, "voice agent speech wake drop mic enable disable")
+    _add_row(0, sec0_rows, "Enable Voice Agent ('drop …')", "Say “drop” or “Hey Sunny” followed by a request, for example “Hey Sunny, find the Stripe invoice”. Speech is processed on this device.", voice_ctrl, "voice agent speech wake drop mic enable disable")
 
     win.sw_voice_replies = MaterialSwitch(getattr(win.config, "voice_replies_enabled", True), win.palette)
     _add_row(0, sec0_rows, "Spoken replies", "Read replies aloud using the system voice. The microphone is ignored while DropSort is speaking.", win.sw_voice_replies, "voice speak reply tts talk back sound")
+    win.sw_voice_followup = MaterialSwitch(getattr(win.config, "voice_followup_enabled", True), win.palette)
+    _add_row(0, sec0_rows, "Follow-up without wake word", "For a few seconds after Sunny answers, say a follow-up (“edit it”, “add React”) without “drop”. Only real requests count; chatter is ignored.", win.sw_voice_followup, "follow up conversation wake word drop sunny continue")
+    win.voice_pause_combo = win._make_combo()
+    win.voice_pause_combo.setFixedWidth(220)
+    for plabel, secs in (("Short (1 second)", 1.0), ("Normal (1.5 seconds)", 1.5), ("Long (2.2 seconds)", 2.2), ("Very long (3 seconds)", 3.0)):
+        win.voice_pause_combo.addItem(plabel, secs)
+    _vp = float(getattr(win.config, "voice_pause_secs", 1.5) or 1.5)
+    win.voice_pause_combo.setCurrentIndex(win.voice_pause_combo.findData(_vp) if win.voice_pause_combo.findData(_vp) >= 0 else 1)
+    _add_row(0, sec0_rows, "Wait before answering", "How long Sunny waits after you stop talking. Choose Long if Sunny answers before you've finished.", win.voice_pause_combo, "pause wait finish sentence interrupt cut off listening speech end")
+    if sys.platform == "darwin":
+        from dropsort.agent.tts import list_mac_voices, voice_quality
+
+        win.agent_voice_combo = win._make_combo()
+        win.agent_voice_combo.setFixedWidth(240)
+        win.agent_voice_combo.addItem("Automatic (most natural)", "")
+        tiers = {4: " · Premium", 3: " · Enhanced"}
+        for vname, vloc in sorted(list_mac_voices(), key=lambda v: (-voice_quality(v[0]), v[0])):
+            q = voice_quality(vname)
+            if q > 0:
+                region = vloc.replace("_", "-").split("-")[-1]
+                win.agent_voice_combo.addItem(f"{vname.split(' (')[0]} ({region}){tiers.get(q, '')}", vname)
+        vi = win.agent_voice_combo.findData(str(getattr(win.config, "agent_voice", "") or ""))
+        win.agent_voice_combo.setCurrentIndex(vi if vi >= 0 else 0)
+        win.agent_voice_combo.activated.connect(lambda _i: win._preview_agent_voice())
+        _add_row(0, sec0_rows, "Sunny's voice", "The voice used for spoken replies. Premium and Enhanced voices sound the most natural.", win.agent_voice_combo, "voice speech tts natural human sound sunny")
+        win.get_voices_btn = QPushButton("Get Natural Voices")
+        win.get_voices_btn.setObjectName("OutlinedBtn")
+        win.get_voices_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        win.get_voices_btn.clicked.connect(win._open_voice_downloads)
+        _add_row(0, sec0_rows, "More natural voices", "Download a Premium voice such as Ava, Zoe or Isha in System Settings › Accessibility › Spoken Content › System Voice › Manage Voices. Sunny picks it up automatically.", win.get_voices_btn, "download premium enhanced voice natural siri")
 
     win.sw_agent_local_ai = MaterialSwitch(getattr(win.config, "agent_local_ai", True), win.palette)
     _add_row(0, sec0_rows, "Smart understanding", "When a request isn't a known command, ask the local AI model (Ollama) on this computer to understand it and answer naturally.", win.sw_agent_local_ai, "ollama local ai smart understanding agent llm natural")
+    if sys.platform == "darwin":
+        win.sw_agent_apple_apps = MaterialSwitch(getattr(win.config, "agent_use_apple_apps", True), win.palette)
+        _add_row(0, sec0_rows, "Use Reminders, Calendar and Notes", "Sunny adds and reads reminders, events and notes in Apple's apps on this Mac. Off: they're kept inside DropSort.", win.sw_agent_apple_apps, "reminders calendar notes apple everyday schedule")
+    win.sw_agent_smart_index = MaterialSwitch(getattr(win.config, "agent_smart_index", True), win.palette)
+    _add_row(0, sec0_rows, "Understand images and documents", "Describe photos and index document text with local AI models (Ollama on this computer), so you can ask for “the photo of my car” or “the letter about my insurance”.", win.sw_agent_smart_index, "vision image photo describe semantic meaning embed index search local ai")
     win.sw_agent_confirm = MaterialSwitch(getattr(win.config, "agent_confirm_risky", True), win.palette)
     win.sw_agent_hotkey = MaterialSwitch(getattr(win.config, "agent_global_hotkey", True), win.palette)
     _add_row(0, sec0_rows, "Talk hotkey (Ctrl+Shift+Space)", "Press Ctrl+Shift+Space in any app, then speak. No wake word needed. Recommended in noisy rooms.", win.sw_agent_hotkey, "hotkey push to talk shortcut global agent voice")
@@ -307,7 +344,7 @@ def build_settings_page(win: DropSortMainWindow) -> QWidget:
         win.default_page_combo.setCurrentIndex(dp_idx)
     _add_row(0, sec0_rows, "Start page", "The page shown when DropSort opens.", win.default_page_combo, "start page view tab", is_last=True)
 
-    win._switches.extend([win.sw_auto_watch, win.sw_startup_org, win.sw_autostart, win.sw_launch_tray, win.sw_minimize_tray, win.sw_floating_folder, win.sw_voice_agent, win.sw_voice_replies, win.sw_agent_local_ai, win.sw_agent_confirm, win.sw_agent_hotkey, win.sw_agent_recap, win.sw_remember_geometry])
+    win._switches.extend([win.sw_auto_watch, win.sw_startup_org, win.sw_autostart, win.sw_launch_tray, win.sw_minimize_tray, win.sw_floating_folder, win.sw_voice_agent, win.sw_voice_replies, win.sw_voice_followup, win.sw_agent_local_ai, *( [win.sw_agent_apple_apps] if hasattr(win, 'sw_agent_apple_apps') else [] ), win.sw_agent_smart_index, win.sw_agent_confirm, win.sw_agent_hotkey, win.sw_agent_recap, win.sw_remember_geometry])
     win.settings_stack.addWidget(_build_section_scroll(sec0_rows, top_widgets=[preset_row_wrap]))
     win._sync_settings_preset_cards()
 
@@ -696,17 +733,26 @@ def build_settings_page(win: DropSortMainWindow) -> QWidget:
     ol_h.setContentsMargins(0, 0, 0, 0)
     ol_h.setSpacing(8)
     win.ollama_url_input = QLineEdit(win.config.ollama_url)
-    win.ollama_url_input.setFixedSize(176, 32)
+    win.ollama_url_input.setFixedSize(150, 32)
     win.ollama_model_input = QLineEdit(win.config.ollama_model)
-    win.ollama_model_input.setFixedSize(104, 32)
+    win.ollama_model_input.setFixedSize(108, 32)
+    win.ollama_model_input.setPlaceholderText("gemma4:12b")
+    win.ollama_mid_model_input = QLineEdit(str(getattr(win.config, "ollama_mid_model", "") or ""))
+    win.ollama_mid_model_input.setFixedSize(108, 32)
+    win.ollama_mid_model_input.setPlaceholderText("gpt-oss:20b")
+    win.ollama_smart_model_input = QLineEdit(str(getattr(win.config, "ollama_smart_model", "") or ""))
+    win.ollama_smart_model_input.setFixedSize(108, 32)
+    win.ollama_smart_model_input.setPlaceholderText("qwen3.8:27b")
     test_ol_btn = QPushButton("Test connection")
     test_ol_btn.setObjectName("OutlinedBtn")
     test_ol_btn.setCursor(Qt.CursorShape.PointingHandCursor)
     test_ol_btn.clicked.connect(win._test_ollama)
     ol_h.addWidget(win.ollama_url_input)
     ol_h.addWidget(win.ollama_model_input)
+    ol_h.addWidget(win.ollama_mid_model_input)
+    ol_h.addWidget(win.ollama_smart_model_input)
     ol_h.addWidget(test_ol_btn)
-    _add_row(4, sec4_adv_rows, "Ollama server and model", "Local server address and model name (e.g. llama3.2).", ol_ctrl, "ollama url model test")
+    _add_row(4, sec4_adv_rows, "Ollama server and models", "Daily model for commands, middle model for hard questions when memory is tight, then the smart model when memory is free.", ol_ctrl, "ollama url model middle smart test")
 
     win.sw_ai_vision = MaterialSwitch(win.palette)
     win.sw_ai_vision.setChecked(bool(getattr(win.config, "ai_vision_enabled", True)))
@@ -923,9 +969,64 @@ def build_settings_page(win: DropSortMainWindow) -> QWidget:
     win.settings_stack.addWidget(_build_section_scroll(sec6_rows))
 
     # =========================================================================
-    # 7. PERFORMANCE & STORAGE
+    # 7. MEMORY (Sunny personal facts — local only)
     # =========================================================================
     sec7_rows: List[SettingRow] = []
+    mem_actions = QWidget()
+    mem_h = QHBoxLayout(mem_actions)
+    mem_h.setContentsMargins(0, 0, 0, 0)
+    mem_h.setSpacing(8)
+    win.refresh_memory_btn = QPushButton("Refresh")
+    win.refresh_memory_btn.setObjectName("OutlinedBtn")
+    win.refresh_memory_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+    win.refresh_memory_btn.clicked.connect(win._refresh_memory_list_ui)
+    win.forget_all_memory_btn = QPushButton("Forget everything…")
+    win.forget_all_memory_btn.setObjectName("OutlinedBtn")
+    win.forget_all_memory_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+    win.forget_all_memory_btn.clicked.connect(win._forget_all_memories_dialog)
+    win.undo_forget_all_memory_btn = QPushButton("Undo forget-all")
+    win.undo_forget_all_memory_btn.setObjectName("OutlinedBtn")
+    win.undo_forget_all_memory_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+    win.undo_forget_all_memory_btn.clicked.connect(win._undo_forget_all_memories)
+    win.undo_forget_all_memory_btn.setEnabled(False)
+    mem_h.addWidget(win.refresh_memory_btn)
+    mem_h.addWidget(win.forget_all_memory_btn)
+    mem_h.addWidget(win.undo_forget_all_memory_btn)
+    _add_row(
+        7,
+        sec7_rows,
+        "Sunny's memory",
+        "Facts you asked Sunny to remember (people, folders, projects, preferences, routines). Stored only on this Mac — never uploaded.",
+        mem_actions,
+        "sunny remember forget memory personal",
+        is_last=True,
+    )
+
+    mem_sheet = QFrame()
+    mem_sheet.setObjectName("SurfaceSheet")
+    mem_s_lay = QVBoxLayout(mem_sheet)
+    mem_s_lay.setContentsMargins(16, 12, 16, 12)
+    mem_s_lay.setSpacing(8)
+    win.improve_status_lbl = QLabel("Learning status shows up after Sunny has finished a few requests.")
+    win.improve_status_lbl.setObjectName("SettingDesc")
+    win.improve_status_lbl.setWordWrap(True)
+    mem_s_lay.addWidget(win.improve_status_lbl)
+    win.memory_empty_lbl = QLabel("Nothing saved yet. Tell Sunny “remember that my accountant is Priya”.")
+    win.memory_empty_lbl.setObjectName("SettingDesc")
+    win.memory_empty_lbl.setWordWrap(True)
+    mem_s_lay.addWidget(win.memory_empty_lbl)
+    win.memory_list_host = QWidget()
+    win.memory_list_layout = QVBoxLayout(win.memory_list_host)
+    win.memory_list_layout.setContentsMargins(0, 0, 0, 0)
+    win.memory_list_layout.setSpacing(6)
+    mem_s_lay.addWidget(win.memory_list_host)
+
+    win.settings_stack.addWidget(_build_section_scroll(sec7_rows, [mem_sheet]))
+
+    # =========================================================================
+    # 8. PERFORMANCE & STORAGE
+    # =========================================================================
+    sec8_rows: List[SettingRow] = []
     win.perf_profile_combo = win._make_combo()
     win.perf_profile_combo.setFixedWidth(210)
     win.perf_profile_combo.addItem("Low power", "low_resource")
@@ -934,7 +1035,7 @@ def build_settings_page(win: DropSortMainWindow) -> QWidget:
     pp_idx = win.perf_profile_combo.findData(getattr(win.config, "performance_profile", "balanced"))
     if pp_idx >= 0:
         win.perf_profile_combo.setCurrentIndex(pp_idx)
-    _add_row(7, sec7_rows, "Performance mode", "Balance sorting speed against battery life and system load.", win.perf_profile_combo, "cpu performance battery")
+    _add_row(8, sec8_rows, "Performance mode", "Balance sorting speed against battery life and system load.", win.perf_profile_combo, "cpu performance battery")
 
     win.worker_conc_combo = win._make_combo()
     win.worker_conc_combo.setFixedWidth(180)
@@ -943,7 +1044,7 @@ def build_settings_page(win: DropSortMainWindow) -> QWidget:
     wc_idx = win.worker_conc_combo.findData(int(getattr(win.config, "worker_concurrency", 2)))
     if wc_idx >= 0:
         win.worker_conc_combo.setCurrentIndex(wc_idx)
-    _add_row(7, sec7_rows, "Parallel tasks", "How many files DropSort analyzes at the same time.", win.worker_conc_combo, "workers threads concurrency")
+    _add_row(8, sec8_rows, "Parallel tasks", "How many files DropSort analyzes at the same time.", win.worker_conc_combo, "workers threads concurrency")
 
     win.cache_limit_combo = win._make_combo()
     win.cache_limit_combo.setFixedWidth(180)
@@ -952,7 +1053,7 @@ def build_settings_page(win: DropSortMainWindow) -> QWidget:
     cl_idx = win.cache_limit_combo.findData(int(getattr(win.config, "cache_limit_mb", 250)))
     if cl_idx >= 0:
         win.cache_limit_combo.setCurrentIndex(cl_idx)
-    _add_row(7, sec7_rows, "Cache size", "Space for cached AI results and thumbnails. Older entries are removed when it's full.", win.cache_limit_combo, "cache size storage")
+    _add_row(8, sec8_rows, "Cache size", "Space for cached AI results and thumbnails. Older entries are removed when it's full.", win.cache_limit_combo, "cache size storage")
 
     win.min_disk_combo = win._make_combo()
     win.min_disk_combo.setFixedWidth(200)
@@ -961,16 +1062,16 @@ def build_settings_page(win: DropSortMainWindow) -> QWidget:
     md_idx = win.min_disk_combo.findData(int(getattr(win.config, "min_free_disk_mb", 512)))
     if md_idx >= 0:
         win.min_disk_combo.setCurrentIndex(md_idx)
-    _add_row(7, sec7_rows, "Low disk space", "Pause large moves when free space drops below this amount.", win.min_disk_combo, "disk space guard free", is_last=True)
+    _add_row(8, sec8_rows, "Low disk space", "Pause large moves when free space drops below this amount.", win.min_disk_combo, "disk space guard free", is_last=True)
 
-    win.settings_stack.addWidget(_build_section_scroll(sec7_rows))
+    win.settings_stack.addWidget(_build_section_scroll(sec8_rows))
 
     # =========================================================================
-    # 8. BACKUP & RECOVERY
+    # 9. BACKUP & RECOVERY
     # =========================================================================
-    sec8_rows: List[SettingRow] = []
+    sec9_rows: List[SettingRow] = []
     win.sw_auto_backup = MaterialSwitch(getattr(win.config, "auto_backup_enabled", True), win.palette)
-    _add_row(8, sec8_rows, "Automatic backups", "Back up DropSort's history and settings before major changes. Every backup is verified.", win.sw_auto_backup, "auto backup")
+    _add_row(9, sec9_rows, "Automatic backups", "Back up DropSort's history and settings before major changes. Every backup is verified.", win.sw_auto_backup, "auto backup")
 
     win.backup_retention_combo = win._make_combo()
     win.backup_retention_combo.setFixedWidth(180)
@@ -979,7 +1080,7 @@ def build_settings_page(win: DropSortMainWindow) -> QWidget:
     br_idx = win.backup_retention_combo.findData(int(getattr(win.config, "backup_retention", 7)))
     if br_idx >= 0:
         win.backup_retention_combo.setCurrentIndex(br_idx)
-    _add_row(8, sec8_rows, "Backups to keep", "Older backups are removed automatically.", win.backup_retention_combo, "retention backup")
+    _add_row(9, sec9_rows, "Backups to keep", "Older backups are removed automatically.", win.backup_retention_combo, "retention backup")
 
     bk_actions = QWidget()
     bk_h = QHBoxLayout(bk_actions)
@@ -995,13 +1096,13 @@ def build_settings_page(win: DropSortMainWindow) -> QWidget:
     win.restore_backup_btn.clicked.connect(win._restore_backup_dialog)
     bk_h.addWidget(win.create_backup_btn)
     bk_h.addWidget(win.restore_backup_btn)
-    _add_row(8, sec8_rows, "Back up or restore", "Backups contain DropSort's own data. Your files are never changed.", bk_actions, "create restore zip")
+    _add_row(9, sec9_rows, "Back up or restore", "Backups contain DropSort's own data. Your files are never changed.", bk_actions, "create restore zip")
 
     win.factory_reset_btn = QPushButton("Reset all settings…")
     win.factory_reset_btn.setObjectName("OutlinedBtn")
     win.factory_reset_btn.setCursor(Qt.CursorShape.PointingHandCursor)
     win.factory_reset_btn.clicked.connect(win._factory_reset_settings)
-    _add_row(8, sec8_rows, "Reset all settings", "Restore default settings. A backup is made first, and your files and history are kept.", win.factory_reset_btn, "factory reset default", is_last=True)
+    _add_row(9, sec9_rows, "Reset all settings", "Restore default settings. A backup is made first, and your files and history are kept.", win.factory_reset_btn, "factory reset default", is_last=True)
 
     win.backups_status_lbl = QLabel("Checking backups…")
     win.backups_status_lbl.setObjectName("SettingDesc")
@@ -1013,12 +1114,12 @@ def build_settings_page(win: DropSortMainWindow) -> QWidget:
     bk_s_lay.addWidget(win.backups_status_lbl)
 
     win._switches.append(win.sw_auto_backup)
-    win.settings_stack.addWidget(_build_section_scroll(sec8_rows, [bk_sheet]))
+    win.settings_stack.addWidget(_build_section_scroll(sec9_rows, [bk_sheet]))
 
     # =========================================================================
-    # 9. KEYBOARD SHORTCUTS
+    # 10. KEYBOARD SHORTCUTS
     # =========================================================================
-    sec9_rows: List[SettingRow] = []
+    sec10_rows: List[SettingRow] = []
     sc_edit_ctrl = QWidget()
     se_h = QHBoxLayout(sc_edit_ctrl)
     se_h.setContentsMargins(0, 0, 0, 0)
@@ -1040,7 +1141,7 @@ def build_settings_page(win: DropSortMainWindow) -> QWidget:
     se_h.addWidget(win.shortcut_key_input)
     se_h.addWidget(apply_sc_btn)
     se_h.addWidget(reset_sc_btn)
-    _add_row(9, sec9_rows, "Change a shortcut", "Choose an action and enter a new key combination. Shortcuts already in use are rejected.", sc_edit_ctrl, "shortcut hotkey keybinding", is_last=True)
+    _add_row(10, sec10_rows, "Change a shortcut", "Choose an action and enter a new key combination. Shortcuts already in use are rejected.", sc_edit_ctrl, "shortcut hotkey keybinding", is_last=True)
 
     sc_sheet = QFrame()
     sc_sheet.setObjectName("SurfaceSheet")
@@ -1056,10 +1157,10 @@ def build_settings_page(win: DropSortMainWindow) -> QWidget:
     win.shortcuts_table_lbl.setWordWrap(True)
     sc_lay.addWidget(win.shortcuts_table_lbl)
 
-    win.settings_stack.addWidget(_build_section_scroll(sec9_rows, [sc_sheet]))
+    win.settings_stack.addWidget(_build_section_scroll(sec10_rows, [sc_sheet]))
 
     # =========================================================================
-    # 10. SYSTEM HEALTH
+    # 11. SYSTEM HEALTH
     # =========================================================================
     health_top = QFrame()
     health_top.setObjectName("SurfaceSheet")
@@ -1108,9 +1209,9 @@ def build_settings_page(win: DropSortMainWindow) -> QWidget:
     win.settings_stack.addWidget(_build_section_scroll([], [health_top, diag_sheet]))
 
     # =========================================================================
-    # 11. ABOUT & UPDATES
+    # 12. ABOUT & UPDATES
     # =========================================================================
-    sec11_rows: List[SettingRow] = []
+    sec12_rows: List[SettingRow] = []
     win.release_channel_combo = win._make_combo()
     win.release_channel_combo.setFixedWidth(190)
     win.release_channel_combo.addItem("Stable", "stable")
@@ -1118,7 +1219,7 @@ def build_settings_page(win: DropSortMainWindow) -> QWidget:
     rc_idx = win.release_channel_combo.findData(getattr(win.config, "release_channel", "stable"))
     if rc_idx >= 0:
         win.release_channel_combo.setCurrentIndex(rc_idx)
-    _add_row(11, sec11_rows, "Update channel", "Stable gets tested releases. Beta gets new features earlier.", win.release_channel_combo, "beta stable update channel")
+    _add_row(12, sec12_rows, "Update channel", "Stable gets tested releases. Beta gets new features earlier.", win.release_channel_combo, "beta stable update channel")
 
     upd_ctrl = QWidget()
     upd_h = QHBoxLayout(upd_ctrl)
@@ -1141,18 +1242,18 @@ def build_settings_page(win: DropSortMainWindow) -> QWidget:
     upd_h.addWidget(win.check_updates_btn)
     upd_h.addWidget(win.install_update_btn)
     upd_h.addWidget(win.sw_auto_updates)
-    _add_row(11, sec11_rows, "Software update", "Check for new versions and install them in place.", upd_ctrl, "update github check now")
+    _add_row(12, sec12_rows, "Software update", "Check for new versions and install them in place.", upd_ctrl, "update github check now")
 
     ver_lbl = QLabel(f"{__app_name__} v{__version__} • Local-First Privacy Architecture")
     ver_lbl.setObjectName("SettingDesc")
-    _add_row(11, sec11_rows, "Version", "No tracking, no cloud uploads, and every file move can be undone.", ver_lbl, "about version license")
+    _add_row(12, sec12_rows, "Version", "No tracking, no cloud uploads, and every file move can be undone.", ver_lbl, "about version license")
 
     creators_lbl = QLabel(__creators__)
     creators_lbl.setObjectName("SettingTitle")
-    _add_row(11, sec11_rows, "Created by", "Designed and built locally with focus on privacy and safety.", creators_lbl, "creators authors credits amit dhiman athul", is_last=True)
+    _add_row(12, sec12_rows, "Created by", "Designed and built locally with focus on privacy and safety.", creators_lbl, "creators authors credits amit dhiman athul", is_last=True)
 
     win._switches.append(win.sw_auto_updates)
-    win.settings_stack.addWidget(_build_section_scroll(sec11_rows))
+    win.settings_stack.addWidget(_build_section_scroll(sec12_rows))
 
     split.addWidget(win.settings_stack, stretch=1)
     outer.addLayout(split, stretch=1)
@@ -1194,7 +1295,9 @@ def build_settings_page(win: DropSortMainWindow) -> QWidget:
     win.confirm_thresh_combo.activated.connect(lambda _i: win._save_settings(toast_text="Batch confirmation updated"))
     win.confirm_large_file_combo.activated.connect(lambda _i: win._save_settings(toast_text="Large file confirmation updated"))
     win.ollama_url_input.editingFinished.connect(lambda: win._save_settings(toast_text="Ollama URL saved"))
-    win.ollama_model_input.editingFinished.connect(lambda: win._save_settings(toast_text="Ollama model saved"))
+    win.ollama_model_input.editingFinished.connect(lambda: win._save_settings(toast_text="Daily model saved"))
+    win.ollama_mid_model_input.editingFinished.connect(lambda: win._save_settings(toast_text="Middle model saved"))
+    win.ollama_smart_model_input.editingFinished.connect(lambda: win._save_settings(toast_text="Smart model saved"))
     win.sw_ai_vision.toggled.connect(lambda _v: win._save_settings(toast_text="Visual image AI updated"))
     win.ai_vision_model_input.editingFinished.connect(lambda: win._save_settings(toast_text="Vision model saved"))
     win.ai_rename_template_combo.activated.connect(lambda _i: win._save_settings(toast_text="AI rename format updated"))
@@ -1229,4 +1332,5 @@ def build_settings_page(win: DropSortMainWindow) -> QWidget:
 
     win._switch_settings_section(int(getattr(win.config, "settings_active_section", 0)))
     win._refresh_shortcuts_ui()
+    win._refresh_memory_list_ui()
     return page

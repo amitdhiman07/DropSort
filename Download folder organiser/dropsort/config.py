@@ -10,7 +10,7 @@ import time
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
 from dropsort.platform_utils import get_app_data_dir, get_downloads_dir
@@ -273,11 +273,18 @@ class DropSortConfig:
     floating_folder_enabled: bool = False
     floating_folder_pos: str = ""
     voice_agent_enabled: bool = False
+    agent_use_apple_apps: bool = True  # macOS: reminders / calendar / notes go to Apple's apps (else kept inside DropSort)
+    agent_smart_index: bool = True  # describe images / index documents with local models so the agent finds them by content
     agent_local_ai: bool = True  # agent asks local Ollama (if running) when its rules don't understand
+    voice_pause_secs: float = 1.5  # silence that ends a spoken request (Settings › Wait before answering)
+    agent_voice: str = ""  # macOS voice for spoken replies ("" = the most natural one installed)
     voice_replies_enabled: bool = True  # agent answers voice commands out loud (offline OS voice)
     voice_followup_seconds: int = 8  # after "drop …", accept follow-ups without the wake word
+    voice_followup_enabled: bool = True  # right after an answer, a follow-up request needs no wake word (only real requests)
     agent_confirm_risky: bool = True  # ask "yes/no" before the agent moves files or adds rules
     agent_phrase_aliases: Dict[str, str] = field(default_factory=dict)  # taught phrases -> commands
+    agent_docs_folder: str = ""  # where the agent creates documents ("" = remembered folder, else ~/Documents)
+    agent_doc_prefs: Dict[str, Any] = field(default_factory=dict)  # learned: usual items, format and folder per kind
     agent_weekly_recap: bool = True  # Monday-morning recap from the floating agent
     agent_last_weekly_recap: str = ""  # ISO date of the last recap shown
     agent_global_hotkey: bool = True  # Ctrl+Shift+Space anywhere = talk to the agent
@@ -372,7 +379,9 @@ class DropSortConfig:
     ai_vision_enabled: bool = True
     ai_vision_model: str = ""
     ollama_url: str = "http://localhost:11434"
-    ollama_model: str = "llama3.2"
+    ollama_model: str = "llama3.2"  # daily model: commands, sorting, short replies
+    ollama_mid_model: str = ""  # hard text when the smart model does not fit in free memory
+    ollama_smart_model: str = ""  # harder work: coding, writing, maths, science, problem solving
     use_ocr_fallback: bool = True
     stability_wait_seconds: float = 0.8
     pdf_rules: Dict[str, List[str]] = field(
@@ -547,6 +556,19 @@ class DropSortConfig:
         elif mode in ("automatic", "smart_review", "manual"):
             updated[key] = mode
         self.folder_organization_modes = updated
+
+    def daily_ollama_model(self) -> str:
+        """Model for everyday commands, sorting, and short replies."""
+        return (self.ollama_model or "llama3.2").strip() or "llama3.2"
+
+    def mid_ollama_model(self) -> str:
+        """Model for hard text when the smart model does not fit in free memory."""
+        return str(getattr(self, "ollama_mid_model", "") or "").strip()
+
+    def smart_ollama_model(self) -> str:
+        """Model for coding, writing, maths, science, and longer problem solving."""
+        smart = str(getattr(self, "ollama_smart_model", "") or "").strip()
+        return smart or self.daily_ollama_model()
 
     def is_temporarily_ignored(self, name: str, now: Optional[float] = None) -> bool:
         cur = time.time() if now is None else now

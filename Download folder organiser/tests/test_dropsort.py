@@ -255,6 +255,9 @@ def test_pyside6_ui_offscreen_smoke(tmp_path: Path) -> None:
         stability_wait_seconds=0,
     )
     store = HistoryStore(db_path=tmp_path / "ui_test.db")
+    # Window construction can save settings; keep that off the real config file.
+    _cfg_guard = patch.object(DropSortConfig, "config_path", return_value=tmp_path / "config.json")
+    _cfg_guard.start()
 
     # Seed pending and organized items across multiple folders
     _make_sample_pdf(dl_dir / "flight_ticket.pdf", "Boarding Pass Flight Gate Departure")
@@ -349,6 +352,7 @@ def test_pyside6_ui_offscreen_smoke(tmp_path: Path) -> None:
     win._quitting = True
     win.close()
     app.processEvents()
+    _cfg_guard.stop()
 
 
 
@@ -685,12 +689,12 @@ def test_phase1_to_3_ui_controls(tmp_path: Path) -> None:
         win.eventFilter(win.nav_buttons[0], QEvent(QEvent.Type.Enter))
         assert win.sidebar_hover_pill.isVisible()
         assert win.sidebar_hover_pill.text() == "Latest"
-        assert "#1680FB" in win.sidebar_hover_pill.styleSheet()
+        assert win.palette.accent in win.sidebar_hover_pill.styleSheet()
 
         win._toggle_theme_quick()
         assert win.palette.name == "dark"
-        assert "#202634" in win.styleSheet()
-        assert "#2563EB" in win.sidebar_hover_pill.styleSheet()
+        assert win.palette.bg_surface in win.styleSheet()
+        assert win.palette.accent in win.sidebar_hover_pill.styleSheet()
         win._toggle_theme_quick()
         assert win.palette.name == "light"
         assert "#FFFFFF" in win.styleSheet()
@@ -4700,7 +4704,7 @@ def test_settings_sections_states_wording_and_hidden_coffee(tmp_path: Path) -> N
         titles = [t for _k, t, _kw in SETTINGS_SECTION_SPECS]
         assert titles == [
             "General", "Profile & Appearance", "Watched Folders", "Sorting", "AI & Text Recognition",
-            "Notifications", "Privacy & Safety", "Performance", "Backup & Restore",
+            "Notifications", "Privacy & Safety", "Memory", "Performance", "Backup & Restore",
             "Keyboard Shortcuts", "Diagnostics", "About & Updates",
         ]
         btns = win.settings_nav_buttons
